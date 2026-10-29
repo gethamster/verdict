@@ -1,17 +1,17 @@
-# AGENTS.md: oss-evals
+# AGENTS.md: oss-verdict
 
-oss-evals is the Supabuild evals service. It does three jobs: **Record** threads, **Measure** team metrics, and **Check** work against a frozen eval contract. It is one composable, engine-agnostic piece of Supabuild's plumbing and team orchestration. Other components (Adam, OpenShell, Signals, System) are read-only from here. They meet this service on shared, open schemas: OTel GenAI conventions plus `supabuild.*` attributes.
+oss-verdict is the Supabuild evals service. It does three jobs: **Record** threads, **Measure** team metrics, and **Check** work against a frozen eval contract. It is one composable, engine-agnostic piece of Supabuild's plumbing and team orchestration. Other components (Adam, OpenShell, Signals, System) are read-only from here. They meet this service on shared, open schemas: OTel GenAI conventions plus `supabuild.*` attributes.
 
 ## Stack conventions
 - Rust 2021 and a Cargo workspace (`rust-toolchain.toml` pins 1.85.1).
 - axum 0.8 serves HTTP. Errors use the envelope `{"error":{"code","message","request_id"}}`. Logs go through `tracing`.
-- Postgres via sqlx 0.8 holds the service's **own** tables, in its own database and schema `oss_evals`, never System's. Migrations are numbered `crates/oss-evals-store/migrations/NNNN_name.sql` and are append-only: never edit a merged migration.
+- Postgres via sqlx 0.8 holds the service's **own** tables, in its own database and schema `oss_verdict`, never System's. Migrations are numbered `crates/oss-verdict-store/migrations/NNNN_name.sql` and are append-only: never edit a merged migration.
 - ClickHouse holds **raw OTel only** (`otel_traces` and `otel_logs`, written by the OTel Collector clickhouse exporter v0.164.1). The service only reads it, through `OtelReader`.
 - Writes take `Idempotency-Key`: 202 on the first write, 200 on replay, 409 on a changed body, 503 when the store is down. No response bodies are stored.
 - Build against oss-system `main` (`ed491ec`).
 
 ## Layout
-`crates/oss-evals-schema` is pure: attribute names, the semconv pin, and the JCS plus SHA-256 digest. `crates/oss-evals-store` has the Store trait, PgStore, MemStore and OtelReader. `crates/oss-evals-server` is the axum app. `crates/oss-evals-client` is a typed stub. `contract/` holds the frozen tests. `fixtures/` holds OTLP JSON. `deploy/local/` is the compose stack.
+`crates/oss-verdict-schema` is pure: attribute names, the semconv pin, and the JCS plus SHA-256 digest. `crates/oss-verdict-store` has the Store trait, PgStore, MemStore and OtelReader. `crates/oss-verdict-server` is the axum app. `crates/oss-verdict-client` is a typed stub. `contract/` holds the frozen tests. `fixtures/` holds OTLP JSON. `deploy/local/` is the compose stack.
 
 ## Commands
 ```sh

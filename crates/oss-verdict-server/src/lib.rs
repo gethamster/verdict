@@ -1,4 +1,4 @@
-//! oss-evals HTTP service (axum 0.8).
+//! oss-verdict HTTP service (axum 0.8).
 
 pub mod contracts;
 pub mod error;
@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use oss_evals_store::Store;
+use oss_verdict_store::Store;
 use std::sync::Arc;
 
 #[derive(Clone)]

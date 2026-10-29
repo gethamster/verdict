@@ -1,13 +1,13 @@
 [package]
-name = "oss-evals-server"
+name = "oss-verdict-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-oss-evals-schema.workspace = true
-oss-evals-store.workspace = true
+oss-verdict-schema.workspace = true
+oss-verdict-store.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

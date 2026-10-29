@@ -1,6 +1,6 @@
 //! Typed Rust client (stub). No HTTP transport yet; TS/Python clients later.
 
-use oss_evals_schema::digest::ContractInput;
+use oss_verdict_schema::digest::ContractInput;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {

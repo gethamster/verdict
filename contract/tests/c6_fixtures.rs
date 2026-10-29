@@ -1,6 +1,6 @@
 //! Plan §6.6–7: fixtures follow the telemetry schema; round-trip via the
 //! local collector into ClickHouse (M2 seam).
-use oss_evals_schema::attrs::{self, REQUIRED_ON_EVERY_SPAN};
+use oss_verdict_schema::attrs::{self, REQUIRED_ON_EVERY_SPAN};
 use serde_json::Value;
 use std::path::PathBuf;
 

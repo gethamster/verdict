@@ -1,6 +1,6 @@
 -- Idempotency-Key ledger. Stores a request hash and the final status only;
 -- response bodies are never stored.
-CREATE TABLE oss_evals.idempotency_keys (
+CREATE TABLE oss_verdict.idempotency_keys (
     scope        TEXT        NOT NULL, -- e.g. "POST /v1/contracts" + tenant
     key          TEXT        NOT NULL,
     request_hash TEXT        NOT NULL,

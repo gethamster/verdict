@@ -1,6 +1,6 @@
 //! Plan §6.5: migrations apply from empty and are idempotent.
 //! Deviation: Postgres, not ClickHouse (storage decision, Oct 29).
-use oss_evals_store::{pg::MIGRATOR, PgStore, Store};
+use oss_verdict_store::{pg::MIGRATOR, PgStore, Store};
 
 #[sqlx::test(migrations = false)]
 #[ignore = "needs Postgres via DATABASE_URL"]

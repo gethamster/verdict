@@ -1,12 +1,12 @@
 //! Plan §6.1: /health 200 with store up, 503 envelope with store down.
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
-use oss_evals_store::MemStore;
+use oss_verdict_store::MemStore;
 use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn get(store: Arc<MemStore>) -> (u16, serde_json::Value) {
-    let res = oss_evals_server::app(store)
+    let res = oss_verdict_server::app(store)
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();

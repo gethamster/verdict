@@ -1,4 +1,4 @@
-# oss-evals
+# oss-verdict
 
 The Supabuild evals service: **Record**, **Measure**, **Check**. This is the M1 scaffold. It reads raw OTel from ClickHouse and keeps its own tables in Postgres. See [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md) and [docs/open-questions.md](docs/open-questions.md).
 

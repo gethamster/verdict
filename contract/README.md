@@ -11,8 +11,8 @@ These tests are the oracle for the M1 card. They were written at the plan gate, 
 | `tests/c5_migrations.rs` | 5 | `#[ignore]`, needs `DATABASE_URL`; expected to pass |
 | `tests/c6_fixtures.rs` | 6, 7 | shape tests pass; round-trip is `#[ignore]`, **failing by design** (M2 seam) |
 
-To run the ignored tests: `DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_evals cargo test -p oss-evals-contract -- --ignored`. `#[sqlx::test]` creates a throwaway database for each test.
+To run the ignored tests: `DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_verdict cargo test -p oss-verdict-contract -- --ignored`. `#[sqlx::test]` creates a throwaway database for each test.
 
-The middleware-level idempotency semantics (202/200/409/503) are also unit-tested in `crates/oss-evals-server/src/idempotency.rs`, and those tests pass.
+The middleware-level idempotency semantics (202/200/409/503) are also unit-tested in `crates/oss-verdict-server/src/idempotency.rs`, and those tests pass.
 
 OPEN: plan §7 says the bootstrap freeze stores the contract and its hashes outside the candidate checkout. The in-repo manifest is a stopgap until that mechanism exists.

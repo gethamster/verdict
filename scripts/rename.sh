@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Rename the service from its current prefix to <new-name> in place.
 #   scripts/rename.sh oss-verdict           # current prefix read from .service-name
-# Rewrites kebab (oss-evals), snake (oss_evals), SCREAMING (OSS_EVALS) and
-# Camel (OssEvals) forms in file contents, then renames paths. Lines that
+# Rewrites kebab (oss-verdict), snake (oss_verdict), SCREAMING (OSS_VERDICT) and
+# Camel (OssVerdict) forms in file contents, then renames paths. Lines that
 # contain the marker "rename:keep" are left untouched (historical references).
 set -euo pipefail
 new="${1:?usage: scripts/rename.sh <new-name> (kebab-case, e.g. oss-verdict)}"

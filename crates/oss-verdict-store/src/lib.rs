@@ -1,4 +1,4 @@
-//! Storage for oss-evals' own tables (Postgres via sqlx) plus a read-only
+//! Storage for oss-verdict' own tables (Postgres via sqlx) plus a read-only
 //! seam over raw OTel data in ClickHouse.
 
 pub mod mem;

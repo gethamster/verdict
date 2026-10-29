@@ -6,13 +6,13 @@ use axum::{
     extract::{Path, State},
     Extension, Json,
 };
-use oss_evals_store::StoredContract;
+use oss_verdict_store::StoredContract;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FreezeRequest {
     #[serde(flatten)]
-    pub input: oss_evals_schema::digest::ContractInput,
+    pub input: oss_verdict_schema::digest::ContractInput,
     pub author_model: String,
 }
 

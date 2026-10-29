@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use oss_evals_store::IdemClaim;
+use oss_verdict_store::IdemClaim;
 use sha2::{Digest, Sha256};
 
 pub const HEADER: &str = "idempotency-key";
@@ -101,7 +101,7 @@ mod tests {
     use super::*;
     use axum::{middleware, routing::post, Router};
     use http_body_util::BodyExt;
-    use oss_evals_store::MemStore;
+    use oss_verdict_store::MemStore;
     use std::sync::Arc;
     use tower::ServiceExt;
 

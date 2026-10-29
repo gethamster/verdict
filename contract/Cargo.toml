@@ -1,5 +1,5 @@
 [package]
-name = "oss-evals-contract"
+name = "oss-verdict-contract"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,9 @@ description = "Frozen eval contract for the M1 card (D-022). Implementers must n
 path = "lib.rs"
 
 [dev-dependencies]
-oss-evals-schema.workspace = true
-oss-evals-store.workspace = true
-oss-evals-server.workspace = true
+oss-verdict-schema.workspace = true
+oss-verdict-store.workspace = true
+oss-verdict-server.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

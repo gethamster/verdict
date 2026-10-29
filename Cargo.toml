@@ -10,10 +10,10 @@ publish = false
 # license: OPEN (not chosen yet)
 
 [workspace.dependencies]
-oss-evals-schema = { path = "crates/oss-evals-schema" }
-oss-evals-store = { path = "crates/oss-evals-store" }
-oss-evals-server = { path = "crates/oss-evals-server" }
-oss-evals-client = { path = "crates/oss-evals-client" }
+oss-verdict-schema = { path = "crates/oss-verdict-schema" }
+oss-verdict-store = { path = "crates/oss-verdict-store" }
+oss-verdict-server = { path = "crates/oss-verdict-server" }
+oss-verdict-client = { path = "crates/oss-verdict-client" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

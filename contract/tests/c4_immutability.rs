@@ -1,6 +1,6 @@
 //! Plan §6.4: contracts are insert-only; a second version is a new row.
-//! Needs Postgres: DATABASE_URL=postgres://... cargo test -p oss-evals-contract -- --ignored
-use oss_evals_store::{pg::MIGRATOR, ContractKey, NewContract, PgStore, Store};
+//! Needs Postgres: DATABASE_URL=postgres://... cargo test -p oss-verdict-contract -- --ignored
+use oss_verdict_store::{pg::MIGRATOR, ContractKey, NewContract, PgStore, Store};
 
 fn key(v: u32) -> ContractKey {
     ContractKey {
@@ -32,11 +32,11 @@ async fn insert_only_and_new_version_is_new_row(pool: sqlx::PgPool) {
     );
     let b = s.insert_contract(new(2)).await.unwrap();
     assert_ne!(a.id, b.id);
-    let upd = sqlx::query("UPDATE oss_evals.eval_contracts SET digest = 'x'")
+    let upd = sqlx::query("UPDATE oss_verdict.eval_contracts SET digest = 'x'")
         .execute(&pool)
         .await;
     assert!(upd.is_err(), "UPDATE must be rejected");
-    let del = sqlx::query("DELETE FROM oss_evals.eval_contracts")
+    let del = sqlx::query("DELETE FROM oss_verdict.eval_contracts")
         .execute(&pool)
         .await;
     assert!(del.is_err(), "DELETE must be rejected");

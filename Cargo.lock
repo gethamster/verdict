@@ -985,24 +985,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "oss-evals-client"
+name = "oss-verdict-client"
 version = "0.1.0"
 dependencies = [
- "oss-evals-schema",
+ "oss-verdict-schema",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "oss-evals-contract"
+name = "oss-verdict-contract"
 version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
- "oss-evals-schema",
- "oss-evals-server",
- "oss-evals-store",
+ "oss-verdict-schema",
+ "oss-verdict-server",
+ "oss-verdict-store",
  "proptest",
  "serde_json",
  "sqlx",
@@ -1011,7 +1011,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oss-evals-schema"
+name = "oss-verdict-schema"
 version = "0.1.0"
 dependencies = [
  "hex",
@@ -1024,14 +1024,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "oss-evals-server"
+name = "oss-verdict-server"
 version = "0.1.0"
 dependencies = [
  "axum",
  "hex",
  "http-body-util",
- "oss-evals-schema",
- "oss-evals-store",
+ "oss-verdict-schema",
+ "oss-verdict-store",
  "serde",
  "serde_json",
  "sha2",
@@ -1043,12 +1043,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "oss-evals-store"
+name = "oss-verdict-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "oss-evals-schema",
+ "oss-verdict-schema",
  "serde",
  "serde_json",
  "sqlx",

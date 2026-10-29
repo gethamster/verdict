@@ -1,4 +1,4 @@
-//! Shared schema for oss-evals: attribute names, semconv pin and the
+//! Shared schema for oss-verdict: attribute names, semconv pin and the
 //! eval-contract digest. Pure; no I/O. Other implementations can depend on
 //! this crate alone to stay compatible.
 

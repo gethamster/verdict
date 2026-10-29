@@ -1,7 +1,7 @@
--- oss-evals own tables live in their own schema, never System's.
-CREATE SCHEMA IF NOT EXISTS oss_evals;
+-- oss-verdict own tables live in their own schema, never System's.
+CREATE SCHEMA IF NOT EXISTS oss_verdict;
 
-CREATE TABLE oss_evals.eval_contracts (
+CREATE TABLE oss_verdict.eval_contracts (
     id            BIGSERIAL PRIMARY KEY,
     tenant_id     TEXT        NOT NULL, -- OPEN: team.id as tenant key unconfirmed
     project_id    TEXT        NOT NULL,
@@ -17,11 +17,11 @@ CREATE TABLE oss_evals.eval_contracts (
 );
 
 -- Insert-only: a new version is a new row.
-CREATE FUNCTION oss_evals.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION oss_verdict.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION '% on %.% is not allowed (insert-only)', TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME;
 END $$;
 
 CREATE TRIGGER eval_contracts_insert_only
-    BEFORE UPDATE OR DELETE ON oss_evals.eval_contracts
-    FOR EACH ROW EXECUTE FUNCTION oss_evals.reject_mutation();
+    BEFORE UPDATE OR DELETE ON oss_verdict.eval_contracts
+    FOR EACH ROW EXECUTE FUNCTION oss_verdict.reject_mutation();

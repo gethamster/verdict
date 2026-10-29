@@ -1,14 +1,14 @@
-# Local dev stack for oss-evals: Postgres (service tables), ClickHouse (raw
+# Local dev stack for oss-verdict: Postgres (service tables), ClickHouse (raw
 # OTel only), OTel Collector (OTLP in, clickhouse exporter out).
 # ClickStack: OPEN (image/version not verified; not included).
-name: oss-evals-local
+name: oss-verdict-local
 services:
   postgres:
     image: postgres:17
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres # local dev only
-      POSTGRES_DB: oss_evals
+      POSTGRES_DB: oss_verdict
     ports: ["5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
