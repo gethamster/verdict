@@ -1,0 +1,718 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "adam"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "supabuild.fixtures",
+            "version": "0.1.0"
+          },
+          "spans": [
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "9dbc0195e530b9bd",
+              "name": "supabuild.thread",
+              "kind": 1,
+              "startTimeUnixNano": "1793300000000000000",
+              "endTimeUnixNano": "1793300005000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_0"
+                  }
+                },
+                {
+                  "key": "team.id",
+                  "value": {
+                    "stringValue": "team_demo"
+                  }
+                },
+                {
+                  "key": "project.id",
+                  "value": {
+                    "stringValue": "proj_demo"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.thread:1"
+                  }
+                }
+              ],
+              "events": []
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "cd3e404b7ad793f0",
+              "name": "supabuild.run",
+              "kind": 1,
+              "startTimeUnixNano": "1793300000000000000",
+              "endTimeUnixNano": "1793300005000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_0"
+                  }
+                },
+                {
+                  "key": "openshell.sandbox.id",
+                  "value": {
+                    "stringValue": "sbx_demo"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.run:2"
+                  }
+                }
+              ],
+              "events": [],
+              "parentSpanId": "9dbc0195e530b9bd"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "a2276110e984c9d6",
+              "name": "supabuild.step",
+              "kind": 1,
+              "startTimeUnixNano": "1793300000000000000",
+              "endTimeUnixNano": "1793300005000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_1"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.step:3"
+                  }
+                }
+              ],
+              "events": [],
+              "parentSpanId": "cd3e404b7ad793f0"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "6b0fbee7f644ccd4",
+              "name": "chat claude-opus-5.5",
+              "kind": 1,
+              "startTimeUnixNano": "1793300001000000000",
+              "endTimeUnixNano": "1793300006000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_1"
+                  }
+                },
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "anthropic"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "claude-opus-5.5"
+                  }
+                },
+                {
+                  "key": "gen_ai.response.model",
+                  "value": {
+                    "stringValue": "claude-opus-5.5"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.input_tokens",
+                  "value": {
+                    "intValue": "12000"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.output_tokens",
+                  "value": {
+                    "intValue": "1800"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.cache_read.input_tokens",
+                  "value": {
+                    "intValue": "9000"
+                  }
+                },
+                {
+                  "key": "supabuild.cost.usd",
+                  "value": {
+                    "doubleValue": 0.42
+                  }
+                },
+                {
+                  "key": "supabuild.cost.source",
+                  "value": {
+                    "stringValue": "estimate"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:chat:1"
+                  }
+                }
+              ],
+              "events": [],
+              "parentSpanId": "a2276110e984c9d6"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "ceceedda907ff6a5",
+              "name": "execute_tool bash",
+              "kind": 1,
+              "startTimeUnixNano": "1793300002000000000",
+              "endTimeUnixNano": "1793300007000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_1"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "bash"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:execute_tool bash:5"
+                  }
+                }
+              ],
+              "events": [],
+              "parentSpanId": "a2276110e984c9d6"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "83651a87b0f6d523",
+              "name": "supabuild.check",
+              "kind": 1,
+              "startTimeUnixNano": "1793300003000000000",
+              "endTimeUnixNano": "1793300008000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_2"
+                  }
+                },
+                {
+                  "key": "supabuild.contract.id",
+                  "value": {
+                    "stringValue": "ctr_1"
+                  }
+                },
+                {
+                  "key": "check.id",
+                  "value": {
+                    "stringValue": "chk_health"
+                  }
+                },
+                {
+                  "key": "verdict",
+                  "value": {
+                    "stringValue": "pass"
+                  }
+                },
+                {
+                  "key": "confidence",
+                  "value": {
+                    "doubleValue": 0.9
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.check:6"
+                  }
+                }
+              ],
+              "events": [
+                {
+                  "timeUnixNano": "1793300004000000000",
+                  "name": "supabuild.contract.frozen",
+                  "attributes": [
+                    {
+                      "key": "contract.id",
+                      "value": {
+                        "stringValue": "ctr_1"
+                      }
+                    },
+                    {
+                      "key": "digest",
+                      "value": {
+                        "stringValue": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                      }
+                    },
+                    {
+                      "key": "author_model",
+                      "value": {
+                        "stringValue": "claude-opus-5.5"
+                      }
+                    },
+                    {
+                      "key": "supabuild.idempotency_key",
+                      "value": {
+                        "stringValue": "correction:supabuild.contract.frozen:0"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "parentSpanId": "cd3e404b7ad793f0"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "caadbecfa1282417",
+              "name": "supabuild.step",
+              "kind": 1,
+              "startTimeUnixNano": "1793300004000000000",
+              "endTimeUnixNano": "1793300009000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_3"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.step:7"
+                  }
+                }
+              ],
+              "events": [
+                {
+                  "timeUnixNano": "1793300005000000000",
+                  "name": "supabuild.acceptance",
+                  "attributes": [
+                    {
+                      "key": "head_commit",
+                      "value": {
+                        "stringValue": "abc1234"
+                      }
+                    },
+                    {
+                      "key": "contract.id",
+                      "value": {
+                        "stringValue": "ctr_1"
+                      }
+                    },
+                    {
+                      "key": "supabuild.idempotency_key",
+                      "value": {
+                        "stringValue": "correction:supabuild.acceptance:0"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "parentSpanId": "cd3e404b7ad793f0"
+            },
+            {
+              "traceId": "34627e3242f2ca21f540951cb5376600",
+              "spanId": "bd16443bd8ec2b97",
+              "name": "supabuild.step",
+              "kind": 1,
+              "startTimeUnixNano": "1793559200000000000",
+              "endTimeUnixNano": "1793559205000000000",
+              "attributes": [
+                {
+                  "key": "supabuild.thread.id",
+                  "value": {
+                    "stringValue": "thr_correction"
+                  }
+                },
+                {
+                  "key": "supabuild.run.id",
+                  "value": {
+                    "stringValue": "run_correction_1"
+                  }
+                },
+                {
+                  "key": "supabuild.agent.role",
+                  "value": {
+                    "stringValue": "delivery"
+                  }
+                },
+                {
+                  "key": "supabuild.harness.config_version",
+                  "value": {
+                    "stringValue": "hc_2026_10_28"
+                  }
+                },
+                {
+                  "key": "supabuild.shims",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "shim_a"
+                        },
+                        {
+                          "stringValue": "shim_b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "supabuild.step.id",
+                  "value": {
+                    "stringValue": "step_4"
+                  }
+                },
+                {
+                  "key": "supabuild.idempotency_key",
+                  "value": {
+                    "stringValue": "correction:supabuild.step:8"
+                  }
+                }
+              ],
+              "events": [
+                {
+                  "timeUnixNano": "1793559201000000000",
+                  "name": "supabuild.correction",
+                  "attributes": [
+                    {
+                      "key": "episode.id",
+                      "value": {
+                        "stringValue": "ep_2"
+                      }
+                    },
+                    {
+                      "key": "cites",
+                      "value": {
+                        "stringValue": "D-022"
+                      }
+                    },
+                    {
+                      "key": "post_acceptance",
+                      "value": {
+                        "boolValue": true
+                      }
+                    },
+                    {
+                      "key": "supabuild.idempotency_key",
+                      "value": {
+                        "stringValue": "correction:supabuild.correction:0"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "parentSpanId": "cd3e404b7ad793f0"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

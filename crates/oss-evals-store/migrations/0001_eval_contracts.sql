@@ -1,0 +1,27 @@
+-- oss-evals own tables live in their own schema, never System's.
+CREATE SCHEMA IF NOT EXISTS oss_evals;
+
+CREATE TABLE oss_evals.eval_contracts (
+    id            BIGSERIAL PRIMARY KEY,
+    tenant_id     TEXT        NOT NULL, -- OPEN: team.id as tenant key unconfirmed
+    project_id    TEXT        NOT NULL,
+    thread_id     TEXT        NOT NULL,
+    version       INTEGER     NOT NULL CHECK (version > 0),
+    digest        TEXT        NOT NULL,
+    author_model  TEXT        NOT NULL,
+    checks        JSONB       NOT NULL,
+    decision_refs TEXT[]      NOT NULL DEFAULT '{}',
+    content_hashes JSONB      NOT NULL DEFAULT '{}'::jsonb,
+    frozen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT eval_contracts_identity UNIQUE (tenant_id, project_id, thread_id, version)
+);
+
+-- Insert-only: a new version is a new row.
+CREATE FUNCTION oss_evals.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION '% on %.% is not allowed (insert-only)', TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME;
+END $$;
+
+CREATE TRIGGER eval_contracts_insert_only
+    BEFORE UPDATE OR DELETE ON oss_evals.eval_contracts
+    FOR EACH ROW EXECUTE FUNCTION oss_evals.reject_mutation();

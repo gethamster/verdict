@@ -1,0 +1,158 @@
+//! Idempotency-Key middleware (Signals' semantics):
+//! first successful write -> 202; same key + same body -> 200 replay;
+//! same key + different body (or still in flight) -> 409; store down -> 503.
+//! Only the request hash and final status are stored, never response bodies.
+
+use crate::{error::ApiError, request_id::RequestId, AppState};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use oss_evals_store::IdemClaim;
+use sha2::{Digest, Sha256};
+
+pub const HEADER: &str = "idempotency-key";
+const MAX_BODY: usize = 1 << 20;
+
+pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let rid = req
+        .extensions()
+        .get::<RequestId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_default();
+    let Some(key) = req
+        .headers()
+        .get(HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|k| !k.is_empty() && k.len() <= 255)
+        .map(str::to_owned)
+    else {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "Idempotency-Key header is required on writes",
+            &rid,
+        )
+        .into_response();
+    };
+    let scope = format!("{} {}", req.method(), req.uri().path());
+    let (parts, body) = req.into_parts();
+    let bytes = match to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "request body too large",
+                &rid,
+            )
+            .into_response()
+        }
+    };
+    let hash = hex::encode(Sha256::digest(&bytes));
+
+    match st.store.idem_claim(&scope, &key, &hash).await {
+        Err(_) => ApiError::store_unavailable(&rid).into_response(),
+        Ok(IdemClaim::Mismatch) => ApiError::new(
+            StatusCode::CONFLICT,
+            "idempotency_key_reused",
+            "Idempotency-Key was used with a different request body",
+            &rid,
+        )
+        .into_response(),
+        Ok(IdemClaim::InProgress) => ApiError::new(
+            StatusCode::CONFLICT,
+            "idempotency_in_progress",
+            "a request with this Idempotency-Key is still in progress",
+            &rid,
+        )
+        .into_response(),
+        Ok(IdemClaim::Replay { .. }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "replayed": true, "idempotency_key": key })),
+        )
+            .into_response(),
+        Ok(IdemClaim::New) => {
+            let res = next
+                .run(Request::from_parts(parts, Body::from(bytes)))
+                .await;
+            if res.status().is_success() {
+                if st.store.idem_complete(&scope, &key, 202).await.is_err() {
+                    return ApiError::store_unavailable(&rid).into_response();
+                }
+                let (mut p, b) = res.into_parts();
+                p.status = StatusCode::ACCEPTED;
+                Response::from_parts(p, b)
+            } else {
+                // Failed attempts don't burn the key. Best effort.
+                let _ = st.store.idem_release(&scope, &key).await;
+                res
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{middleware, routing::post, Router};
+    use http_body_util::BodyExt;
+    use oss_evals_store::MemStore;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn app(store: Arc<MemStore>) -> Router {
+        let state = AppState { store };
+        Router::new()
+            .route("/w", post(|| async { "ok" }))
+            .route_layer(middleware::from_fn_with_state(state.clone(), layer))
+            .layer(middleware::from_fn(crate::request_id::layer))
+            .with_state(state)
+    }
+
+    async fn send(app: &Router, key: Option<&str>, body: &str) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::post("/w");
+        if let Some(k) = key {
+            b = b.header(HEADER, k);
+        }
+        let res = app
+            .clone()
+            .oneshot(b.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let s = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            s,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn semantics_202_200_409_503() {
+        let store = Arc::new(MemStore::new());
+        let a = app(store.clone());
+        assert_eq!(send(&a, Some("k1"), "{}").await.0, StatusCode::ACCEPTED);
+        assert_eq!(send(&a, Some("k1"), "{}").await.0, StatusCode::OK);
+        let (s, body) = send(&a, Some("k1"), "{\"x\":1}").await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "idempotency_key_reused");
+        store.set_down(true);
+        let (s, body) = send(&a, Some("k2"), "{}").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "store_unavailable");
+        assert!(body["error"]["request_id"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn missing_key_is_400() {
+        let a = app(Arc::new(MemStore::new()));
+        assert_eq!(send(&a, None, "{}").await.0, StatusCode::BAD_REQUEST);
+    }
+}

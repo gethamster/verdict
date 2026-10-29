@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "contract"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+# license: OPEN (not chosen yet)
+
+[workspace.dependencies]
+oss-evals-schema = { path = "crates/oss-evals-schema" }
+oss-evals-store = { path = "crates/oss-evals-store" }
+oss-evals-server = { path = "crates/oss-evals-server" }
+oss-evals-client = { path = "crates/oss-evals-client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+ryu-js = "1"
+thiserror = "2"
+async-trait = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "json", "chrono"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+proptest = "1"
