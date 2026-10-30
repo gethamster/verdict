@@ -13,3 +13,40 @@
 Since then: storage is settled (Postgres for own tables, ClickHouse for raw OTel only, Eyal, Oct 29). The repo name is being chosen.
 
 Scaffold-level OPEN items: GenAI semconv version pin, cached-token attribute name, prefix for unprefixed check/event attributes, `team.id` as tenant key, ClickStack image, ClickHouse version, raw TTL, bootstrap contract-freeze location (plan §7).
+
+## M2 (collector round-trip + dedup layer, 30 Oct 2026)
+
+Settled by running the real stack (native Postgres + ClickHouse 26.11 +
+otelcol-contrib v0.164.0, clickhouse exporter) on a Docker-less box:
+- The clickhouse exporter stores an **array attribute as a JSON string**
+  (`supabuild.shims` → `["shim_a","shim_b"]`) in `Map(String,String)`.
+- Semantic events arrive as **span events** in the `Events.*` nested arrays of
+  `otel_traces` (no `EventName` column on traces).
+
+New / raised OPEN:
+- **c5 migration-version collision (must re-freeze at the M2 gate).** The M2 card
+  requires a 4th migration (`0004_dedup_facts.sql`, the Postgres dedup tables),
+  so `PgStore::migration_version()` is now `4`. The frozen contract test
+  `contract/tests/c5_migrations.rs` pins `Some(3)` and was **not** edited
+  (D-022). It is `#[ignore]`+`DATABASE_URL`-gated, so default `cargo test` and
+  `verify-contract.sh` stay green, but the DB-backed `--ignored` run fails on
+  that assertion until the reviewer re-freezes the oracle to `Some(4)`.
+- **Dedup key: trace/span id vs `supabuild.idempotency_key`.** `fixtures/README`
+  and the frozen `c6` shape test treat the idempotency key as the dedup key
+  ("sent twice, count once"), encoded as two `chat` spans with *different* span
+  ids sharing one key. The later `openshell-usage-spans.md` and plan §3a (D-C)
+  say the idempotency key is *not* a reliable attempt id and the canonical dedup
+  must be by **trace id + span id** (no silent `argMax`). M2 reconciles this:
+  storage dedups on `(trace_id, span_id)`; model-call *count* is
+  `uniqExact(idempotency_key)` so a retried attempt arriving as two span ids
+  still counts once. Which emitter behaviour is real (does a retry reuse the
+  span id or mint a new one?) is **OPEN** and decides whether the two paths ever
+  disagree.
+- **Collector version.** AGENTS/compose pin exporter **v0.164.1**; the release
+  mirror on this box only had **v0.164.0**. The real round-trip ran on v0.164.0;
+  the exporter columns we depend on are identical. Re-pin once v0.164.1 is
+  reachable. **OPEN.**
+- **Overlap/watermark sizing.** `ingest_checkpoints.overlap_nanos` must exceed
+  the worst-case span lateness within raw retention; the concrete value is tied
+  to the still-**OPEN** raw TTL.
+- `supabuild.event.id`: proposed new attribute (see `docs/supabuild-attributes.md`).
