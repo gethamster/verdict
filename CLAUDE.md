@@ -1,3 +1,5 @@
-# CLAUDE.md
+# Contributor instructions
 
-Read and follow [AGENTS.md](AGENTS.md). It is the single source of truth for conventions, boundaries and model rules. Never edit `contract/`.
+Read and follow [AGENTS.md](AGENTS.md), including its pinned oss-delivery guide.
+Use the canonical `.agents/skills/` instructions through the local `.claude/skills/`
+entrypoints. This file adds no separate test, review, or approval workflow.

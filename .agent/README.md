@@ -1,3 +1,5 @@
-# .agent/
+# Repository-specific contributor skills
 
-Engine-agnostic agent material, usable from Claude Code, Codex or any other harness. Each skill is a `skills/<name>/SKILL.md` with frontmatter (`name`, `description`) and steps. AGENTS.md comes first.
+Follow [AGENTS.md](../AGENTS.md) and its pinned oss-delivery policy first. The
+skills here describe affected Verdict operations, not additional stages for all
+contributor work. Shared contributor skills live in `.agents/skills/`.
