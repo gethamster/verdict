@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "supabuild.* attribute names, GenAI semconv pin, JCS + SHA-256 contract digest. No I/O."
 
 [dependencies]
