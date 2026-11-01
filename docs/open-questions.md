@@ -8,7 +8,7 @@
 - Engineer brief approval (Eyal).
 - Horizon exact definition (port sdlc-bench horizon.py).
 - Max's Oct 28 update local only; cloud date.
-- New: retention collision option (§2); oss-rsi name; ClickStack MCP scope; one oss-verdict per tenant or multi-tenant; auth between oss-dashboard and oss-verdict; consent gating for oss-rsi export; foundry vs production tenant for oss-verdict' own dev telemetry.
+- New: retention collision option (§2); oss-rsi name; ClickStack MCP scope; one oss-verdict per tenant or multi-tenant; auth between oss-dashboard and oss-verdict; consent gating for oss-rsi export; development vs production tenant for oss-verdict's own telemetry.
 
 Since then: storage is settled (Postgres for own tables, ClickHouse for raw OTel only, Eyal, Oct 29). The repo name is being chosen.
 
