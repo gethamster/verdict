@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub use fact::{
-    ingest, Checkpoint, FactStore, IngestStats, MemFactStore, SpanConflict, UpsertOutcome,
+    ingest, Checkpoint, EventConflict, FactStore, IngestStats, MemFactStore, SpanConflict,
+    UpsertOutcome,
 };
 pub use mem::MemStore;
 pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};

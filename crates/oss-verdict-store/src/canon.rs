@@ -18,13 +18,23 @@ const SPAN_DOMAIN: &str = "supabuild.span-fact.v1";
 const EVENT_ID_DOMAIN: &str = "supabuild.event-id.v1";
 const EVENT_PAYLOAD_DOMAIN: &str = "supabuild.event-fact.v1";
 
+/// SHA-256 over length-prefixed parts, so no two different part lists can
+/// produce the same byte stream.
 fn sha256_hex(parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for p in parts {
+        h.update((p.len() as u64).to_be_bytes());
         h.update(p);
-        h.update([0u8]); // length-independent domain separation
     }
     hex::encode(h.finalize())
+}
+
+fn hash_body(domain: &str, body: &Value) -> String {
+    let canon = jcs::canonicalize(body).expect("bodies hold only strings");
+    format!(
+        "sha256:{}",
+        sha256_hex(&[domain.as_bytes(), canon.as_bytes()])
+    )
 }
 
 fn attrs_to_value(attrs: &BTreeMap<String, String>) -> Value {
@@ -35,48 +45,52 @@ fn attrs_to_value(attrs: &BTreeMap<String, String>) -> Value {
     Value::Object(m)
 }
 
-/// `sha256:<hex>` over the canonical (JCS) form of everything that must match
-/// on a true redelivery of a span.
-pub fn span_payload_hash(s: &RawSpan) -> String {
-    let body = json!({
+/// Everything that must match on a true redelivery of a span. Nanosecond
+/// times are strings: JCS numbers are doubles and would round them.
+pub fn span_body(s: &RawSpan) -> Value {
+    json!({
         "span_name": s.span_name,
         "service_name": s.service_name,
         "parent_span_id": s.parent_span_id,
-        "start_unix_nano": s.start_unix_nano,
-        "end_unix_nano": s.end_unix_nano,
+        "start_unix_nano": s.start_unix_nano.to_string(),
+        "end_unix_nano": s.end_unix_nano.to_string(),
         "attributes": attrs_to_value(&s.attributes),
-    });
-    let canon = jcs::canonicalize(&body).expect("finite json");
-    format!(
-        "sha256:{}",
-        sha256_hex(&[SPAN_DOMAIN.as_bytes(), canon.as_bytes()])
-    )
+    })
 }
 
-/// `sha256:<hex>` over the canonical form of a semantic event's payload.
-pub fn event_payload_hash(e: &RawEvent) -> String {
-    let body = json!({
+/// Everything that must match on a true redelivery of a semantic event.
+pub fn event_body(e: &RawEvent) -> Value {
+    json!({
         "event_name": e.event_name,
-        "time_unix_nano": e.time_unix_nano,
+        "time_unix_nano": e.time_unix_nano.to_string(),
         "attributes": attrs_to_value(&e.attributes),
-    });
-    let canon = jcs::canonicalize(&body).expect("finite json");
-    format!(
-        "sha256:{}",
-        sha256_hex(&[EVENT_PAYLOAD_DOMAIN.as_bytes(), canon.as_bytes()])
-    )
+    })
+}
+
+/// `sha256:<hex>` over the canonical (JCS) form of [`span_body`].
+pub fn span_payload_hash(s: &RawSpan) -> String {
+    hash_body(SPAN_DOMAIN, &span_body(s))
+}
+
+/// `sha256:<hex>` over the canonical form of [`event_body`].
+pub fn event_payload_hash(e: &RawEvent) -> String {
+    hash_body(EVENT_PAYLOAD_DOMAIN, &event_body(e))
 }
 
 /// Stable id for a semantic event. OTel span events have no native id, so this
 /// is derived from the owning span, the event name and the event's
-/// `supabuild.idempotency_key`. It is independent of array position, so the
-/// same event dedups whether it arrives first, last, or twice.
+/// `supabuild.idempotency_key`, independent of array position. An event
+/// without a key is identified by its time instead, so two same-named events
+/// on one span stay two events.
 pub fn stable_event_id(e: &RawEvent) -> String {
-    let idem = e
-        .attributes
-        .get(supabuild::IDEMPOTENCY_KEY)
-        .map(String::as_str)
-        .unwrap_or("");
+    let time;
+    let (kind, disambiguator): (&[u8], &[u8]) = match e.attributes.get(supabuild::IDEMPOTENCY_KEY) {
+        Some(k) => (b"key", k.as_bytes()),
+        None => {
+            time = e.time_unix_nano.to_string();
+            (b"time", time.as_bytes())
+        }
+    };
     format!(
         "evt_{}",
         sha256_hex(&[
@@ -84,7 +98,8 @@ pub fn stable_event_id(e: &RawEvent) -> String {
             e.trace_id.as_bytes(),
             e.span_id.as_bytes(),
             e.event_name.as_bytes(),
-            idem.as_bytes(),
+            kind,
+            disambiguator,
         ])
     )
 }
@@ -95,8 +110,12 @@ fn get(attrs: &BTreeMap<String, String>, k: &str) -> Option<String> {
 fn get_i64(attrs: &BTreeMap<String, String>, k: &str) -> Option<i64> {
     attrs.get(k).and_then(|v| v.parse().ok())
 }
+/// A finite number, or `None`. The raw string stays in the stored payload.
 fn get_f64(attrs: &BTreeMap<String, String>, k: &str) -> Option<f64> {
-    attrs.get(k).and_then(|v| v.parse().ok())
+    attrs
+        .get(k)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|f| f.is_finite())
 }
 
 /// The typed, deduplicated fact for one span identity.
@@ -105,6 +124,8 @@ pub struct SpanFact {
     pub trace_id: String,
     pub span_id: String,
     pub payload_hash: String,
+    /// The hashed body, kept so a quarantined conflict shows what differed.
+    pub payload: Value,
     pub service_name: String,
     pub span_name: String,
     pub parent_span_id: String,
@@ -141,10 +162,12 @@ impl SpanFact {
                     .strip_prefix(span::CHAT_PREFIX)
                     .map(str::to_owned)
             });
+        let payload = span_body(s);
         SpanFact {
             trace_id: s.trace_id.clone(),
             span_id: s.span_id.clone(),
-            payload_hash: span_payload_hash(s),
+            payload_hash: hash_body(SPAN_DOMAIN, &payload),
+            payload,
             service_name: s.service_name.clone(),
             span_name: s.span_name.clone(),
             parent_span_id: s.parent_span_id.clone(),
@@ -170,16 +193,6 @@ impl SpanFact {
             end_unix_nano: s.end_unix_nano,
         }
     }
-
-    /// The conflicting payload captured for the quarantine table.
-    pub fn conflict_payload(&self) -> Value {
-        json!({
-            "span_name": self.span_name,
-            "service_name": self.service_name,
-            "payload_hash": self.payload_hash,
-            "idempotency_key": self.idempotency_key,
-        })
-    }
 }
 
 /// The typed, deduplicated fact for one semantic event.
@@ -190,6 +203,8 @@ pub struct EventFact {
     pub span_id: String,
     pub event_name: String,
     pub payload_hash: String,
+    /// The hashed body, kept so a quarantined conflict shows what differed.
+    pub payload: Value,
     pub thread_id: Option<String>,
     pub team_id: Option<String>,
     pub project_id: Option<String>,
@@ -210,12 +225,14 @@ impl EventFact {
     /// `thread_id` is not on an event, so the owning span's thread is passed in.
     pub fn from_raw(e: &RawEvent, thread_id: Option<String>) -> Self {
         let a = &e.attributes;
+        let payload = event_body(e);
         EventFact {
             event_id: stable_event_id(e),
             trace_id: e.trace_id.clone(),
             span_id: e.span_id.clone(),
             event_name: e.event_name.clone(),
-            payload_hash: event_payload_hash(e),
+            payload_hash: hash_body(EVENT_PAYLOAD_DOMAIN, &payload),
+            payload,
             thread_id,
             team_id: get(a, supabuild::TEAM_ID),
             project_id: get(a, supabuild::PROJECT_ID),
@@ -232,73 +249,95 @@ impl EventFact {
             time_unix_nano: e.time_unix_nano,
         }
     }
-
-    pub fn conflict_payload(&self) -> Value {
-        json!({
-            "event_name": self.event_name,
-            "payload_hash": self.payload_hash,
-            "idempotency_key": self.idempotency_key,
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn span(name: &str, idem: &str, cost: &str) -> RawSpan {
+    fn span(cost: &str) -> RawSpan {
         let mut attributes = BTreeMap::new();
         attributes.insert(supabuild::THREAD_ID.into(), "thr_1".into());
-        attributes.insert(supabuild::IDEMPOTENCY_KEY.into(), idem.into());
+        attributes.insert(supabuild::IDEMPOTENCY_KEY.into(), "k".into());
         attributes.insert(supabuild::COST_USD.into(), cost.into());
         RawSpan {
             trace_id: "t1".into(),
             span_id: "s1".into(),
             parent_span_id: String::new(),
-            span_name: name.into(),
+            span_name: "chat claude-opus-5.5".into(),
             service_name: "adam".into(),
-            start_unix_nano: 1,
-            end_unix_nano: 2,
+            start_unix_nano: 1_793_300_000_000_000_001,
+            end_unix_nano: 1_793_300_000_000_000_002,
             attributes,
             events: vec![],
         }
     }
 
-    #[test]
-    fn identical_spans_hash_the_same_conflicting_one_differs() {
-        let a = span("chat claude-opus-5.5", "k", "0.42");
-        let b = span("chat claude-opus-5.5", "k", "0.42");
-        let c = span("chat claude-opus-5.5", "k", "0.99");
-        assert_eq!(span_payload_hash(&a), span_payload_hash(&b));
-        assert_ne!(span_payload_hash(&a), span_payload_hash(&c));
+    fn event(key: Option<&str>, time: i64) -> RawEvent {
+        let mut attributes = BTreeMap::new();
+        if let Some(k) = key {
+            attributes.insert(supabuild::IDEMPOTENCY_KEY.into(), k.into());
+        }
+        RawEvent {
+            trace_id: "t".into(),
+            span_id: "s".into(),
+            event_name: "exception".into(),
+            time_unix_nano: time,
+            attributes,
+        }
     }
 
     #[test]
-    fn model_call_extracts_model_and_idem() {
-        let f = SpanFact::from_raw(&span("chat claude-opus-5.5", "k", "0.42"));
+    fn one_nanosecond_changes_the_hash() {
+        let a = span("0.42");
+        let mut b = a.clone();
+        b.start_unix_nano += 1;
+        assert_ne!(span_payload_hash(&a), span_payload_hash(&b));
+        assert_ne!(span_payload_hash(&a), span_payload_hash(&span("0.99")));
+    }
+
+    #[test]
+    fn hash_parts_are_unambiguous() {
+        assert_ne!(sha256_hex(&[b"a\0b", b""]), sha256_hex(&[b"a", b"b\0"]));
+        assert_ne!(sha256_hex(&[b"ab", b"c"]), sha256_hex(&[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn model_call_extracts_typed_columns_and_keeps_the_payload() {
+        let f = SpanFact::from_raw(&span("0.42"));
         assert!(f.is_model_call);
         assert_eq!(f.model.as_deref(), Some("claude-opus-5.5"));
         assert_eq!(f.idempotency_key.as_deref(), Some("k"));
         assert_eq!(f.cost_usd, Some(0.42));
+        assert_eq!(f.payload["attributes"][supabuild::COST_USD], "0.42");
+        assert_eq!(f.payload["start_unix_nano"], "1793300000000000001");
     }
 
     #[test]
-    fn stable_event_id_is_position_independent_and_distinct_per_key() {
-        let mut e1 = RawEvent {
-            trace_id: "t".into(),
-            span_id: "s".into(),
-            event_name: "supabuild.interruption".into(),
-            time_unix_nano: 1,
-            attributes: BTreeMap::new(),
-        };
-        e1.attributes
-            .insert(supabuild::IDEMPOTENCY_KEY.into(), "k1".into());
-        let mut e2 = e1.clone();
-        e2.attributes
-            .insert(supabuild::IDEMPOTENCY_KEY.into(), "k2".into());
-        // same event, recomputed later: same id
-        assert_eq!(stable_event_id(&e1), stable_event_id(&e1.clone()));
-        // different idempotency key: different id
-        assert_ne!(stable_event_id(&e1), stable_event_id(&e2));
+    fn non_finite_numbers_are_not_extracted() {
+        assert_eq!(SpanFact::from_raw(&span("NaN")).cost_usd, None);
+        assert_eq!(SpanFact::from_raw(&span("inf")).cost_usd, None);
+    }
+
+    #[test]
+    fn event_ids_follow_the_key_or_else_the_time() {
+        // Keyed: the same key is the same event, whatever its time.
+        assert_eq!(
+            stable_event_id(&event(Some("k1"), 1)),
+            stable_event_id(&event(Some("k1"), 2))
+        );
+        assert_ne!(
+            stable_event_id(&event(Some("k1"), 1)),
+            stable_event_id(&event(Some("k2"), 1))
+        );
+        // Keyless: two same-named events at different times stay two events.
+        assert_ne!(
+            stable_event_id(&event(None, 1)),
+            stable_event_id(&event(None, 2))
+        );
+        assert_eq!(
+            stable_event_id(&event(None, 1)),
+            stable_event_id(&event(None, 1))
+        );
     }
 }

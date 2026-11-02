@@ -7,6 +7,11 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// An OTLP payload that cannot be turned into spans without guessing.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("invalid OTLP: {0}")]
+pub struct ParseError(pub String);
+
 /// A span flattened out of OTLP, independent of transport (OTLP JSON or a
 /// ClickHouse `otel_traces` row).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +23,8 @@ pub struct RawSpan {
     pub service_name: String,
     pub start_unix_nano: i64,
     pub end_unix_nano: i64,
-    /// Span attributes merged with the resource attributes the exporter folds
-    /// in (`service.name` stays separate in its own column).
+    /// Resource attributes overlaid by span attributes. `service.name` is not
+    /// included; it is `service_name`.
     pub attributes: BTreeMap<String, String>,
     pub events: Vec<RawEvent>,
 }
@@ -48,7 +53,9 @@ pub fn any_value_to_string(v: &Value) -> String {
             other => other.to_string(),
         };
     }
-    if let Some(d) = v.get("doubleValue") {
+    if let Some(d) = v.get("doubleValue").and_then(Value::as_f64) {
+        // Shortest round-trip form without a trailing ".0", as the exporter
+        // prints doubles (1.0 -> "1", 0.42 -> "0.42").
         return d.to_string();
     }
     if let Some(b) = v.get("boolValue").and_then(Value::as_bool) {
@@ -79,8 +86,13 @@ fn any_value_to_json(v: &Value) -> Value {
     if let Some(s) = v.get("intValue").and_then(Value::as_str) {
         return Value::String(s.to_owned());
     }
-    if let Some(d) = v.get("doubleValue") {
-        return d.clone();
+    if let Some(d) = v.get("doubleValue").and_then(Value::as_f64) {
+        // Integral doubles encode without a fraction, as the exporter does.
+        return if d.fract() == 0.0 && d.abs() < 1e15 {
+            Value::from(d as i64)
+        } else {
+            Value::from(d)
+        };
     }
     if let Some(b) = v.get("boolValue") {
         return b.clone();
@@ -100,70 +112,74 @@ fn attributes(list: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
-fn nano(v: &Value, key: &str) -> i64 {
+/// A required nanosecond timestamp. OTLP/JSON sends int64 as a string, but a
+/// JSON number is tolerated.
+fn nano(v: &Value, key: &str) -> Result<i64, ParseError> {
     match &v[key] {
-        Value::String(s) => s.parse().unwrap_or(0),
-        Value::Number(n) => n.as_i64().unwrap_or(0),
-        _ => 0,
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+    .ok_or_else(|| ParseError(format!("{key} missing or not an integer")))
+}
+
+/// A required, non-empty id.
+fn id(v: &Value, key: &str) -> Result<String, ParseError> {
+    match v[key].as_str() {
+        Some(s) if !s.is_empty() => Ok(s.to_owned()),
+        _ => Err(ParseError(format!("{key} missing"))),
     }
 }
 
 /// Parse an OTLP/JSON `ExportTraceServiceRequest` into flat spans (each
 /// carrying its events). Resource attributes are folded into every span's map
-/// (except `service.name`, which the exporter keeps in its own column).
-pub fn parse_traces(req: &Value) -> Vec<RawSpan> {
+/// (except `service.name`); the ClickHouse reader folds them the same way, so
+/// both paths hash a span identically. A span without ids or with an
+/// unreadable time is an error, not a guess.
+pub fn parse_traces(req: &Value) -> Result<Vec<RawSpan>, ParseError> {
     let mut spans = Vec::new();
-    let Some(rspans) = req.get("resourceSpans").and_then(Value::as_array) else {
-        return spans;
-    };
-    for rs in rspans {
-        let res_attrs = attributes(rs.get("resource").and_then(|r| r.get("attributes")));
-        let service_name = res_attrs.get("service.name").cloned().unwrap_or_default();
-        for ss in rs
-            .get("scopeSpans")
+    let list = |v: &Value, k: &str| {
+        v.get(k)
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            for sp in ss
-                .get("spans")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let trace_id = sp["traceId"].as_str().unwrap_or_default().to_owned();
-                let span_id = sp["spanId"].as_str().unwrap_or_default().to_owned();
+            .cloned()
+            .unwrap_or_default()
+    };
+    for rs in list(req, "resourceSpans") {
+        let mut res_attrs = attributes(rs.get("resource").and_then(|r| r.get("attributes")));
+        let service_name = res_attrs.remove("service.name").unwrap_or_default();
+        for ss in list(&rs, "scopeSpans") {
+            for sp in list(&ss, "spans") {
+                let trace_id = id(&sp, "traceId")?;
+                let span_id = id(&sp, "spanId")?;
                 let mut attrs = res_attrs.clone();
-                attrs.remove("service.name");
                 attrs.extend(attributes(sp.get("attributes")));
-                let events = sp
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(|e| RawEvent {
-                        trace_id: trace_id.clone(),
-                        span_id: span_id.clone(),
-                        event_name: e["name"].as_str().unwrap_or_default().to_owned(),
-                        time_unix_nano: nano(e, "timeUnixNano"),
-                        attributes: attributes(e.get("attributes")),
+                let events = list(&sp, "events")
+                    .iter()
+                    .map(|e| {
+                        Ok(RawEvent {
+                            trace_id: trace_id.clone(),
+                            span_id: span_id.clone(),
+                            event_name: e["name"].as_str().unwrap_or_default().to_owned(),
+                            time_unix_nano: nano(e, "timeUnixNano")?,
+                            attributes: attributes(e.get("attributes")),
+                        })
                     })
-                    .collect();
+                    .collect::<Result<_, ParseError>>()?;
                 spans.push(RawSpan {
-                    trace_id,
-                    span_id,
                     parent_span_id: sp["parentSpanId"].as_str().unwrap_or_default().to_owned(),
                     span_name: sp["name"].as_str().unwrap_or_default().to_owned(),
                     service_name: service_name.clone(),
-                    start_unix_nano: nano(sp, "startTimeUnixNano"),
-                    end_unix_nano: nano(sp, "endTimeUnixNano"),
+                    start_unix_nano: nano(&sp, "startTimeUnixNano")?,
+                    end_unix_nano: nano(&sp, "endTimeUnixNano")?,
+                    trace_id,
+                    span_id,
                     attributes: attrs,
                     events,
                 });
             }
         }
     }
-    spans
+    Ok(spans)
 }
 
 #[cfg(test)]
@@ -176,6 +192,35 @@ mod tests {
             "arrayValue": { "values": [{"stringValue":"shim_a"},{"stringValue":"shim_b"}] }
         });
         assert_eq!(any_value_to_string(&v), r#"["shim_a","shim_b"]"#);
+    }
+
+    #[test]
+    fn doubles_render_like_the_exporter() {
+        let d = |x: f64| any_value_to_string(&serde_json::json!({ "doubleValue": x }));
+        assert_eq!(d(1.0), "1");
+        assert_eq!(d(0.42), "0.42");
+        let arr = serde_json::json!({ "arrayValue": { "values": [{"doubleValue": 1.0}, {"doubleValue": 0.5}] } });
+        assert_eq!(any_value_to_string(&arr), "[1,0.5]");
+    }
+
+    #[test]
+    fn spans_without_ids_or_times_are_refused() {
+        let req = |span: serde_json::Value| {
+            serde_json::json!({
+                "resourceSpans": [{ "scopeSpans": [{ "spans": [span] }] }]
+            })
+        };
+        let ok = serde_json::json!({ "traceId": "t", "spanId": "s",
+            "startTimeUnixNano": "1", "endTimeUnixNano": "2" });
+        assert_eq!(parse_traces(&req(ok.clone())).unwrap().len(), 1);
+        for missing in ["traceId", "spanId", "startTimeUnixNano"] {
+            let mut bad = ok.clone();
+            bad.as_object_mut().unwrap().remove(missing);
+            assert!(parse_traces(&req(bad)).is_err(), "{missing}");
+        }
+        let mut bad = ok;
+        bad["endTimeUnixNano"] = "soon".into();
+        assert!(parse_traces(&req(bad)).is_err());
     }
 
     #[test]
