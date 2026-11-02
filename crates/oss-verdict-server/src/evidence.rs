@@ -9,6 +9,7 @@ use axum::{
     extract::{Query, State},
     Extension, Json,
 };
+use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_store::{EvidenceFilter, NewArtifact, NewEvidence, StoreError, StoredEvidence};
 use serde::Deserialize;
 
@@ -34,14 +35,28 @@ pub async fn attach(
     Json(req): Json<AttachEvidenceRequest>,
 ) -> Result<Json<StoredEvidence>, ApiError> {
     let e = req.evidence;
-    // The evaluated artifact belongs to the attempt's thread; look it up so the
-    // artifact row (and the evidence FK) can be satisfied.
-    let attempt = st
+    let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    let contract = st
         .store
-        .get_attempt(&e.attempt_id)
+        .get_contract_by_id(&e.tenant_id, e.contract_id)
         .await
         .map_err(|err| ApiError::from_store(err, &rid.0))?
-        .ok_or_else(|| ApiError::bad_request("unknown attempt_id", &rid.0))?;
+        .ok_or_else(|| bad("unknown contract_id"))?;
+    let obligations: Vec<Obligation> = serde_json::from_value(contract.obligations)
+        .map_err(|err| ApiError::corrupt("stored obligations", err, &rid.0))?;
+    if !obligations.iter().any(|o| o.id == e.obligation_id) {
+        return Err(bad("obligation_id is not an obligation of this contract"));
+    }
+    // The artifact is recorded under the attempt's thread.
+    let attempt = st
+        .store
+        .get_attempt(&e.tenant_id, &e.attempt_id)
+        .await
+        .map_err(|err| ApiError::from_store(err, &rid.0))?
+        .ok_or_else(|| bad("unknown attempt_id"))?;
+    if attempt.attempt.contract_id != e.contract_id {
+        return Err(bad("attempt_id belongs to a different contract"));
+    }
 
     let artifact = NewArtifact {
         artifact_digest: e.artifact_digest.clone(),
@@ -73,6 +88,7 @@ pub async fn attach(
 
 #[derive(Debug, Deserialize)]
 pub struct EvidenceQuery {
+    pub tenant: String,
     pub contract: i64,
     pub obligation: Option<String>,
     pub artifact: Option<String>,
@@ -86,6 +102,7 @@ pub async fn list(
     let rows = st
         .store
         .query_evidence(&EvidenceFilter {
+            tenant_id: q.tenant,
             contract_id: q.contract,
             obligation_id: q.obligation,
             artifact_digest: q.artifact,

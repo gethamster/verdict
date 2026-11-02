@@ -102,7 +102,7 @@ async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
     let a = s.insert_attempt(attempt(c.id)).await.unwrap();
     assert_eq!(a.attempt.id, "attempt_1");
     assert_eq!(
-        s.get_attempt("attempt_1")
+        s.get_attempt("org_1", "attempt_1")
             .await
             .unwrap()
             .unwrap()
@@ -115,6 +115,7 @@ async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
 
     let found = s
         .query_evidence(&EvidenceFilter {
+            tenant_id: "org_1".into(),
             contract_id: c.id,
             obligation_id: Some("o1".into()),
             artifact_digest: Some("sha256:deadbeef".into()),
@@ -148,7 +149,11 @@ async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
         .await
         .unwrap();
     let got = s
-        .get_verdict(&contract().key, "sha256:deadbeef")
+        .get_verdict(
+            &contract().key,
+            "sha256:deadbeef",
+            "oss-verdict-evaluator-1",
+        )
         .await
         .unwrap()
         .unwrap();

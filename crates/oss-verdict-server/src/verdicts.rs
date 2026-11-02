@@ -97,16 +97,15 @@ pub async fn issue(
         .map_err(|e| ApiError::from_store(e, &rid.0))?
         .ok_or_else(|| ApiError::not_found("contract not found", &rid.0))?;
 
-    let obligations: Vec<Obligation> = serde_json::from_value(contract.obligations.clone())
-        .map_err(|e| {
-            ApiError::bad_request(format!("contract obligations unreadable: {e}"), &rid.0)
-        })?;
+    let obligations: Vec<Obligation> = serde_json::from_value(contract.obligations)
+        .map_err(|e| ApiError::corrupt("stored obligations", e, &rid.0))?;
 
     // Only evidence bound to this exact artifact is admissible to this verdict
     // (invariant §18.2); the store filter enforces the artifact binding.
     let evidence = st
         .store
         .query_evidence(&EvidenceFilter {
+            tenant_id: req.tenant.clone(),
             contract_id: contract.id,
             obligation_id: None,
             artifact_digest: Some(req.artifact_digest.clone()),
@@ -223,7 +222,7 @@ pub async fn get(
     };
     match st
         .store
-        .get_verdict(&key, &artifact_digest)
+        .get_verdict(&key, &artifact_digest, EVALUATOR_VERSION)
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?
     {

@@ -24,11 +24,11 @@ pub async fn record(
 pub async fn get(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Path(id): Path<String>,
+    Path((tenant, id)): Path<(String, String)>,
 ) -> Result<Json<StoredAttempt>, ApiError> {
     match st
         .store
-        .get_attempt(&id)
+        .get_attempt(&tenant, &id)
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?
     {

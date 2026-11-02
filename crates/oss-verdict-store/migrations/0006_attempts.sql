@@ -14,7 +14,7 @@
 CREATE TABLE oss_verdict.attempts (
     id                    TEXT        NOT NULL,           -- caller-supplied attempt id
     thread_id             TEXT        NOT NULL,
-    contract_id           BIGINT      NOT NULL REFERENCES oss_verdict.eval_contracts (id),
+    contract_id           BIGINT      NOT NULL,
     tenant_id             TEXT        NOT NULL,           -- organization (tenant key)
     project_id            TEXT        NOT NULL,
     principal_issuer      TEXT        NOT NULL,           -- stored verbatim, unverified
@@ -29,7 +29,12 @@ CREATE TABLE oss_verdict.attempts (
     input_artifact_digest TEXT,
     budget                JSONB,
     started_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant_id, id)
+    PRIMARY KEY (tenant_id, id),
+    -- Evidence references (tenant_id, id, contract_id) so it can only cite an
+    -- attempt made against the same contract.
+    CONSTRAINT attempts_contract_key UNIQUE (tenant_id, id, contract_id),
+    FOREIGN KEY (tenant_id, contract_id)
+        REFERENCES oss_verdict.eval_contracts (tenant_id, id)
 );
 
 CREATE INDEX attempts_thread_idx ON oss_verdict.attempts (thread_id);

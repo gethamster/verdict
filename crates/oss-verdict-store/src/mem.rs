@@ -31,6 +31,13 @@ impl MemStore {
     pub fn set_down(&self, down: bool) {
         self.down.store(down, Ordering::SeqCst);
     }
+    fn contract_in_org(&self, id: i64, tenant_id: &str) -> bool {
+        self.contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|s| s.id == id && s.contract.key.tenant == tenant_id)
+    }
     fn up(&self) -> Result<(), StoreError> {
         if self.down.load(Ordering::SeqCst) {
             Err(StoreError::Unavailable("mem store is down".into()))
@@ -74,9 +81,26 @@ impl Store for MemStore {
         let all = self.contracts.lock().expect("lock");
         Ok(all.iter().find(|s| &s.contract.key == k).cloned())
     }
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError> {
+        self.up()?;
+        let all = self.contracts.lock().expect("lock");
+        Ok(all
+            .iter()
+            .find(|s| s.id == id && s.contract.key.tenant == tenant_id)
+            .cloned())
+    }
 
     async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
         self.up()?;
+        if !self.contract_in_org(a.contract_id, &a.tenant_id) {
+            return Err(StoreError::Conflict(
+                "attempt references a contract outside its organization".into(),
+            ));
+        }
         let mut all = self.attempts.lock().expect("lock");
         // The attempt id is unique only within an organization (PK is
         // (tenant_id, id)); two organizations may reuse the same id.
@@ -93,10 +117,17 @@ impl Store for MemStore {
         all.push(s.clone());
         Ok(s)
     }
-    async fn get_attempt(&self, id: &str) -> Result<Option<StoredAttempt>, StoreError> {
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError> {
         self.up()?;
         let all = self.attempts.lock().expect("lock");
-        Ok(all.iter().find(|s| s.attempt.id == id).cloned())
+        Ok(all
+            .iter()
+            .find(|s| s.attempt.id == id && s.attempt.tenant_id == tenant_id)
+            .cloned())
     }
 
     async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError> {
@@ -120,41 +151,33 @@ impl Store for MemStore {
 
     async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
         self.up()?;
-        // Mirror the composite foreign keys: the referenced contract, attempt and
-        // artifact must all belong to the evidence's organization, so one
-        // organization's evidence can never attach to another's rows.
-        {
-            let contracts = self.contracts.lock().expect("lock");
-            if !contracts
-                .iter()
-                .any(|s| s.id == e.contract_id && s.contract.key.tenant == e.tenant_id)
-            {
-                return Err(StoreError::Conflict(
-                    "evidence references a contract in another organization".into(),
-                ));
-            }
+        // Mirror the foreign keys: the contract, attempt and artifact must all
+        // belong to the evidence's organization, and the attempt must belong to
+        // the evidence's contract. Check runs are not held in memory, so any
+        // `check_run_id` is an unknown reference here.
+        if !self.contract_in_org(e.contract_id, &e.tenant_id) {
+            return Err(StoreError::Conflict(
+                "evidence references a contract outside its organization".into(),
+            ));
         }
-        {
-            let attempts = self.attempts.lock().expect("lock");
-            if !attempts
-                .iter()
-                .any(|s| s.attempt.id == e.attempt_id && s.attempt.tenant_id == e.tenant_id)
-            {
-                return Err(StoreError::Conflict(
-                    "evidence references an attempt in another organization".into(),
-                ));
-            }
+        if !self.attempts.lock().expect("lock").iter().any(|s| {
+            s.attempt.id == e.attempt_id
+                && s.attempt.tenant_id == e.tenant_id
+                && s.attempt.contract_id == e.contract_id
+        }) {
+            return Err(StoreError::Conflict(
+                "evidence references an attempt outside its organization or contract".into(),
+            ));
         }
-        {
-            let artifacts = self.artifacts.lock().expect("lock");
-            if !artifacts.iter().any(|s| {
-                s.artifact.artifact_digest == e.artifact_digest
-                    && s.artifact.tenant_id == e.tenant_id
-            }) {
-                return Err(StoreError::Conflict(
-                    "evidence references an artifact in another organization".into(),
-                ));
-            }
+        if !self.artifacts.lock().expect("lock").iter().any(|s| {
+            s.artifact.artifact_digest == e.artifact_digest && s.artifact.tenant_id == e.tenant_id
+        }) {
+            return Err(StoreError::Conflict(
+                "evidence references an artifact outside its organization".into(),
+            ));
+        }
+        if e.check_run_id.is_some() {
+            return Err(StoreError::Conflict("unknown check run".into()));
         }
         let mut all = self.evidence.lock().expect("lock");
         let s = StoredEvidence {
@@ -170,7 +193,9 @@ impl Store for MemStore {
         let all = self.evidence.lock().expect("lock");
         Ok(all
             .iter()
-            .filter(|s| s.evidence.contract_id == f.contract_id)
+            .filter(|s| {
+                s.evidence.tenant_id == f.tenant_id && s.evidence.contract_id == f.contract_id
+            })
             .filter(|s| {
                 f.obligation_id
                     .as_ref()
@@ -187,18 +212,10 @@ impl Store for MemStore {
 
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
         self.up()?;
-        // Mirror the composite FK: the verdict's contract must belong to the
-        // verdict's organization.
-        {
-            let contracts = self.contracts.lock().expect("lock");
-            if !contracts
-                .iter()
-                .any(|s| s.id == v.contract_id && s.contract.key.tenant == v.tenant_id)
-            {
-                return Err(StoreError::Conflict(
-                    "verdict references a contract in another organization".into(),
-                ));
-            }
+        if !self.contract_in_org(v.contract_id, &v.tenant_id) {
+            return Err(StoreError::Conflict(
+                "verdict references a contract outside its organization".into(),
+            ));
         }
         let mut all = self.verdicts.lock().expect("lock");
         if all.iter().any(|s| {
@@ -221,6 +238,7 @@ impl Store for MemStore {
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError> {
         self.up()?;
         let Some(contract_id) = self
@@ -237,7 +255,9 @@ impl Store for MemStore {
         Ok(all
             .iter()
             .find(|s| {
-                s.verdict.contract_id == contract_id && s.verdict.artifact_digest == artifact_digest
+                s.verdict.contract_id == contract_id
+                    && s.verdict.artifact_digest == artifact_digest
+                    && s.verdict.evaluator_version == evaluator_version
             })
             .cloned())
     }
