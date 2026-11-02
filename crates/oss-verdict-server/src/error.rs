@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use oss_verdict_store::StoreError;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -51,6 +52,24 @@ impl ApiError {
             "store is unavailable",
             rid,
         )
+    }
+    pub fn conflict(msg: impl Into<String>, rid: &str) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", msg, rid)
+    }
+    pub fn not_found(msg: impl Into<String>, rid: &str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", msg, rid)
+    }
+    pub fn bad_request(msg: impl Into<String>, rid: &str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", msg, rid)
+    }
+    /// Map a store error to the wire envelope: an outage is 503, an integrity
+    /// conflict is 409, an unimplemented path is 501.
+    pub fn from_store(e: StoreError, rid: &str) -> Self {
+        match e {
+            StoreError::Unavailable(_) => Self::store_unavailable(rid),
+            StoreError::Conflict(m) => Self::conflict(m, rid),
+            StoreError::NotImplemented(w) => Self::not_implemented(w, rid),
+        }
     }
 }
 
