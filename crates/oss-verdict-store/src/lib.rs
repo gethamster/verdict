@@ -27,6 +27,9 @@ pub enum StoreError {
     Conflict(String),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// A fault on the service side, such as a row that cannot be decoded.
+    #[error("internal: {0}")]
+    Internal(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +288,15 @@ pub trait Store: Send + Sync + 'static {
 
     /// Attach Evidence to an obligation. Insert-only.
     async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError>;
+    /// Register the evaluated artifact if this organization has not yet, and
+    /// attach the evidence, in one transaction: a refused evidence row leaves
+    /// no artifact behind. An already registered artifact keeps its first
+    /// descriptor.
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError>;
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError>;
 
     /// Issue a Verdict with its per-obligation rows in one transaction.

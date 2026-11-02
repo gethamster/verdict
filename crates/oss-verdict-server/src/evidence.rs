@@ -10,7 +10,7 @@ use axum::{
     Extension, Json,
 };
 use oss_verdict_schema::obligation::Obligation;
-use oss_verdict_store::{EvidenceFilter, NewArtifact, NewEvidence, StoreError, StoredEvidence};
+use oss_verdict_store::{EvidenceFilter, NewArtifact, NewEvidence, StoredEvidence};
 use serde::Deserialize;
 
 fn default_artifact_kind() -> String {
@@ -68,20 +68,9 @@ pub async fn attach(
         principal_issuer: e.principal_issuer.clone(),
         principal_subject: e.principal_subject.clone(),
     };
-    // Register the artifact on first reference. The artifact is keyed by
-    // (tenant_id, artifact_digest), so a conflict here can only be this same
-    // organization re-registering the same digest (idempotent, harmless); it can
-    // never mean reusing another organization's artifact row. Cross-tenant
-    // binding is caught by the evidence foreign keys below, which surface as a
-    // 4xx rather than being swallowed.
-    match st.store.insert_artifact(artifact).await {
-        Ok(_) | Err(StoreError::Conflict(_)) => {}
-        Err(err) => return Err(ApiError::from_store(err, &rid.0)),
-    }
-
     let evidence = st
         .store
-        .insert_evidence(e)
+        .attach_evidence(artifact, e)
         .await
         .map_err(|err| ApiError::from_store(err, &rid.0))?;
     Ok(Json(evidence))

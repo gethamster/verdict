@@ -275,3 +275,41 @@ async fn database_refuses_malformed_evidence_and_scope(pool: sqlx::PgPool) {
         assert!(r.is_err(), "{decision} with mismatched scope");
     }
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn refused_evidence_leaves_no_artifact(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool.clone());
+    let c = s.insert_contract(contract("org_a")).await.unwrap();
+    // No attempt registered, so the evidence row is refused by its foreign key.
+    let r = s
+        .attach_evidence(
+            artifact("org_a", "sha256:a"),
+            evidence("org_a", c.id, "missing", "sha256:a"),
+        )
+        .await;
+    assert!(matches!(r, Err(StoreError::Conflict(_))));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM oss_verdict.artifacts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the artifact insert rolled back with the evidence");
+
+    // With the attempt in place, attaching twice keeps one artifact row.
+    s.insert_attempt(attempt("org_a", "at", c.id))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        s.attach_evidence(
+            artifact("org_a", "sha256:a"),
+            evidence("org_a", c.id, "at", "sha256:a"),
+        )
+        .await
+        .unwrap();
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM oss_verdict.artifacts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
