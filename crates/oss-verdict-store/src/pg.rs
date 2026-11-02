@@ -23,83 +23,134 @@ fn unavailable(e: sqlx::Error) -> StoreError {
     StoreError::Unavailable(e.to_string())
 }
 
-/// A write that trips an integrity constraint (unique identity, FK, check) is a
-/// client-side `Conflict`, not a store outage; anything else is `Unavailable`.
+/// A row that does not decode is a service fault, not an outage.
+fn decode(e: sqlx::Error) -> StoreError {
+    StoreError::Internal(e.to_string())
+}
+
+/// Classify a failed write by SQLSTATE: an integrity violation (class 23) is
+/// the caller's `Conflict`; contention, timeouts, resource and connection
+/// errors are a retryable `Unavailable`; anything else is `Internal`.
 fn write_err(e: sqlx::Error) -> StoreError {
-    match e.as_database_error() {
-        Some(db) => StoreError::Conflict(db.message().to_string()),
-        None => StoreError::Unavailable(e.to_string()),
+    let Some(db) = e.as_database_error() else {
+        return StoreError::Unavailable(e.to_string());
+    };
+    let code = db.code().unwrap_or_default();
+    let msg = db.message().to_string();
+    match &code[..code.len().min(2)] {
+        "23" => StoreError::Conflict(msg),
+        "08" | "53" | "57" => StoreError::Unavailable(msg),
+        _ if matches!(&*code, "40001" | "40P01" | "55P03") => StoreError::Unavailable(msg),
+        _ => StoreError::Internal(format!("{code}: {msg}")),
     }
 }
 
 fn contract_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredContract, StoreError> {
     Ok(StoredContract {
-        id: r.try_get("id").map_err(unavailable)?,
+        id: r.try_get("id").map_err(decode)?,
         contract: NewContract {
             key: ContractKey {
-                tenant: r.try_get("tenant_id").map_err(unavailable)?,
-                project: r.try_get("project_id").map_err(unavailable)?,
-                thread: r.try_get("thread_id").map_err(unavailable)?,
-                version: r.try_get::<i32, _>("version").map_err(unavailable)? as u32,
+                tenant: r.try_get("tenant_id").map_err(decode)?,
+                project: r.try_get("project_id").map_err(decode)?,
+                thread: r.try_get("thread_id").map_err(decode)?,
+                version: r.try_get::<i32, _>("version").map_err(decode)? as u32,
             },
-            digest: r.try_get("digest").map_err(unavailable)?,
-            author_model: r.try_get("author_model").map_err(unavailable)?,
-            checks: r.try_get("checks").map_err(unavailable)?,
-            decision_refs: r.try_get("decision_refs").map_err(unavailable)?,
-            content_hashes: r.try_get("content_hashes").map_err(unavailable)?,
+            digest: r.try_get("digest").map_err(decode)?,
+            author_model: r.try_get("author_model").map_err(decode)?,
+            checks: r.try_get("checks").map_err(decode)?,
+            decision_refs: r.try_get("decision_refs").map_err(decode)?,
+            content_hashes: r.try_get("content_hashes").map_err(decode)?,
         },
-        obligations: r.try_get("obligations").map_err(unavailable)?,
-        frozen_at: r.try_get("frozen_at").map_err(unavailable)?,
+        obligations: r.try_get("obligations").map_err(decode)?,
+        frozen_at: r.try_get("frozen_at").map_err(decode)?,
     })
 }
 
 fn attempt_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredAttempt, StoreError> {
     Ok(StoredAttempt {
         attempt: NewAttempt {
-            id: r.try_get("id").map_err(unavailable)?,
-            thread_id: r.try_get("thread_id").map_err(unavailable)?,
-            contract_id: r.try_get("contract_id").map_err(unavailable)?,
-            tenant_id: r.try_get("tenant_id").map_err(unavailable)?,
-            project_id: r.try_get("project_id").map_err(unavailable)?,
-            principal_issuer: r.try_get("principal_issuer").map_err(unavailable)?,
-            principal_subject: r.try_get("principal_subject").map_err(unavailable)?,
-            model_provider: r.try_get("model_provider").map_err(unavailable)?,
-            model_version: r.try_get("model_version").map_err(unavailable)?,
-            generation_settings: r.try_get("generation_settings").map_err(unavailable)?,
-            toolset_version: r.try_get("toolset_version").map_err(unavailable)?,
-            shim_policy_version: r.try_get("shim_policy_version").map_err(unavailable)?,
-            active_shims: r.try_get("active_shims").map_err(unavailable)?,
-            environment_id: r.try_get("environment_id").map_err(unavailable)?,
-            input_artifact_digest: r.try_get("input_artifact_digest").map_err(unavailable)?,
-            budget: r.try_get("budget").map_err(unavailable)?,
+            id: r.try_get("id").map_err(decode)?,
+            thread_id: r.try_get("thread_id").map_err(decode)?,
+            contract_id: r.try_get("contract_id").map_err(decode)?,
+            tenant_id: r.try_get("tenant_id").map_err(decode)?,
+            project_id: r.try_get("project_id").map_err(decode)?,
+            principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+            principal_subject: r.try_get("principal_subject").map_err(decode)?,
+            model_provider: r.try_get("model_provider").map_err(decode)?,
+            model_version: r.try_get("model_version").map_err(decode)?,
+            generation_settings: r.try_get("generation_settings").map_err(decode)?,
+            toolset_version: r.try_get("toolset_version").map_err(decode)?,
+            shim_policy_version: r.try_get("shim_policy_version").map_err(decode)?,
+            active_shims: r.try_get("active_shims").map_err(decode)?,
+            environment_id: r.try_get("environment_id").map_err(decode)?,
+            input_artifact_digest: r.try_get("input_artifact_digest").map_err(decode)?,
+            budget: r.try_get("budget").map_err(decode)?,
         },
-        started_at: r.try_get("started_at").map_err(unavailable)?,
+        started_at: r.try_get("started_at").map_err(decode)?,
     })
 }
 
 fn evidence_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredEvidence, StoreError> {
     Ok(StoredEvidence {
-        id: r.try_get("id").map_err(unavailable)?,
+        id: r.try_get("id").map_err(decode)?,
         evidence: NewEvidence {
-            contract_id: r.try_get("contract_id").map_err(unavailable)?,
-            obligation_id: r.try_get("obligation_id").map_err(unavailable)?,
-            attempt_id: r.try_get("attempt_id").map_err(unavailable)?,
-            artifact_digest: r.try_get("artifact_digest").map_err(unavailable)?,
-            environment_id: r.try_get("environment_id").map_err(unavailable)?,
-            procedure_id: r.try_get("procedure_id").map_err(unavailable)?,
-            procedure_version: r.try_get("procedure_version").map_err(unavailable)?,
-            producer_identity: r.try_get("producer_identity").map_err(unavailable)?,
-            tenant_id: r.try_get("tenant_id").map_err(unavailable)?,
-            principal_issuer: r.try_get("principal_issuer").map_err(unavailable)?,
-            principal_subject: r.try_get("principal_subject").map_err(unavailable)?,
-            check_run_id: r.try_get("check_run_id").map_err(unavailable)?,
-            observation: r.try_get("observation").map_err(unavailable)?,
-            limitations: r.try_get("limitations").map_err(unavailable)?,
-            collection_status: r.try_get("collection_status").map_err(unavailable)?,
-            artifact_match: r.try_get("artifact_match").map_err(unavailable)?,
+            contract_id: r.try_get("contract_id").map_err(decode)?,
+            obligation_id: r.try_get("obligation_id").map_err(decode)?,
+            attempt_id: r.try_get("attempt_id").map_err(decode)?,
+            artifact_digest: r.try_get("artifact_digest").map_err(decode)?,
+            environment_id: r.try_get("environment_id").map_err(decode)?,
+            procedure_id: r.try_get("procedure_id").map_err(decode)?,
+            procedure_version: r.try_get("procedure_version").map_err(decode)?,
+            producer_identity: r.try_get("producer_identity").map_err(decode)?,
+            tenant_id: r.try_get("tenant_id").map_err(decode)?,
+            principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+            principal_subject: r.try_get("principal_subject").map_err(decode)?,
+            check_run_id: r.try_get("check_run_id").map_err(decode)?,
+            observation: r.try_get("observation").map_err(decode)?,
+            limitations: r.try_get("limitations").map_err(decode)?,
+            collection_status: r.try_get("collection_status").map_err(decode)?,
+            artifact_match: r.try_get("artifact_match").map_err(decode)?,
         },
-        collected_at: r.try_get("collected_at").map_err(unavailable)?,
+        collected_at: r.try_get("collected_at").map_err(decode)?,
     })
+}
+
+async fn insert_evidence_row<'c>(
+    ex: impl sqlx::PgExecutor<'c>,
+    e: &NewEvidence,
+) -> Result<StoredEvidence, StoreError> {
+    let row = sqlx::query(
+        "INSERT INTO oss_verdict.evidence
+             (contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
+              procedure_id, procedure_version, producer_identity, tenant_id,
+              principal_issuer, principal_subject, check_run_id, observation, limitations,
+              collection_status, artifact_match)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         RETURNING id, contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
+                   procedure_id, procedure_version, producer_identity, tenant_id,
+                   principal_issuer, principal_subject, check_run_id, observation, limitations,
+                   collection_status, artifact_match, collected_at",
+    )
+    .bind(e.contract_id)
+    .bind(&e.obligation_id)
+    .bind(&e.attempt_id)
+    .bind(&e.artifact_digest)
+    .bind(&e.environment_id)
+    .bind(&e.procedure_id)
+    .bind(&e.procedure_version)
+    .bind(&e.producer_identity)
+    .bind(&e.tenant_id)
+    .bind(&e.principal_issuer)
+    .bind(&e.principal_subject)
+    .bind(e.check_run_id)
+    .bind(&e.observation)
+    .bind(&e.limitations)
+    .bind(&e.collection_status)
+    .bind(e.artifact_match)
+    .fetch_one(ex)
+    .await
+    .map_err(write_err)?;
+    evidence_from_row(&row)
 }
 
 impl PgStore {
@@ -278,8 +329,7 @@ impl Store for PgStore {
         .fetch_one(&self.pool)
         .await
         .map_err(write_err)?
-        .try_get("recorded_at")
-        .map_err(unavailable)?;
+        .try_get("recorded_at").map_err(decode)?;
         Ok(StoredArtifact {
             artifact: a,
             recorded_at,
@@ -287,38 +337,34 @@ impl Store for PgStore {
     }
 
     async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
-        let row = sqlx::query(
-            "INSERT INTO oss_verdict.evidence
-                 (contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
-                  procedure_id, procedure_version, producer_identity, tenant_id,
-                  principal_issuer, principal_subject, check_run_id, observation, limitations,
-                  collection_status, artifact_match)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-             RETURNING id, contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
-                       procedure_id, procedure_version, producer_identity, tenant_id,
-                       principal_issuer, principal_subject, check_run_id, observation, limitations,
-                       collection_status, artifact_match, collected_at",
+        insert_evidence_row(&self.pool, &e).await
+    }
+
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO oss_verdict.artifacts
+                 (artifact_digest, kind, ref, thread_id, tenant_id, principal_issuer, principal_subject)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (tenant_id, artifact_digest) DO NOTHING",
         )
-        .bind(e.contract_id)
-        .bind(&e.obligation_id)
-        .bind(&e.attempt_id)
-        .bind(&e.artifact_digest)
-        .bind(&e.environment_id)
-        .bind(&e.procedure_id)
-        .bind(&e.procedure_version)
-        .bind(&e.producer_identity)
-        .bind(&e.tenant_id)
-        .bind(&e.principal_issuer)
-        .bind(&e.principal_subject)
-        .bind(e.check_run_id)
-        .bind(&e.observation)
-        .bind(&e.limitations)
-        .bind(&e.collection_status)
-        .bind(e.artifact_match)
-        .fetch_one(&self.pool)
+        .bind(&a.artifact_digest)
+        .bind(&a.kind)
+        .bind(&a.reference)
+        .bind(&a.thread_id)
+        .bind(&a.tenant_id)
+        .bind(&a.principal_issuer)
+        .bind(&a.principal_subject)
+        .execute(&mut *tx)
         .await
         .map_err(write_err)?;
-        evidence_from_row(&row)
+        let stored = insert_evidence_row(&mut *tx, &e).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(stored)
     }
 
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError> {
@@ -368,9 +414,9 @@ impl Store for PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(write_err)?;
-        let id: i64 = header.try_get("id").map_err(unavailable)?;
+        let id: i64 = header.try_get("id").map_err(decode)?;
         let issued_at: chrono::DateTime<chrono::Utc> =
-            header.try_get("issued_at").map_err(unavailable)?;
+            header.try_get("issued_at").map_err(decode)?;
         for o in &v.obligations {
             sqlx::query(
                 "INSERT INTO oss_verdict.verdict_obligations
@@ -422,7 +468,7 @@ impl Store for PgStore {
         else {
             return Ok(None);
         };
-        let id: i64 = header.try_get("id").map_err(unavailable)?;
+        let id: i64 = header.try_get("id").map_err(decode)?;
         let obligations = sqlx::query(
             "SELECT obligation_id, state, evidence_ids, reason
              FROM oss_verdict.verdict_obligations WHERE verdict_id=$1 ORDER BY id",
@@ -434,40 +480,46 @@ impl Store for PgStore {
         .iter()
         .map(|r| {
             Ok(VerdictObligationRow {
-                obligation_id: r.try_get("obligation_id").map_err(unavailable)?,
-                state: r.try_get("state").map_err(unavailable)?,
-                evidence_ids: r.try_get("evidence_ids").map_err(unavailable)?,
-                reason: r.try_get("reason").map_err(unavailable)?,
+                obligation_id: r.try_get("obligation_id").map_err(decode)?,
+                state: r.try_get("state").map_err(decode)?,
+                evidence_ids: r.try_get("evidence_ids").map_err(decode)?,
+                reason: r.try_get("reason").map_err(decode)?,
             })
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
         Ok(Some(StoredVerdict {
             id,
             verdict: NewVerdict {
-                contract_id: header.try_get("contract_id").map_err(unavailable)?,
-                contract_version: header.try_get("contract_version").map_err(unavailable)?,
-                artifact_digest: header.try_get("artifact_digest").map_err(unavailable)?,
-                evaluator_version: header.try_get("evaluator_version").map_err(unavailable)?,
-                decision: header.try_get("decision").map_err(unavailable)?,
-                accepted_scope: header.try_get("accepted_scope").map_err(unavailable)?,
-                limitations: header.try_get("limitations").map_err(unavailable)?,
-                next_action: header.try_get("next_action").map_err(unavailable)?,
-                runner_id: header.try_get("runner_id").map_err(unavailable)?,
-                tenant_id: header.try_get("tenant_id").map_err(unavailable)?,
-                principal_issuer: header.try_get("principal_issuer").map_err(unavailable)?,
-                principal_subject: header.try_get("principal_subject").map_err(unavailable)?,
+                contract_id: header.try_get("contract_id").map_err(decode)?,
+                contract_version: header.try_get("contract_version").map_err(decode)?,
+                artifact_digest: header.try_get("artifact_digest").map_err(decode)?,
+                evaluator_version: header.try_get("evaluator_version").map_err(decode)?,
+                decision: header.try_get("decision").map_err(decode)?,
+                accepted_scope: header.try_get("accepted_scope").map_err(decode)?,
+                limitations: header.try_get("limitations").map_err(decode)?,
+                next_action: header.try_get("next_action").map_err(decode)?,
+                runner_id: header.try_get("runner_id").map_err(decode)?,
+                tenant_id: header.try_get("tenant_id").map_err(decode)?,
+                principal_issuer: header.try_get("principal_issuer").map_err(decode)?,
+                principal_subject: header.try_get("principal_subject").map_err(decode)?,
                 obligations,
             },
-            issued_at: header.try_get("issued_at").map_err(unavailable)?,
+            issued_at: header.try_get("issued_at").map_err(decode)?,
         }))
     }
 
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
         // Claim atomically: a fresh (scope, key) inserts and returns New; an
         // existing one is compared on hash and completion status.
+        // A key left in progress past the lease (its request died before
+        // completing or releasing) is reclaimed instead of blocking forever.
         let inserted = sqlx::query(
             "INSERT INTO oss_verdict.idempotency_keys (scope, key, request_hash)
-             VALUES ($1,$2,$3) ON CONFLICT (scope, key) DO NOTHING",
+             VALUES ($1,$2,$3)
+             ON CONFLICT (scope, key) DO UPDATE
+                 SET request_hash = EXCLUDED.request_hash, created_at = now()
+                 WHERE idempotency_keys.status_code IS NULL
+                   AND idempotency_keys.created_at < now() - interval '5 minutes'",
         )
         .bind(s)
         .bind(k)
@@ -484,11 +536,15 @@ impl Store for PgStore {
         )
         .bind(s)
         .bind(k)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(unavailable)?;
-        let hash: String = row.try_get("request_hash").map_err(unavailable)?;
-        let status: Option<i16> = row.try_get("status_code").map_err(unavailable)?;
+        // Released between the two statements: the other request failed.
+        let Some(row) = row else {
+            return Ok(IdemClaim::InProgress);
+        };
+        let hash: String = row.try_get("request_hash").map_err(decode)?;
+        let status: Option<i16> = row.try_get("status_code").map_err(decode)?;
         Ok(if hash != h {
             IdemClaim::Mismatch
         } else {
@@ -500,7 +556,7 @@ impl Store for PgStore {
     }
 
     async fn idem_complete(&self, s: &str, k: &str, st: u16) -> Result<(), StoreError> {
-        sqlx::query(
+        let done = sqlx::query(
             "UPDATE oss_verdict.idempotency_keys
              SET status_code=$3, completed_at=now() WHERE scope=$1 AND key=$2",
         )
@@ -510,7 +566,12 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await
         .map_err(unavailable)?;
-        Ok(())
+        match done.rows_affected() {
+            1 => Ok(()),
+            _ => Err(StoreError::Internal(
+                "idempotency key vanished before completion".into(),
+            )),
+        }
     }
 
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {

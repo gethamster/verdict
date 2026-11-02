@@ -9,9 +9,13 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// (scope, key) -> (request_hash, final status once completed)
-type IdemMap = HashMap<(String, String), (String, Option<u16>)>;
+/// (scope, key) -> (request_hash, final status once completed, claimed at)
+type IdemMap = HashMap<(String, String), (String, Option<u16>, Instant)>;
+
+/// How long an uncompleted claim blocks its key before it can be reclaimed.
+const IDEM_LEASE: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct MemStore {
@@ -189,6 +193,26 @@ impl Store for MemStore {
         all.push(s.clone());
         Ok(s)
     }
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError> {
+        let added = match self.insert_artifact(a.clone()).await {
+            Ok(_) => true,
+            Err(StoreError::Conflict(_)) => false, // already registered: keep it
+            Err(err) => return Err(err),
+        };
+        let res = self.insert_evidence(e).await;
+        if res.is_err() && added {
+            // Roll back, as the Postgres transaction would.
+            self.artifacts.lock().expect("lock").retain(|s| {
+                !(s.artifact.tenant_id == a.tenant_id
+                    && s.artifact.artifact_digest == a.artifact_digest)
+            });
+        }
+        res
+    }
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError> {
         self.up()?;
         let all = self.evidence.lock().expect("lock");
@@ -266,27 +290,37 @@ impl Store for MemStore {
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
         self.up()?;
         let mut m = self.idem.lock().expect("lock");
-        Ok(match m.get(&(s.into(), k.into())) {
-            None => {
-                m.insert((s.into(), k.into()), (h.into(), None));
+        let key = (s.to_owned(), k.to_owned());
+        Ok(match m.get(&key) {
+            Some((_, None, at)) if at.elapsed() >= IDEM_LEASE => {
+                m.insert(key, (h.into(), None, Instant::now()));
                 IdemClaim::New
             }
-            Some((hash, _)) if hash != h => IdemClaim::Mismatch,
-            Some((_, None)) => IdemClaim::InProgress,
-            Some((_, Some(st))) => IdemClaim::Replay { status: *st },
+            None => {
+                m.insert(key, (h.into(), None, Instant::now()));
+                IdemClaim::New
+            }
+            Some((hash, ..)) if hash != h => IdemClaim::Mismatch,
+            Some((_, None, _)) => IdemClaim::InProgress,
+            Some((_, Some(st), _)) => IdemClaim::Replay { status: *st },
         })
     }
     async fn idem_complete(&self, s: &str, k: &str, st: u16) -> Result<(), StoreError> {
         self.up()?;
-        if let Some(e) = self
+        match self
             .idem
             .lock()
             .expect("lock")
             .get_mut(&(s.into(), k.into()))
         {
-            e.1 = Some(st);
+            Some(e) => {
+                e.1 = Some(st);
+                Ok(())
+            }
+            None => Err(StoreError::Internal(
+                "idempotency key vanished before completion".into(),
+            )),
         }
-        Ok(())
     }
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
         self.up()?;
