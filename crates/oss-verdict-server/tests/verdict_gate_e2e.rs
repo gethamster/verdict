@@ -62,6 +62,7 @@ fn evidence_body(contract_id: i64, result: &str) -> serde_json::Value {
     serde_json::json!({
         "contract_id": contract_id, "obligation_id": "o1", "attempt_id": "attempt_1",
         "artifact_digest": "sha256:art", "environment_id": "env_4",
+        "procedure_id": "chk",
         "tenant_id": "org_1", "principal_issuer": "iss", "principal_subject": "sub",
         "observation": {"result": result}, "collection_status": "complete",
         "artifact_match": true, "artifact_kind": "git_tree"

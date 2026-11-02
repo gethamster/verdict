@@ -39,7 +39,8 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
         )
         .into_response();
     };
-    let scope = format!("{} {}", req.method(), req.uri().path());
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
     let (parts, body) = req.into_parts();
     let bytes = match to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
@@ -53,6 +54,18 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
             .into_response()
         }
     };
+    // Scope is "METHOD path" plus the tenant (plan §3.1): two organizations
+    // reusing the same Idempotency-Key must not collide in one shared namespace.
+    let tenant = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("tenant")
+                .or_else(|| v.get("tenant_id"))
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let scope = format!("{method} {path} {tenant}");
     let hash = hex::encode(Sha256::digest(&bytes));
 
     match st.store.idem_claim(&scope, &key, &hash).await {
