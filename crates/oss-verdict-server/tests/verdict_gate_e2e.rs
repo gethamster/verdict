@@ -135,7 +135,10 @@ async fn drive(result: &str) -> serde_json::Value {
 async fn fresh_pass_accepts_with_scope() {
     let v = drive("pass").await;
     assert_eq!(v["decision"], "accept");
-    assert_eq!(v["evaluator_version"], "oss-verdict-evaluator-1");
+    assert_eq!(
+        v["evaluator_version"],
+        oss_verdict_schema::verdict::EVALUATOR_VERSION
+    );
     assert!(!v["accepted_scope"].is_null(), "scope set on accept");
     assert_eq!(v["obligations"][0]["state"], "supported");
 }
@@ -255,4 +258,151 @@ async fn contract_without_mandatory_obligations_is_not_judged() {
         .as_str()
         .unwrap()
         .contains("mandatory"));
+}
+
+/// Attach one evidence body (after `edit`) and issue the verdict.
+async fn judge(
+    min_confidence: Option<f64>,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> serde_json::Value {
+    let mut freeze = freeze_body();
+    freeze["obligations"][0]["evidence_requirement"]["min_confidence"] = min_confidence.into();
+    let (app, id) = setup(freeze).await;
+    let mut e = evidence_body(id, "pass");
+    edit(&mut e);
+    let (s, _) = send(&app, "POST", "/v1/evidence", Some("e"), Some(e)).await;
+    assert_eq!(s, 202, "evidence");
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/verdicts",
+        Some("v"),
+        Some(verdict_body()),
+    )
+    .await;
+    assert_eq!(s, 202, "verdict");
+    v
+}
+
+#[tokio::test]
+async fn the_verdict_weighs_only_fresh_evidence_from_the_required_producer() {
+    type Edit = fn(&mut serde_json::Value);
+    let cases: [(&str, Option<f64>, Edit, &str, &str); 7] = [
+        (
+            "other environment",
+            None,
+            |e| e["environment_id"] = "env_9".into(),
+            "unknown",
+            "gather_evidence",
+        ),
+        (
+            "artifact mismatch",
+            None,
+            |e| e["artifact_match"] = false.into(),
+            "unknown",
+            "gather_evidence",
+        ),
+        (
+            "other digest",
+            None,
+            |e| e["artifact_digest"] = "sha256:other".into(),
+            "unknown",
+            "gather_evidence",
+        ),
+        (
+            "other producer",
+            None,
+            |e| e["procedure_id"] = "other".into(),
+            "unknown",
+            "gather_evidence",
+        ),
+        (
+            "could not run",
+            None,
+            |e| e["observation"]["result"] = "error".into(),
+            "unknown",
+            "gather_evidence",
+        ),
+        (
+            "partial",
+            None,
+            |e| e["collection_status"] = "partial".into(),
+            "inconclusive",
+            "gather_evidence",
+        ),
+        (
+            "low confidence",
+            Some(0.8),
+            |e| e["observation"]["confidence"] = 0.5.into(),
+            "inconclusive",
+            "gather_evidence",
+        ),
+    ];
+    for (name, min, edit, state, decision) in cases {
+        let v = judge(min, edit).await;
+        assert_eq!(v["obligations"][0]["state"], state, "{name}");
+        assert_eq!(v["decision"], decision, "{name}");
+        assert!(v["accepted_scope"].is_null(), "{name}");
+    }
+    // Weighed evidence is recorded; ignored evidence is not.
+    let v = judge(None, |e| e["environment_id"] = "env_9".into()).await;
+    assert_eq!(v["obligations"][0]["evidence_ids"], serde_json::json!([]));
+    let v = judge(Some(0.8), |e| e["observation"]["confidence"] = 0.9.into()).await;
+    assert_eq!(v["obligations"][0]["state"], "supported");
+    assert_eq!(v["obligations"][0]["evidence_ids"], serde_json::json!([1]));
+}
+
+#[tokio::test]
+async fn new_writes_replay_and_refuse_a_changed_body() {
+    let (app, id) = setup(freeze_body()).await;
+    // attempt "a" was written by setup: replay, then a changed body.
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/attempts",
+        Some("a"),
+        Some(attempt_body(id)),
+    )
+    .await;
+    assert_eq!(s, 200, "attempt replay");
+    let mut changed = attempt_body(id);
+    changed["thread_id"] = "y".into();
+    let (s, _) = send(&app, "POST", "/v1/attempts", Some("a"), Some(changed)).await;
+    assert_eq!(s, 409, "attempt changed body");
+
+    for (path, body) in [
+        ("/v1/evidence", evidence_body(id, "pass")),
+        ("/v1/verdicts", verdict_body()),
+    ] {
+        let (s, _) = send(&app, "POST", path, Some("k"), Some(body.clone())).await;
+        assert_eq!(s, 202, "{path} first");
+        let (s, _) = send(&app, "POST", path, Some("k"), Some(body.clone())).await;
+        assert_eq!(s, 200, "{path} replay");
+        let mut changed = body;
+        changed["principal_subject"] = "other".into();
+        let (s, _) = send(&app, "POST", path, Some("k"), Some(changed)).await;
+        assert_eq!(s, 409, "{path} changed body");
+    }
+
+    // A second verdict for the same artifact and evaluator is a conflict.
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/verdicts",
+        Some("k2"),
+        Some(verdict_body()),
+    )
+    .await;
+    assert_eq!(s, 409, "verdict identity");
+}
+
+#[tokio::test]
+async fn one_key_in_two_organizations_does_not_collide() {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    for tenant in ["org_1", "org_2"] {
+        let mut freeze = freeze_body();
+        freeze["tenant"] = tenant.into();
+        let (s, _) = send(&app, "POST", "/v1/contracts", Some("same"), Some(freeze)).await;
+        assert_eq!(s, 202, "{tenant}");
+    }
 }
