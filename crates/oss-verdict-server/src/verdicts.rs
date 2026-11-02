@@ -117,9 +117,20 @@ pub async fn issue(
     let mut outcomes = Vec::with_capacity(obligations.len());
     let mut rows = Vec::with_capacity(obligations.len());
     for o in &obligations {
+        // Only evidence from the producer the obligation actually requires is
+        // weighed (plan §2.2): a fresh view counts toward this obligation only
+        // when it came from `evidence_requirement.producer`. Evidence sharing
+        // the obligation id but from another (or an unnamed) producer is not the
+        // required observation, so absent the required producer the obligation
+        // stays unknown rather than being flipped by unrelated rows.
+        let want = o.evidence_requirement.producer.as_str();
         let mine: Vec<&StoredEvidence> = evidence
             .iter()
             .filter(|r| r.evidence.obligation_id == o.id)
+            .filter(|r| {
+                r.evidence.procedure_id.as_deref() == Some(want)
+                    || r.evidence.producer_identity.as_deref() == Some(want)
+            })
             .collect();
         let views: Vec<EvidenceView> = mine
             .iter()
