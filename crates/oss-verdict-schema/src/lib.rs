@@ -5,6 +5,8 @@
 pub mod attrs;
 pub mod digest;
 pub mod jcs;
+pub mod obligation;
+pub mod verdict;
 
 /// OpenTelemetry GenAI semantic-conventions version this schema is written
 /// against. GenAI conventions are experimental upstream; renames must be
