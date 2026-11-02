@@ -1,4 +1,4 @@
-//! Tenant (organization) isolation on the M3 tables, against Postgres. Mirrors
+//! Tenant (organization) isolation on the attempt, artifact, evidence and verdict tables, against Postgres. Mirrors
 //! `tenant_isolation_mem.rs` but exercises the composite primary/foreign keys in
 //! the migrations. Needs Postgres:
 //! DATABASE_URL=postgres://... cargo test -p oss-verdict-store -- --ignored

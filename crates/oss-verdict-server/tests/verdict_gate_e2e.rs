@@ -1,4 +1,4 @@
-//! M3.5 acceptance: the gate behaviour matches the endpoint end to end. Freeze
+//! The gate behaviour matches the endpoint end to end. Freeze
 //! a contract with one mandatory obligation, register an attempt, attach
 //! evidence, then issue a verdict and check the decision and accepted_scope.
 //! Fresh pass -> accept with scope; fresh fail -> reject with null scope.

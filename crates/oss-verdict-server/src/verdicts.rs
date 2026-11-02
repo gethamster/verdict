@@ -75,7 +75,7 @@ pub async fn issue(
     }
 
     // Only evidence bound to this exact artifact is admissible to this verdict
-    // (invariant §18.2); the store filter enforces the artifact binding.
+    //; the store filter enforces the artifact binding.
     let evidence = st
         .store
         .query_evidence(&EvidenceFilter {
@@ -91,7 +91,7 @@ pub async fn issue(
     let mut rows = Vec::with_capacity(obligations.len());
     for o in &obligations {
         // Only evidence from the producer the obligation actually requires is
-        // weighed (plan §2.2): a fresh view counts toward this obligation only
+        // weighed: a fresh view counts toward this obligation only
         // when it came from `evidence_requirement.producer`. Evidence sharing
         // the obligation id but from another (or an unnamed) producer is not the
         // required observation, so absent the required producer the obligation
@@ -113,7 +113,9 @@ pub async fn issue(
                 let result = Observation::deserialize(&obs["result"])
                     .map_err(|e| ApiError::corrupt("evidence observation", e, &rid.0))?;
                 Ok(EvidenceView {
-                    // Fresh: the artifact and environment match the evaluated ones.
+                    // Fresh: the producer reported an artifact match and the
+                    // environment is the evaluated one. Evidence without an
+                    // environment_id is never fresh.
                     fresh: r.evidence.artifact_match
                         && r.evidence.environment_id.as_deref()
                             == Some(req.environment_id.as_str()),

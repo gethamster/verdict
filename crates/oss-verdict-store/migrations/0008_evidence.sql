@@ -1,16 +1,13 @@
--- M3: Evidence (harness §8.2) — an Observation linked to an obligation with
+-- Evidence: an Observation linked to an obligation with
 -- provenance, freshness and limitations. When the producer is a Check,
 -- check_run_id references the raw check_runs Observation; `observation` carries
 -- the structured result for non-check producers (measurement, comparison,
 -- invariant, review). There is deliberately NO decision column: the producer
--- records observations, it cannot write the acceptance record (role separation,
--- harness §9.3). Insert-only.
+-- records observations, it cannot write the acceptance record. Insert-only.
 -- Evidence is tenant-scoped: the contract, attempt and artifact it references
--- must all belong to the same organization. The foreign keys are therefore
--- composite on (tenant_id, ...), so evidence recorded for one organization can
--- never bind a contract, attempt or artifact owned by another. The `check_run_id`
--- link to the raw Observation stays a plain FK (check_runs predates tenant
--- scoping and is unchanged here).
+-- must all belong to the same organization, and the attempt and check run to
+-- the same contract. The foreign keys are therefore composite, so evidence
+-- recorded for one organization can never bind rows owned by another.
 ALTER TABLE oss_verdict.check_runs
     ADD CONSTRAINT check_runs_contract_key UNIQUE (id, contract_id);
 

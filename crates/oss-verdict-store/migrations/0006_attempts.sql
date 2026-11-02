@@ -1,12 +1,11 @@
--- M3: Attempt (harness §7.1) — one bounded effort to satisfy a contract with a
+-- Attempt: one bounded effort to satisfy a contract with a
 -- specific model, configuration, tools and environment. Canonical registration
 -- of what is otherwise reconstructable from the thread's spans. Insert-only.
 --
 -- tenant_id is the organization (the tenant key). principal_issuer /
 -- principal_subject record the acting principal verbatim from the write request;
--- they are NOT verified here (Ed25519 session-proof verification is a later
--- milestone — see docs/open-questions.md). All tables live in schema
--- oss_verdict only, never System's.
+-- they are NOT verified (see docs/open-questions.md). All tables live in schema
+-- oss_verdict.
 -- The attempt id is caller-supplied and only unique within an organization, so
 -- the PRIMARY KEY is (tenant_id, id): two organizations may legitimately use the
 -- same attempt id and must stay separate. Evidence references an attempt by this

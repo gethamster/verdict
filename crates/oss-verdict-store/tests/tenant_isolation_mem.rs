@@ -1,4 +1,4 @@
-//! Tenant (organization) isolation on the M3 tables, against MemStore. The
+//! Tenant (organization) isolation on the attempt, artifact, evidence and verdict tables, against MemStore. The
 //! tenant key is the organization: the same artifact digest registered by two
 //! organizations stays separate, and evidence in one organization can never bind
 //! an attempt or artifact owned by another. See the PgStore mirror in

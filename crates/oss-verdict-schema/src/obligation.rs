@@ -1,9 +1,9 @@
-//! The typed Obligation layer on the eval contract (harness §5.2). Pure data;
+//! The typed Obligation layer on the eval contract. Pure data;
 //! the four-state rules that weigh obligations live in [`crate::verdict`].
 
 use serde::{Deserialize, Serialize};
 
-/// Useful obligation types (harness §5.2). These categories guide coverage;
+/// Useful obligation types. These categories guide coverage;
 /// they are not a decision input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,8 +18,8 @@ pub enum ObligationKind {
     Reversibility,
 }
 
-/// Where an obligation came from (harness §6.3: keep explicit requirements,
-/// policy defaults and provisional interpretations distinct).
+/// Where an obligation came from. Explicit requirements, policy defaults and
+/// provisional interpretations are kept distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObligationOrigin {
@@ -28,7 +28,7 @@ pub enum ObligationOrigin {
     ProvisionalInterpretation,
 }
 
-/// What evidence an obligation requires before it can be supported (§5.2).
+/// What evidence an obligation requires before it can be supported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceRequirement {
     /// Id of a check/procedure in the contract's opaque `checks`, or a producer
@@ -43,7 +43,7 @@ pub struct EvidenceRequirement {
 }
 
 /// A claim that must hold, with its applicability, scope, evidence requirement
-/// and acceptance rule (harness §5.2).
+/// and acceptance rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Obligation {
     pub id: String,
@@ -66,8 +66,8 @@ pub enum ObligationError {
     DuplicateId(String),
 }
 
-/// Reject a set of obligations that shares an `id` (harness §18.2: an obligation
-/// must be addressable). Called on freeze and folded into the contract digest so
+/// Reject a set of obligations that shares an `id`, since evidence and verdicts
+/// address an obligation by its id. Called on freeze and folded into the contract digest so
 /// a malformed set is never silently accepted.
 pub fn validate_obligations(obligations: &[Obligation]) -> Result<(), ObligationError> {
     let mut seen = std::collections::BTreeSet::new();

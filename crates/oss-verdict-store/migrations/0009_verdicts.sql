@@ -1,8 +1,10 @@
--- M3: Verdict (harness §10.3) — a structured decision justified by
--- obligation-level evidence. The evaluator endpoint is the only writer here;
--- producers cannot reach these tables through the evidence path. A Verdict binds
--- exactly one (contract_version, artifact_digest, evaluator_version)
--- (invariant §18.2). Both tables insert-only.
+-- Verdict: a structured decision justified by obligation-level evidence. The
+-- evaluator endpoint is the only writer here; producers cannot reach these
+-- tables through the evidence path. A Verdict is unique per (contract_id,
+-- contract_version, artifact_digest, evaluator_version). Both tables are
+-- insert-only.
+-- artifact_digest is not a foreign key to artifacts: a verdict may be issued
+-- for a digest no evidence has registered yet (the result is gather_evidence).
 -- A Verdict is tenant-scoped: its contract reference is composite on
 -- (tenant_id, contract_id) so a verdict in one organization can never bind
 -- another organization's contract. The (tenant_id, id) unique key lets the
@@ -33,7 +35,7 @@ CREATE TABLE oss_verdict.verdicts (
 );
 
 -- One row per obligation weighed: its state, the evidence ids weighed, and a
--- short evidence-linked reason (harness §10.3). Normalized, not a JSON blob, so
+-- short evidence-linked reason. Normalized, not a JSON blob, so
 -- "which obligation was unknown, with which evidence" is queryable.
 -- Carries the organization (tenant key) and references its verdict by the
 -- composite (tenant_id, verdict_id), so a per-obligation row can never be
