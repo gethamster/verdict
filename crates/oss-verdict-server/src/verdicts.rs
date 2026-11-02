@@ -10,8 +10,8 @@ use axum::{
 };
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{
-    compose, obligation_state, Decision, EvidenceView, ObligationOutcome, ObligationState,
-    Observation, EVALUATOR_VERSION,
+    compose, obligation_state, Decision, EvidenceView, ObligationOutcome, Observation,
+    EVALUATOR_VERSION,
 };
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict, VerdictObligationRow,
@@ -33,40 +33,6 @@ pub struct IssueVerdictRequest {
     pub principal_subject: String,
     #[serde(default)]
     pub limitations: Vec<String>,
-}
-
-fn observation_of(row: &StoredEvidence) -> Observation {
-    match row
-        .evidence
-        .observation
-        .get("result")
-        .and_then(|v| v.as_str())
-    {
-        Some("pass") => Observation::Pass,
-        Some("fail") => Observation::Fail,
-        Some("skip") => Observation::Skip,
-        // Missing or unrecognised result is a could-not-observe outcome.
-        _ => Observation::Error,
-    }
-}
-
-fn state_str(s: ObligationState) -> &'static str {
-    match s {
-        ObligationState::Supported => "supported",
-        ObligationState::Contradicted => "contradicted",
-        ObligationState::Unknown => "unknown",
-        ObligationState::Inconclusive => "inconclusive",
-    }
-}
-
-fn decision_str(d: Decision) -> &'static str {
-    match d {
-        Decision::Accept => "accept",
-        Decision::Reject => "reject",
-        Decision::GatherEvidence => "gather_evidence",
-        Decision::NeedsClarification => "needs_clarification",
-        Decision::Blocked => "blocked",
-    }
 }
 
 fn next_action_of(d: Decision) -> Option<String> {
@@ -99,6 +65,14 @@ pub async fn issue(
 
     let obligations: Vec<Obligation> = serde_json::from_value(contract.obligations)
         .map_err(|e| ApiError::corrupt("stored obligations", e, &rid.0))?;
+    // With no mandatory obligation the gate has nothing to judge, and an accept
+    // would carry no evidence at all.
+    if !obligations.iter().any(|o| o.mandatory) {
+        return Err(ApiError::bad_request(
+            "contract has no mandatory obligations to judge",
+            &rid.0,
+        ));
+    }
 
     // Only evidence bound to this exact artifact is admissible to this verdict
     // (invariant §18.2); the store filter enforces the artifact binding.
@@ -131,21 +105,24 @@ pub async fn issue(
                     || r.evidence.producer_identity.as_deref() == Some(want)
             })
             .collect();
-        let views: Vec<EvidenceView> = mine
+        let views = mine
             .iter()
-            .map(|r| EvidenceView {
-                // Fresh means artifact and environment match the evaluated ones.
-                fresh: r.evidence.artifact_match
-                    && r.evidence.environment_id.as_deref() == Some(req.environment_id.as_str()),
-                result: observation_of(r),
-                complete: r.evidence.collection_status == "complete",
-                confidence: r
-                    .evidence
-                    .observation
-                    .get("confidence")
-                    .and_then(|v| v.as_f64()),
+            .map(|r| {
+                let obs = &r.evidence.observation;
+                // Validated on write, so an unreadable result is stored-data damage.
+                let result = Observation::deserialize(&obs["result"])
+                    .map_err(|e| ApiError::corrupt("evidence observation", e, &rid.0))?;
+                Ok(EvidenceView {
+                    // Fresh: the artifact and environment match the evaluated ones.
+                    fresh: r.evidence.artifact_match
+                        && r.evidence.environment_id.as_deref()
+                            == Some(req.environment_id.as_str()),
+                    result,
+                    complete: r.evidence.collection_status == "complete",
+                    confidence: obs.get("confidence").and_then(|v| v.as_f64()),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<EvidenceView>, ApiError>>()?;
         let state = obligation_state(o, &views);
 
         // Record the evidence actually weighed (the fresh views).
@@ -162,7 +139,7 @@ pub async fn issue(
         });
         rows.push(VerdictObligationRow {
             obligation_id: o.id.clone(),
-            state: state_str(state).to_string(),
+            state: state.as_str().to_string(),
             evidence_ids,
             reason: Some(format!(
                 "{} fresh view(s) weighed",
@@ -188,7 +165,7 @@ pub async fn issue(
             contract_version: req.version as i32,
             artifact_digest: req.artifact_digest,
             evaluator_version: EVALUATOR_VERSION.to_string(),
-            decision: decision_str(decision).to_string(),
+            decision: decision.as_str().to_string(),
             accepted_scope,
             limitations: req.limitations,
             next_action: next_action_of(decision),

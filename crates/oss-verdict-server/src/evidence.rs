@@ -36,6 +36,7 @@ pub async fn attach(
 ) -> Result<Json<StoredEvidence>, ApiError> {
     let e = req.evidence;
     let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    e.validate().map_err(bad)?;
     let contract = st
         .store
         .get_contract_by_id(&e.tenant_id, e.contract_id)

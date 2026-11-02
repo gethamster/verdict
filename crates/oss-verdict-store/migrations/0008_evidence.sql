@@ -30,9 +30,16 @@ CREATE TABLE oss_verdict.evidence (
     check_run_id          BIGINT,
     observation           JSONB       NOT NULL DEFAULT '{}'::jsonb,
     limitations           TEXT[]      NOT NULL DEFAULT '{}',
-    collection_status     TEXT        NOT NULL,            -- e.g. 'complete' | 'partial'
+    collection_status     TEXT        NOT NULL CHECK (collection_status IN ('complete', 'partial')),
     artifact_match        BOOLEAN     NOT NULL,
     collected_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The verdict rules read observation.result and observation.confidence.
+    CONSTRAINT evidence_observation_result CHECK (
+        COALESCE(observation->>'result', '') IN ('pass', 'fail', 'error', 'skip')),
+    CONSTRAINT evidence_observation_confidence CHECK (
+        NOT (observation ? 'confidence')
+        OR (jsonb_typeof(observation->'confidence') = 'number'
+            AND (observation->>'confidence')::double precision BETWEEN 0 AND 1)),
     FOREIGN KEY (tenant_id, contract_id)
         REFERENCES oss_verdict.eval_contracts (tenant_id, id),
     FOREIGN KEY (tenant_id, attempt_id, contract_id)

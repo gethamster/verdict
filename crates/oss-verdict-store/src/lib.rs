@@ -149,6 +149,29 @@ pub struct NewEvidence {
     pub artifact_match: bool,
 }
 
+impl NewEvidence {
+    /// Check the fields the verdict rules read, so a malformed observation is
+    /// refused at write time instead of being judged as something else later.
+    /// Postgres enforces the same rules with CHECK constraints.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !matches!(
+            self.observation.get("result").and_then(|v| v.as_str()),
+            Some("pass" | "fail" | "error" | "skip")
+        ) {
+            return Err("observation.result must be one of pass, fail, error, skip");
+        }
+        if let Some(c) = self.observation.get("confidence") {
+            if !c.as_f64().is_some_and(|c| (0.0..=1.0).contains(&c)) {
+                return Err("observation.confidence must be a number from 0 to 1");
+            }
+        }
+        if !matches!(self.collection_status.as_str(), "complete" | "partial") {
+            return Err("collection_status must be complete or partial");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEvidence {
     pub id: i64,
