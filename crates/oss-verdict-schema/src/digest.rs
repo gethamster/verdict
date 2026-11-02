@@ -2,6 +2,7 @@
 //! envelope. The domain tag is deliberately independent of the repo name.
 
 use crate::jcs::{self, JcsError};
+use crate::obligation::{self, Obligation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,8 +18,15 @@ pub struct ContractInput {
     pub project: String,
     pub thread: String,
     pub version: u32,
-    /// Checks as opaque JSON (shape owned by M3 runner).
+    /// Checks as opaque JSON (the catalogue of evidence producers the runner
+    /// interprets). Deliberately untyped; the typed Obligation layer rides
+    /// beside it in `obligations`.
     pub checks: serde_json::Value,
+    /// Typed obligations (harness §5.2). Additive and skip-if-empty: a contract
+    /// with none serializes without the key, so every pre-M3 contract keeps its
+    /// existing digest and `DIGEST_VERSION` stays 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<Obligation>,
     pub decision_refs: Vec<String>,
     /// path -> sha256 hex of test/fixture files the contract depends on.
     pub content_hashes: std::collections::BTreeMap<String, String>,
@@ -32,8 +40,11 @@ pub enum DigestError {
     Shape(String),
 }
 
-/// `sha256:<hex>` digest of a contract.
+/// `sha256:<hex>` digest of a contract. A malformed obligation set (e.g.
+/// duplicate ids) is rejected here, so it is never silently frozen.
 pub fn contract_digest(input: &ContractInput) -> Result<String, DigestError> {
+    obligation::validate_obligations(&input.obligations)
+        .map_err(|e| DigestError::Shape(e.to_string()))?;
     let body = serde_json::to_value(input).map_err(|e| DigestError::Shape(e.to_string()))?;
     digest_value(&body)
 }
