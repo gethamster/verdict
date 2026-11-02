@@ -51,6 +51,17 @@ pub enum ObligationState {
     Inconclusive,
 }
 
+impl ObligationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::Contradicted => "contradicted",
+            Self::Unknown => "unknown",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
 /// A delivery decision from the gate (harness §3.3 / §10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +71,18 @@ pub enum Decision {
     GatherEvidence,
     NeedsClarification,
     Blocked,
+}
+
+impl Decision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::GatherEvidence => "gather_evidence",
+            Self::NeedsClarification => "needs_clarification",
+            Self::Blocked => "blocked",
+        }
+    }
 }
 
 /// Assign one obligation a state from its fresh Evidence (harness §10.1,

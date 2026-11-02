@@ -15,7 +15,7 @@ CREATE TABLE oss_verdict.verdicts (
     evaluator_version     TEXT        NOT NULL,
     decision              TEXT        NOT NULL CHECK (decision IN
                               ('accept','reject','gather_evidence','needs_clarification','blocked')),
-    accepted_scope        JSONB,                           -- null unless decision = accept
+    accepted_scope        JSONB,                           -- set exactly when decision = accept
     limitations           TEXT[]      NOT NULL DEFAULT '{}',
     next_action           TEXT,
     runner_id             TEXT        NOT NULL,
@@ -26,6 +26,8 @@ CREATE TABLE oss_verdict.verdicts (
     CONSTRAINT verdicts_identity
         UNIQUE (contract_id, contract_version, artifact_digest, evaluator_version),
     CONSTRAINT verdicts_tenant_id_key UNIQUE (tenant_id, id),
+    CONSTRAINT verdicts_scope_iff_accept
+        CHECK ((decision = 'accept') = (accepted_scope IS NOT NULL)),
     FOREIGN KEY (tenant_id, contract_id)
         REFERENCES oss_verdict.eval_contracts (tenant_id, id)
 );

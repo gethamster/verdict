@@ -183,3 +183,76 @@ async fn absent_evidence_gathers() {
     assert_eq!(v["obligations"][0]["state"], "unknown");
     assert!(v["accepted_scope"].is_null());
 }
+
+/// Freeze the contract and register the attempt; returns the app and contract id.
+async fn setup(freeze: serde_json::Value) -> (axum::Router, i64) {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    let (s, c) = send(&app, "POST", "/v1/contracts", Some("c"), Some(freeze)).await;
+    assert_eq!(s, 202, "freeze");
+    let id = c["contract"]["id"].as_i64().unwrap();
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/attempts",
+        Some("a"),
+        Some(attempt_body(id)),
+    )
+    .await;
+    assert_eq!(s, 202, "attempt");
+    (app, id)
+}
+
+#[tokio::test]
+async fn malformed_evidence_is_refused_not_misjudged() {
+    let (app, id) = setup(freeze_body()).await;
+    let cases = [
+        ("result", serde_json::json!({"result": "FAIL"})),
+        ("result", serde_json::json!({})),
+        (
+            "confidence",
+            serde_json::json!({"result": "pass", "confidence": "0.9"}),
+        ),
+        (
+            "confidence",
+            serde_json::json!({"result": "pass", "confidence": 1.5}),
+        ),
+    ];
+    for (i, (field, observation)) in cases.into_iter().enumerate() {
+        let mut body = evidence_body(id, "pass");
+        body["observation"] = observation;
+        let (s, b) = send(
+            &app,
+            "POST",
+            "/v1/evidence",
+            Some(&format!("e{i}")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(s, 400, "case {i}");
+        assert!(b["error"]["message"].as_str().unwrap().contains(field));
+    }
+    let mut body = evidence_body(id, "pass");
+    body["collection_status"] = "Complete".into();
+    let (s, _) = send(&app, "POST", "/v1/evidence", Some("es"), Some(body)).await;
+    assert_eq!(s, 400, "collection_status");
+}
+
+#[tokio::test]
+async fn contract_without_mandatory_obligations_is_not_judged() {
+    let mut freeze = freeze_body();
+    freeze["obligations"][0]["mandatory"] = false.into();
+    let (app, _) = setup(freeze).await;
+    let (s, b) = send(
+        &app,
+        "POST",
+        "/v1/verdicts",
+        Some("v"),
+        Some(verdict_body()),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(b["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("mandatory"));
+}

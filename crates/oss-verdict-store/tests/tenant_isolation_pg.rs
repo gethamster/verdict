@@ -240,3 +240,38 @@ async fn evidence_check_run_must_belong_to_the_same_contract(pool: sqlx::PgPool)
         Err(StoreError::Conflict(_))
     ));
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn database_refuses_malformed_evidence_and_scope(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool.clone());
+    let c = s.insert_contract(contract("org_a")).await.unwrap();
+    s.insert_attempt(attempt("org_a", "at", c.id))
+        .await
+        .unwrap();
+    s.insert_artifact(artifact("org_a", "sha256:a"))
+        .await
+        .unwrap();
+    let mut bad = evidence("org_a", c.id, "at", "sha256:a");
+    bad.collection_status = "Complete".into();
+    assert!(s.insert_evidence(bad).await.is_err(), "collection_status");
+    let mut bad = evidence("org_a", c.id, "at", "sha256:a");
+    bad.observation = serde_json::json!({"result": "FAIL"});
+    assert!(s.insert_evidence(bad).await.is_err(), "result");
+
+    // accepted_scope is set exactly when the decision is accept.
+    for (decision, scope) in [("accept", None), ("reject", Some(serde_json::json!({})))] {
+        let r = sqlx::query(
+            "INSERT INTO oss_verdict.verdicts (contract_id, contract_version, artifact_digest,
+                 evaluator_version, decision, accepted_scope, runner_id, tenant_id,
+                 principal_issuer, principal_subject)
+             VALUES ($1, 1, 'sha256:a', 'e', $2, $3, 'r', 'org_a', 'i', 's')",
+        )
+        .bind(c.id)
+        .bind(decision)
+        .bind(scope)
+        .execute(&pool)
+        .await;
+        assert!(r.is_err(), "{decision} with mismatched scope");
+    }
+}

@@ -151,6 +151,7 @@ impl Store for MemStore {
 
     async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
         self.up()?;
+        e.validate().map_err(|m| StoreError::Conflict(m.into()))?;
         // Mirror the foreign keys: the contract, attempt and artifact must all
         // belong to the evidence's organization, and the attempt must belong to
         // the evidence's contract. Check runs are not held in memory, so any
