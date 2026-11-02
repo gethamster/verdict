@@ -1,0 +1,163 @@
+//! Tenant (organization) isolation on the M3 tables, against Postgres. Mirrors
+//! `tenant_isolation_mem.rs` but exercises the composite primary/foreign keys in
+//! the migrations. Needs Postgres:
+//! DATABASE_URL=postgres://... cargo test -p oss-verdict-store -- --ignored
+use oss_verdict_store::pg::MIGRATOR;
+use oss_verdict_store::{
+    ContractKey, NewArtifact, NewAttempt, NewContract, NewEvidence, PgStore, Store, StoreError,
+};
+
+fn contract(tenant: &str) -> NewContract {
+    NewContract {
+        key: ContractKey {
+            tenant: tenant.into(),
+            project: "p".into(),
+            thread: "x".into(),
+            version: 1,
+        },
+        digest: "sha256:aa".into(),
+        author_model: "claude-opus-5.5".into(),
+        checks: serde_json::json!([]),
+        decision_refs: vec![],
+        content_hashes: serde_json::json!({}),
+    }
+}
+
+fn attempt(tenant: &str, id: &str, contract_id: i64) -> NewAttempt {
+    NewAttempt {
+        id: id.into(),
+        thread_id: "x".into(),
+        contract_id,
+        tenant_id: tenant.into(),
+        project_id: "p".into(),
+        principal_issuer: "iss".into(),
+        principal_subject: "sub".into(),
+        model_provider: None,
+        model_version: None,
+        generation_settings: None,
+        toolset_version: None,
+        shim_policy_version: None,
+        active_shims: vec![],
+        environment_id: Some("env_4".into()),
+        input_artifact_digest: None,
+        budget: None,
+    }
+}
+
+fn artifact(tenant: &str, digest: &str) -> NewArtifact {
+    NewArtifact {
+        artifact_digest: digest.into(),
+        kind: "git_tree".into(),
+        reference: None,
+        thread_id: "x".into(),
+        tenant_id: tenant.into(),
+        principal_issuer: "iss".into(),
+        principal_subject: "sub".into(),
+    }
+}
+
+fn evidence(tenant: &str, contract_id: i64, attempt_id: &str, digest: &str) -> NewEvidence {
+    NewEvidence {
+        contract_id,
+        obligation_id: "o1".into(),
+        attempt_id: attempt_id.into(),
+        artifact_digest: digest.into(),
+        environment_id: Some("env_4".into()),
+        procedure_id: Some("chk".into()),
+        procedure_version: None,
+        producer_identity: None,
+        tenant_id: tenant.into(),
+        principal_issuer: "iss".into(),
+        principal_subject: "sub".into(),
+        check_run_id: None,
+        observation: serde_json::json!({"result": "pass"}),
+        limitations: vec![],
+        collection_status: "complete".into(),
+        artifact_match: true,
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn same_digest_two_orgs_stays_separate(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool.clone());
+    let a = s.insert_contract(contract("org_a")).await.unwrap();
+    let b = s.insert_contract(contract("org_b")).await.unwrap();
+
+    s.insert_artifact(artifact("org_a", "sha256:same"))
+        .await
+        .unwrap();
+    s.insert_artifact(artifact("org_b", "sha256:same"))
+        .await
+        .unwrap();
+    // Two distinct rows share the digest, one per organization.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oss_verdict.artifacts WHERE artifact_digest = 'sha256:same'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2, "same digest in two orgs is two rows");
+    // Re-registering within the same organization is a conflict.
+    assert!(matches!(
+        s.insert_artifact(artifact("org_a", "sha256:same")).await,
+        Err(StoreError::Conflict(_))
+    ));
+
+    // Each organization attaches evidence against its own copy.
+    s.insert_attempt(attempt("org_a", "at_a", a.id))
+        .await
+        .unwrap();
+    s.insert_attempt(attempt("org_b", "at_b", b.id))
+        .await
+        .unwrap();
+    s.insert_evidence(evidence("org_a", a.id, "at_a", "sha256:same"))
+        .await
+        .unwrap();
+    s.insert_evidence(evidence("org_b", b.id, "at_b", "sha256:same"))
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn evidence_cannot_bind_another_orgs_attempt(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool);
+    let a = s.insert_contract(contract("org_a")).await.unwrap();
+    let b = s.insert_contract(contract("org_b")).await.unwrap();
+    s.insert_attempt(attempt("org_a", "at_a", a.id))
+        .await
+        .unwrap();
+    s.insert_artifact(artifact("org_b", "sha256:b"))
+        .await
+        .unwrap();
+
+    // org_b evidence pointing at org_a's attempt id trips the composite FK.
+    assert!(matches!(
+        s.insert_evidence(evidence("org_b", b.id, "at_a", "sha256:b"))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn evidence_cannot_bind_another_orgs_artifact(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool);
+    let _a = s.insert_contract(contract("org_a")).await.unwrap();
+    let b = s.insert_contract(contract("org_b")).await.unwrap();
+    s.insert_attempt(attempt("org_b", "at_b", b.id))
+        .await
+        .unwrap();
+    // Only org_a registers this digest.
+    s.insert_artifact(artifact("org_a", "sha256:only_a"))
+        .await
+        .unwrap();
+
+    // org_b evidence pointing at org_a's artifact digest trips the composite FK.
+    assert!(matches!(
+        s.insert_evidence(evidence("org_b", b.id, "at_b", "sha256:only_a"))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+}
