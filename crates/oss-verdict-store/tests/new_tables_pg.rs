@@ -1,10 +1,11 @@
-//! Mirrors frozen contract intent c10 (plan §4.3): the M3 tables are
-//! insert-only, evidence has no decision column (role separation), and the
-//! store methods round-trip. Needs Postgres via DATABASE_URL.
+//! Store methods round-trip on the obligation, attempt, artifact, evidence and
+//! verdict tables, and a verdict identity is unique. Insert-only behaviour is
+//! covered by contract/tests/c10_verdict_immutability.rs. Needs Postgres via
+//! DATABASE_URL.
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewArtifact, NewAttempt, NewContract, NewEvidence, NewVerdict,
-    PgStore, Store, VerdictObligationRow,
+    PgStore, Store, StoreError, VerdictObligationRow,
 };
 
 fn contract() -> NewContract {
@@ -79,7 +80,7 @@ fn evidence(contract_id: i64) -> NewEvidence {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs Postgres via DATABASE_URL"]
-async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
+async fn new_tables_round_trip(pool: sqlx::PgPool) {
     let s = PgStore::from_pool(pool.clone());
 
     // Round-trip: freeze a contract carrying obligations, then register the
@@ -171,7 +172,7 @@ async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
             artifact_digest: "sha256:deadbeef".into(),
             evaluator_version: "oss-verdict-evaluator-1".into(),
             decision: "accept".into(),
-            accepted_scope: None,
+            accepted_scope: Some(serde_json::json!({"artifact": "sha256:deadbeef"})),
             limitations: vec![],
             next_action: None,
             runner_id: "runner".into(),
@@ -181,41 +182,5 @@ async fn new_tables_round_trip_and_are_insert_only(pool: sqlx::PgPool) {
             obligations: vec![],
         })
         .await
-        .is_err());
-
-    // Insert-only: UPDATE and DELETE are rejected by the trigger on every new
-    // table (column named per table so the statement parses and the trigger,
-    // not a missing column, is what rejects it).
-    for (t, col) in [
-        ("oss_verdict.verdict_obligations", "obligation_id"),
-        ("oss_verdict.verdicts", "runner_id"),
-        ("oss_verdict.evidence", "obligation_id"),
-        ("oss_verdict.attempts", "thread_id"),
-        ("oss_verdict.artifacts", "kind"),
-    ] {
-        assert!(
-            sqlx::query(&format!("UPDATE {t} SET {col} = {col}"))
-                .execute(&pool)
-                .await
-                .is_err(),
-            "{t} UPDATE must be rejected"
-        );
-        assert!(
-            sqlx::query(&format!("DELETE FROM {t}"))
-                .execute(&pool)
-                .await
-                .is_err(),
-            "{t} DELETE must be rejected"
-        );
-    }
-
-    // Role separation: evidence carries no acceptance decision column.
-    let has_decision: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns
-         WHERE table_schema='oss_verdict' AND table_name='evidence' AND column_name='decision')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(!has_decision, "evidence must not have a decision column");
+        .is_err_and(|e| matches!(e, StoreError::Conflict(_))));
 }

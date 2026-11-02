@@ -1,6 +1,5 @@
-//! Mirrors frozen contract intent c11 (plan §4.3): freeze carries obligations
-//! under an Idempotency-Key, and a duplicate obligation id is rejected (400,
-//! not frozen). Uses the real app over MemStore.
+//! A frozen contract returns its obligations unchanged on read. Idempotency and
+//! duplicate-id rejection are covered by contract/tests/c11_freeze_obligations.rs.
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -40,30 +39,6 @@ async fn post(app: &axum::Router, key: &str, body: &str) -> u16 {
         .unwrap()
         .status()
         .as_u16()
-}
-
-#[tokio::test]
-async fn freeze_with_obligations_202_then_200_then_409() {
-    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
-    let b = body(serde_json::json!([obligation("o1", "claim A")]));
-    assert_eq!(
-        post(&app, "k", &b).await,
-        202,
-        "first freeze with obligations"
-    );
-    assert_eq!(post(&app, "k", &b).await, 200, "replay same key+body");
-    let changed = body(serde_json::json!([obligation("o1", "claim B")]));
-    assert_eq!(post(&app, "k", &changed).await, 409, "changed obligation");
-}
-
-#[tokio::test]
-async fn freeze_rejects_duplicate_obligation_ids() {
-    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
-    let dup = body(serde_json::json!([
-        obligation("dup", "A"),
-        obligation("dup", "B")
-    ]));
-    assert_eq!(post(&app, "k", &dup).await, 400, "duplicate ids not frozen");
 }
 
 #[tokio::test]

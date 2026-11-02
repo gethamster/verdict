@@ -159,17 +159,20 @@ pub fn compose(outcomes: &[ObligationOutcome]) -> Decision {
     }
 }
 
+// The single-rule cases are pinned by contract/tests/c8 and c9; these pin how
+// the rules combine.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::obligation::{EvidenceRequirement, ObligationKind, ObligationOrigin};
+    use Observation::{Error, Fail, Pass};
 
-    fn obl(mandatory: bool, min_confidence: Option<f64>) -> Obligation {
+    fn obl(min_confidence: Option<f64>) -> Obligation {
         Obligation {
             id: "o".into(),
             claim: "c".into(),
             kind: ObligationKind::Outcome,
-            mandatory,
+            mandatory: true,
             applicability: "always".into(),
             scope: "s".into(),
             evidence_requirement: EvidenceRequirement {
@@ -184,7 +187,7 @@ mod tests {
         }
     }
 
-    fn view(
+    fn v(
         fresh: bool,
         result: Observation,
         complete: bool,
@@ -198,126 +201,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fresh_pass_full_coverage_is_supported() {
-        let s = obligation_state(
-            &obl(true, None),
-            &[view(true, Observation::Pass, true, None)],
-        );
-        assert_eq!(s, ObligationState::Supported);
+    fn state(min: Option<f64>, views: &[EvidenceView]) -> ObligationState {
+        obligation_state(&obl(min), views)
     }
 
     #[test]
-    fn fresh_fail_is_contradicted() {
-        let s = obligation_state(
-            &obl(true, None),
-            &[view(true, Observation::Fail, true, None)],
-        );
-        assert_eq!(s, ObligationState::Contradicted);
-    }
-
-    #[test]
-    fn absent_evidence_is_unknown() {
+    fn a_fresh_fail_contradicts_whatever_else_is_present() {
+        use ObligationState::Contradicted;
         assert_eq!(
-            obligation_state(&obl(true, None), &[]),
-            ObligationState::Unknown
+            state(
+                None,
+                &[v(true, Pass, true, None), v(true, Fail, true, None)]
+            ),
+            Contradicted
+        );
+        assert_eq!(
+            state(
+                None,
+                &[v(true, Error, true, None), v(true, Fail, true, None)]
+            ),
+            Contradicted
+        );
+        assert_eq!(
+            state(None, &[v(true, Fail, false, None)]),
+            Contradicted,
+            "partial fail"
+        );
+        assert_eq!(
+            state(Some(0.9), &[v(true, Fail, true, Some(0.1))]),
+            Contradicted,
+            "low-confidence fail"
         );
     }
 
     #[test]
-    fn stale_evidence_is_unknown() {
-        let s = obligation_state(
-            &obl(true, None),
-            &[view(false, Observation::Pass, true, None)],
-        );
-        assert_eq!(s, ObligationState::Unknown);
+    fn stale_evidence_cannot_contradict() {
+        let views = [v(false, Fail, true, None), v(true, Pass, true, None)];
+        assert_eq!(state(None, &views), ObligationState::Supported);
     }
 
     #[test]
-    fn error_or_skip_is_unknown() {
-        for r in [Observation::Error, Observation::Skip] {
-            let s = obligation_state(&obl(true, None), &[view(true, r, true, None)]);
-            assert_eq!(s, ObligationState::Unknown);
+    fn confidence_threshold_is_inclusive_and_missing_confidence_is_insufficient() {
+        assert_eq!(
+            state(Some(0.8), &[v(true, Pass, true, Some(0.8))]),
+            ObligationState::Supported
+        );
+        assert_eq!(
+            state(Some(0.8), &[v(true, Pass, true, None)]),
+            ObligationState::Inconclusive
+        );
+    }
+
+    #[test]
+    fn reject_takes_precedence_over_gather_and_optional_never_blocks() {
+        use ObligationState::{Contradicted, Unknown};
+        let o = |mandatory, state| ObligationOutcome { mandatory, state };
+        assert_eq!(
+            compose(&[o(true, Unknown), o(true, Contradicted)]),
+            Decision::Reject
+        );
+        assert_eq!(
+            compose(&[o(true, Unknown), o(false, Contradicted)]),
+            Decision::GatherEvidence
+        );
+    }
+
+    #[test]
+    fn wire_names_match_serde() {
+        for s in [
+            ObligationState::Supported,
+            ObligationState::Contradicted,
+            ObligationState::Unknown,
+            ObligationState::Inconclusive,
+        ] {
+            assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
         }
-    }
-
-    #[test]
-    fn partial_coverage_is_inconclusive() {
-        let s = obligation_state(
-            &obl(true, None),
-            &[view(true, Observation::Pass, false, None)],
-        );
-        assert_eq!(s, ObligationState::Inconclusive);
-    }
-
-    #[test]
-    fn contradictory_fresh_evidence_is_inconclusive() {
-        // A fresh pass and a fresh blocked view disagree without a clean
-        // falsifier: both are retained, the claim is not resolved.
-        let s = obligation_state(
-            &obl(true, None),
-            &[
-                view(true, Observation::Pass, true, None),
-                view(true, Observation::Error, true, None),
-            ],
-        );
-        assert_eq!(s, ObligationState::Inconclusive);
-    }
-
-    #[test]
-    fn confidence_below_threshold_is_inconclusive() {
-        let s = obligation_state(
-            &obl(true, Some(0.9)),
-            &[view(true, Observation::Pass, true, Some(0.5))],
-        );
-        assert_eq!(s, ObligationState::Inconclusive);
-    }
-
-    #[test]
-    fn gate_rejects_on_contradicted_and_never_offsets() {
-        let out = [
-            ObligationOutcome {
-                mandatory: true,
-                state: ObligationState::Supported,
-            },
-            ObligationOutcome {
-                mandatory: true,
-                state: ObligationState::Contradicted,
-            },
-            ObligationOutcome {
-                mandatory: true,
-                state: ObligationState::Supported,
-            },
-        ];
-        assert_eq!(compose(&out), Decision::Reject);
-    }
-
-    #[test]
-    fn gate_gathers_on_unknown_or_inconclusive() {
-        let out = [ObligationOutcome {
-            mandatory: true,
-            state: ObligationState::Unknown,
-        }];
-        assert_eq!(compose(&out), Decision::GatherEvidence);
-        let out = [ObligationOutcome {
-            mandatory: true,
-            state: ObligationState::Inconclusive,
-        }];
-        assert_eq!(compose(&out), Decision::GatherEvidence);
-    }
-
-    #[test]
-    fn gate_accepts_all_mandatory_supported_optional_ignored() {
-        let out = [
-            ObligationOutcome {
-                mandatory: true,
-                state: ObligationState::Supported,
-            },
-            ObligationOutcome {
-                mandatory: false,
-                state: ObligationState::Contradicted,
-            },
-        ];
-        assert_eq!(compose(&out), Decision::Accept);
+        for d in [
+            Decision::Accept,
+            Decision::Reject,
+            Decision::GatherEvidence,
+            Decision::NeedsClarification,
+            Decision::Blocked,
+        ] {
+            assert_eq!(serde_json::to_value(d).unwrap(), d.as_str());
+        }
     }
 }
