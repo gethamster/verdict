@@ -1,16 +1,23 @@
 //! Storage for oss-verdict' own tables (Postgres via sqlx) plus a read-only
 //! seam over raw OTel data in ClickHouse.
 
+pub mod canon;
+pub mod fact;
 pub mod mem;
 pub mod otel;
+pub mod otlp;
 pub mod pg;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use fact::{
+    ingest, Checkpoint, FactStore, IngestStats, MemFactStore, SpanConflict, UpsertOutcome,
+};
 pub use mem::MemStore;
-pub use pg::PgStore;
+pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};
+pub use pg::{PgFactStore, PgStore};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
