@@ -55,14 +55,14 @@ pub struct StoredContract {
     pub id: i64,
     #[serde(flatten)]
     pub contract: NewContract,
-    /// The typed obligations frozen with the contract (JSON array). Empty for
-    /// pre-M3 contracts.
+    /// The typed obligations frozen with the contract (JSON array). Empty for a
+    /// contract frozen without obligations.
     #[serde(default)]
     pub obligations: serde_json::Value,
     pub frozen_at: DateTime<Utc>,
 }
 
-/// Register an Attempt (harness §7.1). `id` is caller-supplied. `tenant_id` is
+/// Register an Attempt. `id` is caller-supplied. `tenant_id` is
 /// the organization; `principal_*` are stored verbatim and not verified.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewAttempt {
@@ -100,7 +100,7 @@ pub struct StoredAttempt {
     pub started_at: DateTime<Utc>,
 }
 
-/// Record an Artifact (harness §8.2). `artifact_digest` is opaque and stored
+/// Record an Artifact. `artifact_digest` is opaque and stored
 /// verbatim; the service never recomputes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewArtifact {
@@ -121,10 +121,10 @@ pub struct StoredArtifact {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// Attach Evidence to an obligation (harness §8.2). `check_run_id` references the
+/// Attach Evidence to an obligation. `check_run_id` references the
 /// raw Observation when the producer is a Check; `observation` carries the
-/// structured result otherwise. There is no decision field here (role
-/// separation, §9.3).
+/// structured result otherwise. There is no decision field here: a
+/// producer records observations and cannot write the acceptance decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewEvidence {
     pub contract_id: i64,
@@ -192,7 +192,7 @@ pub struct EvidenceFilter {
     pub artifact_digest: Option<String>,
 }
 
-/// One per-obligation row of a Verdict (harness §10.3). The server computes
+/// One per-obligation row of a Verdict. The server computes
 /// `state` via the frozen schema rules; the store persists it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerdictObligationRow {
@@ -204,7 +204,7 @@ pub struct VerdictObligationRow {
     pub reason: Option<String>,
 }
 
-/// Issue a Verdict (harness §10.3). Binds one `(contract_version,
+/// Issue a Verdict. Unique per `(contract_id, contract_version,
 /// artifact_digest, evaluator_version)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewVerdict {
@@ -260,7 +260,7 @@ pub trait Store: Send + Sync + 'static {
         self.insert_contract_with_obligations(c, serde_json::Value::Array(Vec::new()))
             .await
     }
-    /// Freeze a contract together with its typed obligations (M3). Insert-only.
+    /// Freeze a contract together with its typed obligations. Insert-only.
     async fn insert_contract_with_obligations(
         &self,
         c: NewContract,
@@ -283,7 +283,9 @@ pub trait Store: Send + Sync + 'static {
         id: &str,
     ) -> Result<Option<StoredAttempt>, StoreError>;
 
-    /// Record an Artifact. Insert-only; a repeated digest is a `Conflict`.
+    /// Record an Artifact. Insert-only; a repeated `(tenant_id, artifact_digest)`
+    /// is a `Conflict`, and the same digest in another organization is a
+    /// separate row.
     async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError>;
 
     /// Attach Evidence to an obligation. Insert-only.
@@ -300,7 +302,7 @@ pub trait Store: Send + Sync + 'static {
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError>;
 
     /// Issue a Verdict with its per-obligation rows in one transaction.
-    /// Insert-only; a repeated `(contract_version, artifact_digest,
+    /// Insert-only; a repeated `(contract_id, contract_version, artifact_digest,
     /// evaluator_version)` is a `Conflict`.
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError>;
     async fn get_verdict(

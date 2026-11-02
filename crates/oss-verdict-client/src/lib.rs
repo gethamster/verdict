@@ -1,7 +1,6 @@
 //! Typed Rust client (stub). No HTTP transport yet; TS/Python clients later.
-//! The methods mirror the service's write/read surface (plan §3.1). Bodies are
-//! passed as JSON so the client stays dependency-light (no store/sqlx); typing
-//! them tightly is deferred to when the transport lands.
+//! The methods mirror the service's write/read surface. Bodies are
+//! passed as JSON so the client stays free of store and sqlx dependencies.
 
 use oss_verdict_schema::digest::ContractInput;
 

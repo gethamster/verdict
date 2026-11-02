@@ -1,4 +1,4 @@
-//! `/v1/attempts` — register an Attempt (harness §7.1) and look one up. The
+//! `/v1/attempts` — register an Attempt and look one up. The
 //! acting principal rides in the body and is stored verbatim, not verified.
 
 use crate::{error::ApiError, request_id::RequestId, AppState};

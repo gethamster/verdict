@@ -1,7 +1,7 @@
--- M3: Artifact (harness §8.2) — the exact deliverable or external state under
+-- Artifact: the exact deliverable or external state under
 -- evaluation, keyed by a caller-supplied opaque `artifact_digest` (e.g. a git
--- tree/commit sha). The service stores it verbatim and does NOT recompute it
--- (OQ-6); it is the join key for evidence freshness. Insert-only.
+-- tree/commit sha). The service stores it verbatim and does NOT recompute it;
+-- it is the join key for evidence freshness. Insert-only.
 --
 -- The digest is scoped to the organization: the PRIMARY KEY is
 -- (tenant_id, artifact_digest), so the same digest registered by two

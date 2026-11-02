@@ -1,5 +1,5 @@
 //! The four-state obligation verdict and the gate logic that composes
-//! obligations into a delivery decision (harness §10). Pure: these are the
+//! obligations into a delivery decision. Pure: these are the
 //! frozen oracle rules, independent of storage or transport.
 //!
 //! This is the obligation-level judgment, one layer above the per-check
@@ -11,12 +11,12 @@ use crate::obligation::Obligation;
 use serde::{Deserialize, Serialize};
 
 /// Version of the decision rules in this module, recorded on every Verdict.
-/// Changing any rule below is a change to the oracle and requires a new plan
-/// gate and a re-freeze; the evaluator is never loosened in-session.
+/// Bump it whenever a rule below changes, so every stored Verdict says which
+/// rules produced it.
 pub const EVALUATOR_VERSION: &str = "oss-verdict-evaluator-1";
 
 /// The recorded result of a single check or procedure — the Observation axis
-/// (harness §8.1), distinct from the obligation state.
+///, distinct from the obligation state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Observation {
@@ -26,11 +26,11 @@ pub enum Observation {
     Skip,
 }
 
-/// One Evidence row reduced to what the rules weigh (harness §2.1).
+/// One Evidence row reduced to what the rules weigh.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceView {
     /// `artifact_match` holds and the environment matches the evaluated one. A
-    /// stale view is invalidated (§8.5) and cannot establish anything.
+    /// stale view is invalidated and cannot establish anything.
     pub fresh: bool,
     /// The Observation this view carries.
     pub result: Observation,
@@ -41,7 +41,7 @@ pub struct EvidenceView {
     pub confidence: Option<f64>,
 }
 
-/// The four obligation states (harness §10.1).
+/// The four obligation states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObligationState {
@@ -62,7 +62,7 @@ impl ObligationState {
     }
 }
 
-/// A delivery decision from the gate (harness §3.3 / §10.2).
+/// A delivery decision from the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -85,8 +85,15 @@ impl Decision {
     }
 }
 
-/// Assign one obligation a state from its fresh Evidence (harness §10.1,
-/// evaluated in the order of §2.2).
+/// Assign one obligation a state from its Evidence. Only fresh views count,
+/// and the rules apply in this order:
+///
+/// 1. no fresh view: `unknown`;
+/// 2. any fresh `fail`: `contradicted`;
+/// 3. no fresh `pass` (only `error`/`skip`): `unknown`;
+/// 4. any `error`/`skip`, partial coverage or confidence below the
+///    obligation's `min_confidence`: `inconclusive`;
+/// 5. otherwise `supported`.
 ///
 /// `unknown` = no valid observation to weigh; `inconclusive` = observations
 /// exist but are insufficient, partial or contradictory. `error`/`skip`
@@ -101,7 +108,7 @@ pub fn obligation_state(obligation: &Obligation, views: &[EvidenceView]) -> Obli
     }
 
     // contradicted: a fresh view meets the falsifier (a check result = fail). A
-    // mandatory failure is never offset by other strengths (§10.2).
+    // mandatory failure is never offset by other strengths.
     if fresh.iter().any(|v| v.result == Observation::Fail) {
         return ObligationState::Contradicted;
     }
@@ -140,9 +147,14 @@ pub struct ObligationOutcome {
 }
 
 /// Compose obligation states into a delivery decision over **mandatory**
-/// obligations only (harness §10.2). Optional obligations are recorded but never
+/// obligations only. Optional obligations are recorded but never
 /// block acceptance, and a mandatory failure is never offset by unrelated
-/// supported obligations (core rule 6: never average away a mandatory failure).
+/// supported obligations: states are never averaged.
+///
+/// With no mandatory obligation the result is `Accept`; callers that must not
+/// accept vacuously check for that first, as the verdict endpoint does.
+/// `NeedsClarification` and `Blocked` are never returned here; they are
+/// reserved for callers that know why evidence is missing.
 pub fn compose(outcomes: &[ObligationOutcome]) -> Decision {
     let mandatory = || outcomes.iter().filter(|o| o.mandatory);
     if mandatory().any(|o| o.state == ObligationState::Contradicted) {

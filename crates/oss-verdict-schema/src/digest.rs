@@ -22,8 +22,8 @@ pub struct ContractInput {
     /// interprets). Deliberately untyped; the typed Obligation layer rides
     /// beside it in `obligations`.
     pub checks: serde_json::Value,
-    /// Typed obligations (harness §5.2). Additive and skip-if-empty: a contract
-    /// with none serializes without the key, so every pre-M3 contract keeps its
+    /// Typed obligations. Additive and skip-if-empty: a contract
+    /// with none serializes without the key, so every contract frozen without obligations keeps its
     /// existing digest and `DIGEST_VERSION` stays 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obligations: Vec<Obligation>,

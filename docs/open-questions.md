@@ -51,23 +51,16 @@ New / raised OPEN:
   to the still-**OPEN** raw TTL.
 - `supabuild.event.id`: proposed new attribute (see `docs/supabuild-attributes.md`).
 
-## M3 (contracts and checks, 2 Nov 2026)
+## Obligations, evidence and verdicts (2 Nov 2026)
 
-- **Tenant key is the organization.** The M3 tables (`attempts`, `artifacts`,
-  `evidence`, `verdicts`) carry `tenant_id` meaning the **organization**. Nothing
-  is keyed on email or on `team.id`. This supersedes OQ-10's "commit to no tenant
-  boundary": the organization is the boundary. The older `team.id`-as-tenant
-  **OPEN** still stands only for the pre-M3 OTel-derived tables (`span_facts`,
-  `event_facts`), which are untouched here.
-- **Acting principal is recorded but NOT verified. OPEN.** Each M3 write records
-  the acting principal verbatim as two columns, `principal_issuer` and
-  `principal_subject`, taken straight from the write request. The service does
-  **not** verify them. Ed25519 session-proof verification is a later milestone;
-  until it lands, these columns are a self-asserted claim, not an authenticated
-  identity, and must not be treated as authorization. No verification is faked.
-- **c5 migration-version collision (re-frozen at the M3 gate).** M3 adds
-  migrations `0005`–`0009`, so `migration_version()` is now `9`. The frozen
-  `contract/tests/c5_migrations.rs` still pins `Some(4)` and so fails under
-  `--ignored` until the reviewer re-freezes the oracle `4 -> 9` and regenerates
-  `MANIFEST.sha256`, exactly as M2 re-froze `3 -> 4`. The implementing session
-  does not touch `contract/`.
+- **Tenant key is the organization.** The `attempts`, `artifacts`, `evidence`
+  and `verdicts` tables carry `tenant_id` meaning the organization, and every
+  reference between them includes it. Nothing is keyed on email or `team.id`.
+  The `team.id` question above still applies to the OTel-derived tables
+  (`span_facts`, `event_facts`).
+- **Acting principal is recorded but NOT verified. OPEN.** Each write records
+  `principal_issuer` and `principal_subject` verbatim from the request. They
+  are a self-asserted claim, not an authenticated identity, and must not be
+  used for authorization until session proofs are verified.
+- **Migration version is 9.** Migrations `0005`-`0009` add the tables above,
+  and `contract/tests/c5_migrations.rs` pins `migration_version() == Some(9)`.
