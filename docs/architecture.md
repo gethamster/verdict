@@ -24,9 +24,9 @@ in Postgres via `FactStore` (`crates/oss-verdict-store`):
   `watermark - overlap` window so late/out-of-order spans within raw retention
   are not missed, and the insert-only facts make the overlap idempotent.
 
-Migration `0004_dedup_facts.sql` adds these tables. Note: this raises
-`migration_version` to 4, which collides with the frozen `c5` oracle pinned at
-3 — raised in `docs/open-questions.md`, not worked around.
+Migration `0004_dedup_facts.sql` adds these tables. This raises
+`migration_version` to 4; the frozen `c5` oracle was re-frozen from 3 to 4 at
+the M2 gate (code-owner approved) — see `docs/open-questions.md`.
 
 - **schema** (pure) holds the names and the digest. The contract digest is `sha256:` plus hex of SHA-256(`"supabuild.eval-contract"` ‖ 0x00 ‖ JCS({digest_version:1, contract:{tenant, project, thread, version, checks, decision_refs, content_hashes}})). Duplicate JSON keys are rejected. The domain tag doesn't depend on the repo name, so a rename doesn't change digests.
 - **store** has `Store` (Postgres, plus MemStore for tests) and `OtelReader` (a ClickHouse stub). Contracts are unique on (tenant, project, thread, version). Triggers make contracts and check runs insert-only.

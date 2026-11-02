@@ -24,13 +24,13 @@ otelcol-contrib v0.164.0, clickhouse exporter) on a Docker-less box:
   `otel_traces` (no `EventName` column on traces).
 
 New / raised OPEN:
-- **c5 migration-version collision (must re-freeze at the M2 gate).** The M2 card
+- **c5 migration-version collision (re-frozen at the M2 gate).** The M2 card
   requires a 4th migration (`0004_dedup_facts.sql`, the Postgres dedup tables),
   so `PgStore::migration_version()` is now `4`. The frozen contract test
-  `contract/tests/c5_migrations.rs` pins `Some(3)` and was **not** edited
-  (D-022). It is `#[ignore]`+`DATABASE_URL`-gated, so default `cargo test` and
-  `verify-contract.sh` stay green, but the DB-backed `--ignored` run fails on
-  that assertion until the reviewer re-freezes the oracle to `Some(4)`.
+  `contract/tests/c5_migrations.rs` previously pinned `Some(3)`, so the
+  DB-backed `--ignored` run failed on that assertion. Resolved: the code owner
+  approved re-freezing the oracle to `Some(4)` and `MANIFEST.sha256` was
+  regenerated — the only contract change for M2.
 - **Dedup key: trace/span id vs `supabuild.idempotency_key`.** `fixtures/README`
   and the frozen `c6` shape test treat the idempotency key as the dedup key
   ("sent twice, count once"), encoded as two `chat` spans with *different* span
