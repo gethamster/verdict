@@ -37,14 +37,22 @@ async fn send(
 fn freeze_body(tenant: &str) -> serde_json::Value {
     serde_json::json!({
         "tenant": tenant, "project": "p", "thread": "x", "version": 1,
-        "checks": [], "obligations": [], "decision_refs": [], "content_hashes": {},
+        "checks": [],
+        "obligations": [{
+            "id": "o1", "claim": "outcome holds", "kind": "outcome", "mandatory": true,
+            "applicability": "always", "scope": "s",
+            "evidence_requirement": {"producer": "chk", "required_coverage": "all"},
+            "acceptance_rule": "pass", "falsifier": "fail", "limitations": "l",
+            "origin": "explicit_user_requirement"
+        }],
+        "decision_refs": [], "content_hashes": {},
         "author_model": "claude-opus-5.5"
     })
 }
 
 fn attempt_body(tenant: &str, id: &str, contract_id: i64) -> serde_json::Value {
     serde_json::json!({
-        "id": id, "thread_id": "x", "contract_id": contract_id,
+        "id": id, "thread_id": format!("thread_{tenant}"), "contract_id": contract_id,
         "tenant_id": tenant, "project_id": "p",
         "principal_issuer": "iss", "principal_subject": "sub",
         "environment_id": "env_4"
@@ -105,10 +113,7 @@ async fn evidence_referencing_another_orgs_attempt_is_4xx() {
         Some(evidence_body("org_b", cb, "attempt_1", "sha256:art")),
     )
     .await;
-    assert!(
-        (400..500).contains(&s),
-        "cross-tenant attempt reference must be a 4xx, got {s}"
-    );
+    assert_eq!(s, 400, "an attempt id unknown in the caller's organization");
     assert!(
         body["error"]["code"].as_str().is_some(),
         "error envelope present"
@@ -160,4 +165,79 @@ async fn same_digest_two_orgs_each_attach_their_own() {
     )
     .await;
     assert_eq!(sb, 202, "org_b evidence");
+}
+
+#[tokio::test]
+async fn same_attempt_id_in_two_orgs_stays_separate() {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    let ca = freeze(&app, "org_a", "ca").await;
+    let cb = freeze(&app, "org_b", "cb").await;
+    for (tenant, c, key) in [("org_a", ca, "aa"), ("org_b", cb, "ab")] {
+        let body = attempt_body(tenant, "attempt_1", c);
+        let (s, _) = send(&app, "POST", "/v1/attempts", Some(key), Some(body)).await;
+        assert_eq!(s, 202, "{tenant} attempt");
+    }
+
+    // Each organization reads back its own attempt.
+    for tenant in ["org_a", "org_b"] {
+        let (s, a) = send(
+            &app,
+            "GET",
+            &format!("/v1/attempts/{tenant}/attempt_1"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(a["tenant_id"], tenant);
+        assert_eq!(a["thread_id"], format!("thread_{tenant}"));
+    }
+
+    // org_b's evidence binds org_b's attempt, never org_a's.
+    let (s, e) = send(
+        &app,
+        "POST",
+        "/v1/evidence",
+        Some("eb"),
+        Some(evidence_body("org_b", cb, "attempt_1", "sha256:art")),
+    )
+    .await;
+    assert_eq!(s, 202);
+    assert_eq!(e["tenant_id"], "org_b");
+
+    // Evidence reads are scoped: org_a sees nothing under org_b's contract.
+    let (s, rows) = send(
+        &app,
+        "GET",
+        &format!("/v1/evidence?tenant=org_a&contract={cb}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(rows, serde_json::json!([]));
+    let (_, rows) = send(
+        &app,
+        "GET",
+        &format!("/v1/evidence?tenant=org_b&contract={cb}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rows.as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn attempt_cannot_bind_another_orgs_contract() {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    let ca = freeze(&app, "org_a", "ca").await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/attempts",
+        Some("ab"),
+        Some(attempt_body("org_b", "attempt_1", ca)),
+    )
+    .await;
+    assert_eq!(s, 409);
 }

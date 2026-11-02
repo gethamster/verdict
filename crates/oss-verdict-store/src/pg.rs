@@ -188,6 +188,24 @@ impl Store for PgStore {
         row.map(|r| contract_from_row(&r)).transpose()
     }
 
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, tenant_id, project_id, thread_id, version, digest, author_model,
+                    checks, obligations, decision_refs, content_hashes, frozen_at
+             FROM oss_verdict.eval_contracts WHERE tenant_id=$1 AND id=$2",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(|r| contract_from_row(&r)).transpose()
+    }
+
     async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
         let row = sqlx::query(
             "INSERT INTO oss_verdict.attempts
@@ -223,14 +241,19 @@ impl Store for PgStore {
         attempt_from_row(&row)
     }
 
-    async fn get_attempt(&self, id: &str) -> Result<Option<StoredAttempt>, StoreError> {
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError> {
         let row = sqlx::query(
             "SELECT id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
                     principal_subject, model_provider, model_version, generation_settings,
                     toolset_version, shim_policy_version, active_shims, environment_id,
                     input_artifact_digest, budget, started_at
-             FROM oss_verdict.attempts WHERE id=$1",
+             FROM oss_verdict.attempts WHERE tenant_id=$1 AND id=$2",
         )
+        .bind(tenant_id)
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -305,11 +328,12 @@ impl Store for PgStore {
                     principal_issuer, principal_subject, check_run_id, observation, limitations,
                     collection_status, artifact_match, collected_at
              FROM oss_verdict.evidence
-             WHERE contract_id=$1
-               AND ($2::text IS NULL OR obligation_id=$2)
-               AND ($3::text IS NULL OR artifact_digest=$3)
+             WHERE tenant_id=$1 AND contract_id=$2
+               AND ($3::text IS NULL OR obligation_id=$3)
+               AND ($4::text IS NULL OR artifact_digest=$4)
              ORDER BY id",
         )
+        .bind(&f.tenant_id)
         .bind(f.contract_id)
         .bind(&f.obligation_id)
         .bind(&f.artifact_digest)
@@ -375,6 +399,7 @@ impl Store for PgStore {
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError> {
         let Some(header) = sqlx::query(
             "SELECT v.id, v.contract_id, v.contract_version, v.artifact_digest, v.evaluator_version,
@@ -383,14 +408,14 @@ impl Store for PgStore {
              FROM oss_verdict.verdicts v
              JOIN oss_verdict.eval_contracts c ON c.id = v.contract_id
              WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.thread_id=$3 AND c.version=$4
-               AND v.artifact_digest=$5
-             ORDER BY v.id DESC LIMIT 1",
+               AND v.artifact_digest=$5 AND v.evaluator_version=$6",
         )
         .bind(&key.tenant)
         .bind(&key.project)
         .bind(&key.thread)
         .bind(key.version as i32)
         .bind(artifact_digest)
+        .bind(evaluator_version)
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable)?

@@ -11,6 +11,9 @@
 -- never bind a contract, attempt or artifact owned by another. The `check_run_id`
 -- link to the raw Observation stays a plain FK (check_runs predates tenant
 -- scoping and is unchanged here).
+ALTER TABLE oss_verdict.check_runs
+    ADD CONSTRAINT check_runs_contract_key UNIQUE (id, contract_id);
+
 CREATE TABLE oss_verdict.evidence (
     id                    BIGSERIAL   PRIMARY KEY,
     contract_id           BIGINT      NOT NULL,
@@ -24,7 +27,7 @@ CREATE TABLE oss_verdict.evidence (
     tenant_id             TEXT        NOT NULL,            -- organization (tenant key)
     principal_issuer      TEXT        NOT NULL,            -- stored verbatim, unverified
     principal_subject     TEXT        NOT NULL,            -- stored verbatim, unverified
-    check_run_id          BIGINT      REFERENCES oss_verdict.check_runs (id),
+    check_run_id          BIGINT,
     observation           JSONB       NOT NULL DEFAULT '{}'::jsonb,
     limitations           TEXT[]      NOT NULL DEFAULT '{}',
     collection_status     TEXT        NOT NULL,            -- e.g. 'complete' | 'partial'
@@ -32,8 +35,12 @@ CREATE TABLE oss_verdict.evidence (
     collected_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (tenant_id, contract_id)
         REFERENCES oss_verdict.eval_contracts (tenant_id, id),
-    FOREIGN KEY (tenant_id, attempt_id)
-        REFERENCES oss_verdict.attempts (tenant_id, id),
+    FOREIGN KEY (tenant_id, attempt_id, contract_id)
+        REFERENCES oss_verdict.attempts (tenant_id, id, contract_id),
+    -- A check run belongs to a contract, and the contract to an organization, so
+    -- binding the run through (id, contract_id) keeps it in the same organization.
+    FOREIGN KEY (check_run_id, contract_id)
+        REFERENCES oss_verdict.check_runs (id, contract_id),
     FOREIGN KEY (tenant_id, artifact_digest)
         REFERENCES oss_verdict.artifacts (tenant_id, artifact_digest)
 );

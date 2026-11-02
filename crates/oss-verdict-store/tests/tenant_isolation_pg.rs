@@ -161,3 +161,82 @@ async fn evidence_cannot_bind_another_orgs_artifact(pool: sqlx::PgPool) {
         Err(StoreError::Conflict(_))
     ));
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn attempt_cannot_bind_another_orgs_contract(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool);
+    let a = s.insert_contract(contract("org_a")).await.unwrap();
+    assert!(matches!(
+        s.insert_attempt(attempt("org_b", "at", a.id)).await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn same_attempt_id_two_orgs_reads_back_per_org(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool);
+    let a = s.insert_contract(contract("org_a")).await.unwrap();
+    let b = s.insert_contract(contract("org_b")).await.unwrap();
+    s.insert_attempt(attempt("org_a", "at", a.id))
+        .await
+        .unwrap();
+    s.insert_attempt(attempt("org_b", "at", b.id))
+        .await
+        .unwrap();
+    for (tenant, id) in [("org_a", a.id), ("org_b", b.id)] {
+        let got = s.get_attempt(tenant, "at").await.unwrap().unwrap();
+        assert_eq!(got.attempt.contract_id, id);
+    }
+    assert!(s.get_attempt("org_c", "at").await.unwrap().is_none());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn evidence_attempt_must_belong_to_the_same_contract(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool);
+    let c1 = s.insert_contract(contract("org_a")).await.unwrap();
+    let mut other = contract("org_a");
+    other.key.version = 2;
+    let c2 = s.insert_contract(other).await.unwrap();
+    s.insert_attempt(attempt("org_a", "at", c1.id))
+        .await
+        .unwrap();
+    s.insert_artifact(artifact("org_a", "sha256:a"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.insert_evidence(evidence("org_a", c2.id, "at", "sha256:a"))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn evidence_check_run_must_belong_to_the_same_contract(pool: sqlx::PgPool) {
+    let s = PgStore::from_pool(pool.clone());
+    let a = s.insert_contract(contract("org_a")).await.unwrap();
+    let b = s.insert_contract(contract("org_b")).await.unwrap();
+    let run_a: i64 = sqlx::query_scalar(
+        "INSERT INTO oss_verdict.check_runs (contract_id, head_commit, check_id, verdict, runner_id)
+         VALUES ($1, 'h', 'chk', 'pass', 'r') RETURNING id",
+    )
+    .bind(a.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    s.insert_attempt(attempt("org_b", "at", b.id))
+        .await
+        .unwrap();
+    s.insert_artifact(artifact("org_b", "sha256:b"))
+        .await
+        .unwrap();
+    let mut e = evidence("org_b", b.id, "at", "sha256:b");
+    e.check_run_id = Some(run_a);
+    assert!(matches!(
+        s.insert_evidence(e).await,
+        Err(StoreError::Conflict(_))
+    ));
+}

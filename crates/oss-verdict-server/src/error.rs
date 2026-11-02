@@ -62,6 +62,17 @@ impl ApiError {
     pub fn bad_request(msg: impl Into<String>, rid: &str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", msg, rid)
     }
+    /// Data the service wrote itself could not be read back: a server fault,
+    /// never the caller's. Logged with the request id.
+    pub fn corrupt(what: &str, err: impl std::fmt::Display, rid: &str) -> Self {
+        tracing::error!(request_id = rid, "{what} unreadable: {err}");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+            rid,
+        )
+    }
     /// Map a store error to the wire envelope: an outage is 503, an integrity
     /// conflict is 409, an unimplemented path is 501.
     pub fn from_store(e: StoreError, rid: &str) -> Self {

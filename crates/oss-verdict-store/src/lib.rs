@@ -160,6 +160,7 @@ pub struct StoredEvidence {
 /// Lookup filter for `query_evidence`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvidenceFilter {
+    pub tenant_id: String,
     pub contract_id: i64,
     pub obligation_id: Option<String>,
     pub artifact_digest: Option<String>,
@@ -240,10 +241,21 @@ pub trait Store: Send + Sync + 'static {
         obligations: serde_json::Value,
     ) -> Result<StoredContract, StoreError>;
     async fn get_contract(&self, key: &ContractKey) -> Result<Option<StoredContract>, StoreError>;
+    /// Look a contract up by its id within one organization.
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError>;
 
     /// Register an Attempt. Insert-only; a repeated id is a `Conflict`.
     async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError>;
-    async fn get_attempt(&self, id: &str) -> Result<Option<StoredAttempt>, StoreError>;
+    /// Attempt ids are unique only within an organization.
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError>;
 
     /// Record an Artifact. Insert-only; a repeated digest is a `Conflict`.
     async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError>;
@@ -260,6 +272,7 @@ pub trait Store: Send + Sync + 'static {
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError>;
 
     async fn idem_claim(
