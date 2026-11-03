@@ -2,7 +2,7 @@
 //! crate builds without a live database.
 
 use crate::canon::{EventFact, SpanFact};
-use crate::fact::{Checkpoint, FactStore, SpanConflict, UpsertOutcome};
+use crate::fact::{Checkpoint, EventConflict, FactStore, SpanConflict, UpsertOutcome};
 use crate::{
     ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
     NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
@@ -585,6 +585,14 @@ impl Store for PgStore {
     }
 }
 
+fn quarantine_outcome(rows_added: u64) -> UpsertOutcome {
+    if rows_added == 1 {
+        UpsertOutcome::Quarantined
+    } else {
+        UpsertOutcome::DuplicateIdentical
+    }
+}
+
 /// Postgres-backed [`FactStore`]: the canonical dedup state for raw OTel.
 #[derive(Clone)]
 pub struct PgFactStore {
@@ -649,7 +657,7 @@ impl FactStore for PgFactStore {
         .bind(f.end_unix_nano)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(write_err)?;
 
         if done.rows_affected() == 1 {
             return Ok(UpsertOutcome::Inserted);
@@ -665,24 +673,27 @@ impl FactStore for PgFactStore {
         .await
         .map_err(unavailable)?
         .try_get("payload_hash")
-        .map_err(unavailable)?;
+        .map_err(decode)?;
         if existing == f.payload_hash {
             return Ok(UpsertOutcome::DuplicateIdentical);
         }
-        sqlx::query(
+        // Record each distinct conflict once, so a rescan does not re-quarantine.
+        let added = sqlx::query(
             "INSERT INTO oss_verdict.span_fact_conflicts
                  (trace_id, span_id, existing_payload_hash, conflicting_payload_hash, conflicting_payload)
-             VALUES ($1,$2,$3,$4,$5)",
+             SELECT $1,$2,$3,$4,$5
+             WHERE NOT EXISTS (SELECT 1 FROM oss_verdict.span_fact_conflicts
+                               WHERE trace_id=$1 AND span_id=$2 AND conflicting_payload_hash=$4)",
         )
         .bind(&f.trace_id)
         .bind(&f.span_id)
         .bind(&existing)
         .bind(&f.payload_hash)
-        .bind(f.conflict_payload())
+        .bind(&f.payload)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
-        Ok(UpsertOutcome::Quarantined)
+        .map_err(write_err)?;
+        Ok(quarantine_outcome(added.rows_affected()))
     }
 
     async fn upsert_event(&self, f: &EventFact) -> Result<UpsertOutcome, StoreError> {
@@ -715,7 +726,7 @@ impl FactStore for PgFactStore {
         .bind(f.time_unix_nano)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(write_err)?;
 
         if done.rows_affected() == 1 {
             return Ok(UpsertOutcome::Inserted);
@@ -727,23 +738,25 @@ impl FactStore for PgFactStore {
                 .await
                 .map_err(unavailable)?
                 .try_get("payload_hash")
-                .map_err(unavailable)?;
+                .map_err(decode)?;
         if existing == f.payload_hash {
             return Ok(UpsertOutcome::DuplicateIdentical);
         }
-        sqlx::query(
+        let added = sqlx::query(
             "INSERT INTO oss_verdict.event_fact_conflicts
                  (event_id, existing_payload_hash, conflicting_payload_hash, conflicting_payload)
-             VALUES ($1,$2,$3,$4)",
+             SELECT $1,$2,$3,$4
+             WHERE NOT EXISTS (SELECT 1 FROM oss_verdict.event_fact_conflicts
+                               WHERE event_id=$1 AND conflicting_payload_hash=$3)",
         )
         .bind(&f.event_id)
         .bind(&existing)
         .bind(&f.payload_hash)
-        .bind(f.conflict_payload())
+        .bind(&f.payload)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
-        Ok(UpsertOutcome::Quarantined)
+        .map_err(write_err)?;
+        Ok(quarantine_outcome(added.rows_affected()))
     }
 
     async fn span_count(&self) -> Result<i64, StoreError> {
@@ -752,19 +765,20 @@ impl FactStore for PgFactStore {
             .await
             .map_err(unavailable)?
             .try_get("n")
-            .map_err(unavailable)
+            .map_err(decode)
     }
 
     async fn model_call_count(&self) -> Result<i64, StoreError> {
         sqlx::query(
-            "SELECT count(DISTINCT idempotency_key) AS n
+            "SELECT count(DISTINCT coalesce('key:' || idempotency_key,
+                                            'span:' || trace_id || ':' || span_id)) AS n
              FROM oss_verdict.span_facts WHERE is_model_call",
         )
         .fetch_one(&self.pool)
         .await
         .map_err(unavailable)?
         .try_get("n")
-        .map_err(unavailable)
+        .map_err(decode)
     }
 
     async fn span_conflicts(&self) -> Result<Vec<SpanConflict>, StoreError> {
@@ -778,14 +792,33 @@ impl FactStore for PgFactStore {
         rows.into_iter()
             .map(|r| {
                 Ok(SpanConflict {
-                    trace_id: r.try_get("trace_id").map_err(unavailable)?,
-                    span_id: r.try_get("span_id").map_err(unavailable)?,
-                    existing_payload_hash: r
-                        .try_get("existing_payload_hash")
-                        .map_err(unavailable)?,
+                    trace_id: r.try_get("trace_id").map_err(decode)?,
+                    span_id: r.try_get("span_id").map_err(decode)?,
+                    existing_payload_hash: r.try_get("existing_payload_hash").map_err(decode)?,
                     conflicting_payload_hash: r
                         .try_get("conflicting_payload_hash")
-                        .map_err(unavailable)?,
+                        .map_err(decode)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn event_conflicts(&self) -> Result<Vec<EventConflict>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT event_id, existing_payload_hash, conflicting_payload_hash
+             FROM oss_verdict.event_fact_conflicts ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(EventConflict {
+                    event_id: r.try_get("event_id").map_err(decode)?,
+                    existing_payload_hash: r.try_get("existing_payload_hash").map_err(decode)?,
+                    conflicting_payload_hash: r
+                        .try_get("conflicting_payload_hash")
+                        .map_err(decode)?,
                 })
             })
             .collect()
@@ -804,11 +837,11 @@ impl FactStore for PgFactStore {
             return Ok(Checkpoint::default());
         };
         Ok(Checkpoint {
-            watermark_unix_nano: r.try_get("watermark_unix_nano").map_err(unavailable)?,
-            overlap_nanos: r.try_get("overlap_nanos").map_err(unavailable)?,
-            spans_seen: r.try_get("spans_seen").map_err(unavailable)?,
-            events_seen: r.try_get("events_seen").map_err(unavailable)?,
-            conflicts_seen: r.try_get("conflicts_seen").map_err(unavailable)?,
+            watermark_unix_nano: r.try_get("watermark_unix_nano").map_err(decode)?,
+            overlap_nanos: r.try_get("overlap_nanos").map_err(decode)?,
+            spans_seen: r.try_get("spans_seen").map_err(decode)?,
+            events_seen: r.try_get("events_seen").map_err(decode)?,
+            conflicts_seen: r.try_get("conflicts_seen").map_err(decode)?,
         })
     }
 
@@ -834,7 +867,7 @@ impl FactStore for PgFactStore {
         .bind(cp.conflicts_seen)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(write_err)?;
         Ok(())
     }
 }
