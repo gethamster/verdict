@@ -237,6 +237,15 @@ async fn conflicts_are_told_apart() {
             "conflict here",
         ),
         (
+            "store unavailable",
+            rewrite(Method::GET, "/v1/contracts/", |_| {
+                let body = serde_json::json!({"error": {"code": "store_unavailable", "message": "store unavailable", "request_id": "r"}});
+                (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+            }),
+            4,
+            "retry shortly",
+        ),
+        (
             "verdict in progress",
             rewrite(Method::POST, "/v1/verdicts", |_| {
                 conflict("idempotency_in_progress")
@@ -248,6 +257,11 @@ async fn conflicts_are_told_apart() {
     for (what, app, code, says) in cases {
         let url = serve(app).await;
         let freeze = cli(&["freeze", "--server", &url], Some(&dir)).await;
+        if what == "store unavailable" {
+            assert_eq!(freeze.code, code, "{what}: {}", freeze.stderr);
+            assert!(freeze.stderr.contains(says), "{what}: {}", freeze.stderr);
+            continue;
+        }
         assert_eq!(freeze.code, 0, "{what}: {}", freeze.stderr);
         let r = cli(&["run", "--quiet", "--server", &url], Some(&dir)).await;
         assert_eq!(r.code, code, "{what}: {}{}", r.stdout, r.stderr);
