@@ -10,5 +10,5 @@ pub mod verdict;
 
 /// OpenTelemetry GenAI semantic-conventions version this schema is written
 /// against. GenAI conventions are experimental upstream; renames must be
-/// mapped here. OPEN: exact pinned version to be confirmed with Andrew/Max.
+/// mapped here.
 pub const GENAI_SEMCONV_VERSION: &str = "1.37.0";

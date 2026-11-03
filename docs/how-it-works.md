@@ -1,0 +1,57 @@
+# How it works
+
+```
+agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)
+                                                      |
+                                    read-only reader  v
+oss-verdict server <--> Postgres (contracts, attempts, artifacts, evidence,
+                                  verdicts, deduplicated trace facts)
+```
+
+ClickHouse holds raw OTel data and oss-verdict only reads it. Everything oss-verdict decides lives in its own Postgres schema, `oss_verdict`, where every table is insert-only.
+
+## Contracts and obligations
+
+A contract is frozen before work starts. It names the tenant, project, thread and version, and lists its obligations. Each obligation has:
+
+- a `claim`, a `kind` (outcome, preservation, integration, lifecycle, efficiency, provenance, authorization or reversibility) and a `mandatory` flag;
+- an `evidence_requirement`: the `producer` whose evidence counts, the coverage it needs, and an optional `min_confidence`;
+- an `acceptance_rule` and a `falsifier`.
+
+The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed. Obligation ids must be unique.
+
+## Evidence
+
+Evidence links one observation to one obligation, one attempt and one artifact digest. An observation is the raw result of a check: `pass`, `fail`, `error` (could not run) or `skip`, optionally with a `confidence` from 0 to 1. Evidence is refused when its result, confidence or collection status is malformed, when its obligation is not in the contract, or when its attempt belongs to another contract.
+
+## Verdicts
+
+A verdict judges one artifact in one environment. Only **fresh** evidence counts: evidence from the obligation's required producer, for the same artifact digest, whose producer reported an artifact match, collected in the same environment.
+
+Each obligation gets one state, by the first rule that applies:
+
+1. no fresh evidence: `unknown`;
+2. any fresh `fail`: `contradicted`;
+3. no fresh `pass`, only `error` or `skip`: `unknown`;
+4. any `error` or `skip`, partial coverage, or confidence below `min_confidence`: `inconclusive`;
+5. otherwise: `supported`.
+
+The decision looks only at mandatory obligations and never averages:
+
+- any mandatory `contradicted`: `reject`;
+- else any mandatory `unknown` or `inconclusive`: `gather_evidence`;
+- else: `accept`, with the accepted scope (artifact and environment) recorded.
+
+A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest and evaluator version.
+
+## Trace deduplication
+
+The OTel Collector delivers at least once, so ClickHouse can hold the same span more than once. oss-verdict turns that into one fact per span:
+
+- Spans are identified by trace id and span id. A redelivery with the same canonical payload is a no-op. A different payload under the same identity is **quarantined**: the first fact stays, and the conflicting payload is kept for inspection, once.
+- Span events have no native id, so each gets a stable id from its span, its name and its `supabuild.idempotency_key`, or its time when there is no key.
+- Model calls are counted by `supabuild.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
+
+## Tenancy
+
+Each organization runs its own oss-verdict. Contracts, attempts, artifacts, evidence and verdicts also carry the organization as `tenant_id`, and every reference between them includes it. The acting principal on each write (`principal_issuer`, `principal_subject`) is recorded as given and is not yet verified.
