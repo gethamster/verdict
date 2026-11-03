@@ -201,3 +201,20 @@ fn artifact_digest_is_faithful_and_leaves_git_alone() {
     assert_ne!(m(), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn the_same_files_can_be_judged_under_two_contracts() {
+    let dir = temp("two");
+    let api = Api::memory();
+    let first = project(&dir, 1, "It works.", "true");
+    flow::run(&api, &first, "env-a", Source::Manifest)
+        .await
+        .unwrap();
+    let mut second = project(&dir, 1, "It works.", "true");
+    second.contract.thread = "other".into();
+    let r = flow::run(&api, &second, "env-a", Source::Manifest)
+        .await
+        .unwrap();
+    assert_eq!(r.decision(), "accept");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
