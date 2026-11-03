@@ -52,9 +52,14 @@ pub async fn run(api: &Api, p: &Project, env: &str, source: Source) -> Result<Re
     }
 
     let c = &p.contract;
+    // One attempt per contract, artifact and environment: the same files
+    // judged under another contract are another attempt.
     let attempt_id = format!(
         "att-{}",
-        &hex::encode(Sha256::digest(format!("{}\0{env}", artifact.digest)))[..24]
+        &hex::encode(Sha256::digest(format!(
+            "{contract_id}\0{}\0{env}",
+            artifact.digest
+        )))[..24]
     );
     let attempt = api
         .post(
