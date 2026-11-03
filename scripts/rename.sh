@@ -37,4 +37,4 @@ done < <(find . -depth \( -name "*$ok*" -o -name "*$os*" \) -not -path './target
 
 echo "$new" > .service-name
 rm -f Cargo.lock.bak
-echo "renamed $old -> $new. Next: cargo build, then regenerate contract/MANIFEST.sha256 (scripts/verify-contract.sh --update) with reviewer sign-off."
+echo "renamed $old -> $new. Next: cargo build, then regenerate contract/MANIFEST.sha256 (scripts/verify-contract.sh --update) with maintainer approval."

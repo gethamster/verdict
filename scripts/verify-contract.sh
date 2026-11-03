@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify contract/ against contract/MANIFEST.sha256 (D-022).
 #   scripts/verify-contract.sh           # verify (CI)
-#   scripts/verify-contract.sh --update  # regenerate; reviewer only, never the implementer
+#   scripts/verify-contract.sh --update  # regenerate; maintainer only, after approving a contract change
 set -euo pipefail
 cd "$(dirname "$0")/.."
 list() { find contract -type f ! -name MANIFEST.sha256 | LC_ALL=C sort; }
