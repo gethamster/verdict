@@ -28,6 +28,8 @@ pub struct Artifact {
     pub digest: String,
     /// `git_tree` or `manifest`.
     pub kind: &'static str,
+    /// The git tree object id, lowercase hex, for a `git_tree` artifact.
+    pub git_tree: Option<String>,
 }
 
 pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
@@ -40,6 +42,7 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
                     "object_format": format, "tree": tree,
                 })),
                 kind: "git_tree",
+                git_tree: Some(tree),
             });
         }
     }
@@ -49,6 +52,7 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
     Ok(Artifact {
         digest: wrap(&json!({"digest_version": 1, "kind": "manifest", "files": entries})),
         kind: "manifest",
+        git_tree: None,
     })
 }
 

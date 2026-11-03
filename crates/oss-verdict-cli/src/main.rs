@@ -69,6 +69,9 @@ struct Target {
     /// Print the verdict record as JSON instead of Markdown.
     #[arg(long)]
     json: bool,
+    /// Print the verdict as an in-toto Statement v1 (unsigned).
+    #[arg(long, conflicts_with = "json")]
+    in_toto: bool,
 }
 
 #[tokio::main]
@@ -112,7 +115,7 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             let env = target.env.clone().unwrap_or_else(flow::default_env);
             let report = flow::run(&api, &p, &env, Source::Auto).await?;
-            print(&p, &report, target.json);
+            print(&p, &report, &target);
             Ok(exit_code(report.decision()))
         }
         Command::Verdict {
@@ -123,7 +126,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let env = target.env.clone().unwrap_or_else(flow::default_env);
             match flow::show(&api, &p, &env, Source::Auto).await? {
                 Some(report) => {
-                    print(&p, &report, target.json);
+                    print(&p, &report, &target);
                     Ok(exit_code(report.decision()))
                 }
                 None => Err(Error::Usage(
@@ -135,18 +138,19 @@ async fn run(cli: Cli) -> Result<i32> {
     }
 }
 
-fn print(p: &Project, r: &flow::Report, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&r.verdict).expect("a JSON value serializes")
-        );
-    } else {
-        print!("{}", render::markdown(&p.contract, r));
-    }
+fn print(p: &Project, r: &flow::Report, t: &Target) {
+    print!("{}", render::output(&p.contract, r, t.format()));
 }
 
 impl Target {
+    fn format(&self) -> render::Format {
+        match (self.json, self.in_toto) {
+            (true, _) => render::Format::Json,
+            (_, true) => render::Format::InToto,
+            _ => render::Format::Markdown,
+        }
+    }
+
     fn project(&self) -> Result<Project> {
         match &self.contract {
             Some(path) => Project::load_from(&self.dir, path),
