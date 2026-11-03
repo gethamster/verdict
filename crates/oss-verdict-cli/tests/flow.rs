@@ -160,8 +160,10 @@ async fn changed_contract_needs_a_new_version() {
 
 #[tokio::test]
 async fn could_not_run_records_nothing_and_is_not_sticky() {
-    // Two checks: `c` passes, `d`'s tool is missing. The tool lives outside
-    // the project, so fixing it leaves the files alone.
+    // Two checks: `c` passes, `d`'s tool is missing. It runs as a command,
+    // because every POSIX sh reports a missing command as 127, while a
+    // missing script given to `sh` is 127 in bash but 2 in dash. The tool
+    // lives outside the project, so fixing it leaves the files alone.
     let dir = temp("cnr");
     let tools = temp("cnr-tools");
     let tool = tools.join("tool.sh");
@@ -169,7 +171,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
         .replace(
             "[[obligation]]\nid = \"o2\"",
             &format!(
-                "[[check]]\nid = \"d\"\nrun = \"sh {}\"\n\n[[obligation]]\nid = \"o2\"",
+                "[[check]]\nid = \"d\"\nrun = \"{}\"\n\n[[obligation]]\nid = \"o2\"",
                 tool.display()
             ),
         )
@@ -218,7 +220,8 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
     assert_eq!(get(&slow_api, &path).await, None);
 
     // Fix the cause; the same files now get a verdict.
-    std::fs::write(&tool, "exit 0\n").unwrap();
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    chmod(&tool, 0o755);
     let r = flow::run(&api, &p, &o).await.unwrap();
     assert_eq!(r.artifact.digest(), before.digest());
     assert_eq!(r.decision, Decision::Accept);
