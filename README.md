@@ -33,20 +33,30 @@ cargo run -q -p oss-verdict-cli -- demo
 
 The demo freezes a one-obligation contract for a sample project, runs its check, and prints an `accept` verdict; then it breaks the sample and prints a `reject`. It needs no database, network or account, and writes nothing outside a temporary directory.
 
-On your own project, install the binary and write a contract:
+On your own project, install the binary, write a contract and freeze it before the work:
 
 ```sh
 cargo install --path crates/oss-verdict-cli
 oss-verdict init                 # writes .oss-verdict/contract.toml
-oss-verdict run --ephemeral      # run the checks, print the verdict, keep nothing
+oss-verdict run --ephemeral      # try it: freeze, run the checks, print the verdict, keep nothing
 ```
+
+To keep verdicts, run the service (below), then:
+
+```sh
+oss-verdict freeze               # before the work: the contract is fixed from here on
+oss-verdict run                  # after the work: judge the current files
+oss-verdict verdict show         # read the verdict back
+```
+
+`run` never freezes a contract (except with `--ephemeral`, where nothing is kept), so the checks that judge the work are the ones frozen before it. These commands talk to the service at `--server`, `$OSS_VERDICT_SERVER`, or `http://127.0.0.1:8080`. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 
 `.oss-verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
 
 ```toml
 project = "my-project"
 thread = "main"
-version = 1                      # bump to freeze any change to checks or obligations
+version = 1                      # bump, then freeze again, to change anything below
 
 [[check]]
 id = "tests"
@@ -59,16 +69,18 @@ id = "tests-pass"
 claim = "The test suite passes."
 falsifier = "any test fails"
 check = "tests"
-# mandatory = true               # the default; optional obligations never block
+# mandatory = true               # the default; optional obligations never block a verdict
 ```
 
-Optional top-level fields: `tenant` (default `local`), `author` (who wrote the obligations) and `decision_refs`.
+Optional fields: `author` (who wrote the obligations, default `unspecified`) and `decision_refs` at the top; on an obligation, `kind`, `acceptance_rule`, `applicability`, `scope`, `limitations`, `origin` and `required_coverage` (see [the predicate](docs/verdict-predicate-v1.md#contract)). Unknown fields are refused. Defaults never change, so the same file always freezes to the same contract.
 
-**Checks.** A check runs as `sh -c <run>` in the project directory. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. A check that cannot start, is not found, times out or is stopped from outside **could not run**. That says nothing about your files, so nothing is recorded: fix the cause and run again. When a check's shell exits, anything it left running in the background is stopped. Checks must not write into the files they judge; if they do, the run stops and names what changed.
+**Checks.** A check runs as `sh -c <run>` in the project directory, in a session of its own. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. A check that cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143) **could not run**. The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again (any check, even one behind an optional obligation, stops the run this way). When a check's shell exits, its process group is killed. Checks must not write into the files they judge; if they do, the run stops and names what changed. Outside git there are no ignore rules, so keep build output out of `--dir` there.
 
-**The artifact** is the project's files. In a git work tree it is the whole work tree, as the tree git would write with every change staged: tracked files, plus untracked files that are not ignored. Your index is untouched, and on a clean checkout the artifact is `HEAD^{tree}`. Elsewhere it is a manifest of every file's hash. Once files have a verdict, `run` shows it and runs nothing, because a verdict is final for its contract and files. To judge another environment, give it its own `thread`.
+**The artifact** is the project's files. In a git work tree it is the whole work tree, as the tree git would write with every change staged: tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`. A project directory the repository ignores, or a nested repository with uncommitted changes, is refused. Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none. Elsewhere the artifact is a manifest of every file's hash.
 
-**Output.** Verdicts print as Markdown. `--json` prints the stored record, and `--in-toto` prints it as an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed. `run` and `verdict show` exit 0 on accept, 1 on reject, 2 when more evidence is needed or there is no verdict yet, and 3 on any error, including invalid arguments. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
+**One verdict per contract and files.** Once files have a verdict, `run` shows it and runs nothing. If that verdict was judged in another environment, or did not weigh this run's own evidence (two runs racing), the run exits 2 and says why. To judge each environment, give it its own `thread`.
+
+**Output and exit codes.** `--format markdown` (the default), `json` (the stored record) or `in-toto` (an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed). `run` and `verdict show` exit 0 on accept, 1 on reject, 2 when undecided (more evidence needed, no verdict yet, or not settled by this run), 3 on an error (including invalid arguments), and 4 when the service is unavailable (retry).
 
 ## Run the service
 

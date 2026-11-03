@@ -4,35 +4,44 @@
 //! exit status sh reports:
 //!
 //! - exit 0, with the `expect` text in its output when one is set: **pass**;
-//! - exit 0 without the `expect` text, or any other status: **fail**. A crash
-//!   (for example SIGSEGV) is a fail, because the files did something wrong;
+//! - exit 0 without the `expect` text, or any other status not listed below:
+//!   **fail**. A crash (for example SIGSEGV) is a fail;
 //! - sh cannot start, the command is missing or not executable (126, 127), it
-//!   times out, or it is stopped from outside (SIGHUP, SIGINT, SIGKILL,
-//!   SIGTERM): it **could not run**. That is a fact about this machine, not
-//!   about the files, so nothing is recorded for it.
+//!   times out, or it is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (or
+//!   exits 129, 130, 137 or 143, which is how sh reports those): it **could
+//!   not run**. That can be the files (a hang, a deleted script) or this
+//!   machine, so nothing is recorded for it.
 //!
 //! A pipeline's status is its last command's, as POSIX sh defines. Set
 //! `expect` when an earlier stage could fail unseen.
 //!
-//! When sh exits, everything else the check started is stopped, so a
-//! background process can neither hold the run open nor outlive it. Output is
-//! scanned for `expect` as it arrives and is never kept.
+//! Each check runs in a session of its own, with default signal handling
+//! whatever the CLI inherited, and no controlling terminal (so reading
+//! `/dev/tty` fails at once instead of hanging). When sh exits, the rest of
+//! its process group is killed. Output is scanned for `expect` as it arrives
+//! and is never kept.
 
 use crate::contract::Check;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-/// How long output may stay open after sh exits and its group is stopped.
+/// The runner semantics recorded as each piece of evidence's
+/// `procedure_version`. Bump it when the classification above changes.
+pub const PROCEDURE_VERSION: &str = "sh-check/1";
+
+/// How long output may stay open after sh exits and its group is killed.
 const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
+/// An observation of the files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Pass {
-        exit_code: i32,
         duration_ms: u64,
     },
     Fail {
@@ -42,23 +51,21 @@ pub enum Outcome {
         /// Why it failed, when the exit status alone does not say.
         note: Option<String>,
     },
-    /// Nothing was observed about the files.
-    CouldNotRun {
-        reason: String,
-    },
+}
+
+/// Nothing was observed about the files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CouldNotRun {
+    pub reason: String,
 }
 
 impl Outcome {
-    /// The observation recorded as evidence, or `None` when nothing was
-    /// observed.
-    pub fn observation(&self) -> Option<Value> {
+    /// The observation recorded as evidence.
+    pub fn observation(&self) -> Value {
         match self {
-            Self::Pass {
-                exit_code,
-                duration_ms,
-            } => Some(json!({
-                "result": Observation::Pass, "exit_code": exit_code, "duration_ms": duration_ms,
-            })),
+            Self::Pass { duration_ms } => json!({
+                "result": Observation::Pass, "exit_code": 0, "duration_ms": duration_ms,
+            }),
             Self::Fail {
                 exit_code,
                 duration_ms,
@@ -70,18 +77,17 @@ impl Outcome {
                 if let Some(n) = note {
                     v["note"] = n.as_str().into();
                 }
-                Some(v)
+                v
             }
-            Self::CouldNotRun { .. } => None,
         }
     }
 }
 
 /// Run `check` in `dir`. With `echo`, its output is copied to stderr as it
 /// arrives.
-pub async fn run(check: &Check, dir: &Path, echo: bool) -> Outcome {
+pub async fn run(check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
-    let could_not_run = |reason: String| Outcome::CouldNotRun { reason };
+    let could_not_run = |reason: String| Err(CouldNotRun { reason });
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(&check.run)
@@ -91,13 +97,34 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Outcome {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    // SAFETY: setsid, signal, sigemptyset and sigprocmask are
+    // async-signal-safe, which is all that may run between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGPIPE,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            Ok(())
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return could_not_run(format!("could not start sh: {e}")),
+        Err(e) => return could_not_run(format!("sh could not start: {e}")),
     };
-    // Dropping this (a finished run, or a cancelled one) stops the group.
-    let mut group = Group(child.id());
+    // Dropping this (a finished run, or a cancelled one) kills the group.
+    let mut group = Group::new(child.id());
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return could_not_run("its output could not be captured".into());
     };
@@ -108,7 +135,7 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Outcome {
     });
 
     let mut read = None;
-    let waited = tokio::time::timeout(Duration::from_secs(check.timeout_secs), async {
+    let waited = tokio::time::timeout(Duration::from_secs(check.timeout_secs.get()), async {
         loop {
             tokio::select! {
                 status = child.wait() => break status,
@@ -129,7 +156,7 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Outcome {
             Ok(r) => r,
             Err(_) => {
                 return could_not_run(
-                    "a process it started outside its group still holds its output open".into(),
+                    "a process it started outside its session still holds its output open".into(),
                 )
             }
         },
@@ -141,33 +168,29 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Outcome {
     classify(status, found, start.elapsed().as_millis() as u64)
 }
 
-fn classify(status: ExitStatus, found: bool, duration_ms: u64) -> Outcome {
-    let fail = |exit_code, note: Option<String>| Outcome::Fail {
-        exit_code,
-        duration_ms,
-        note,
-    };
-    match status.code() {
-        Some(0) if found => Outcome::Pass {
-            exit_code: 0,
+fn classify(status: ExitStatus, found: bool, duration_ms: u64) -> Result<Outcome, CouldNotRun> {
+    let fail = |exit_code, note: Option<String>| {
+        Ok(Outcome::Fail {
+            exit_code,
             duration_ms,
-        },
+            note,
+        })
+    };
+    let could_not_run = |reason: String| Err(CouldNotRun { reason });
+    match status.code() {
+        Some(0) if found => Ok(Outcome::Pass { duration_ms }),
         Some(0) => fail(Some(0), Some("expected output missing".into())),
-        Some(c @ (126 | 127)) => Outcome::CouldNotRun {
-            reason: format!("command not found or not executable (exit {c})"),
-        },
+        Some(c @ (126 | 127)) => {
+            could_not_run(format!("command not found or not executable (exit {c})"))
+        }
         Some(c) => match c.checked_sub(128).and_then(stopped_from_outside) {
-            Some(name) => Outcome::CouldNotRun {
-                reason: format!("stopped by {name} (exit {c})"),
-            },
+            Some(name) => could_not_run(format!("stopped by {name} (exit {c})")),
             None => fail(Some(c), None),
         },
         None => {
             let signal = signal_of(status);
             match signal.and_then(stopped_from_outside) {
-                Some(name) => Outcome::CouldNotRun {
-                    reason: format!("sh was stopped by {name}"),
-                },
+                Some(name) => could_not_run(format!("sh was stopped by {name}")),
                 None => fail(
                     None,
                     Some(match signal {
@@ -210,21 +233,22 @@ async fn scan(
     needle: Option<&[u8]>,
     echo: bool,
 ) -> std::io::Result<bool> {
-    use std::io::Write;
     let mut found = needle.is_none();
     let mut window: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut stderr = tokio::io::stderr();
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
             return Ok(found);
         }
         if echo {
-            let _ = std::io::stderr().write_all(&buf[..n]);
+            // Best effort: a closed stderr must not stop the check.
+            let _ = stderr.write_all(&buf[..n]).await;
         }
         if let (false, Some(needle)) = (found, needle) {
             window.extend_from_slice(&buf[..n]);
-            if window.windows(needle.len()).any(|w| w == needle) {
+            if memchr::memmem::find(&window, needle).is_some() {
                 found = true;
                 window = Vec::new();
             } else {
@@ -235,18 +259,39 @@ async fn scan(
     }
 }
 
-/// The check's process group; stopped once, when the run ends either way.
+/// Process groups of the checks running now, so a signal or a panic can stop
+/// them all.
+static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// Kill every running check. For signal handlers and the panic hook.
+pub fn stop_all() {
+    let groups = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for pid in groups {
+        kill_group(pid);
+    }
+}
+
+/// A check's process group; killed once, when the run ends either way.
 struct Group(Option<u32>);
 
 impl Group {
+    fn new(pid: Option<u32>) -> Self {
+        if let Some(pid) = pid {
+            RUNNING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid);
+        }
+        Self(pid)
+    }
+
     fn stop(&mut self) {
-        #[cfg(unix)]
         if let Some(pid) = self.0.take() {
-            // SAFETY: killpg only sends a signal. ESRCH (group already gone)
-            // is the normal case and is ignored.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
+            RUNNING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+            kill_group(pid);
         }
     }
 }
@@ -257,28 +302,44 @@ impl Drop for Group {
     }
 }
 
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    // SAFETY: killpg only sends a signal. ESRCH (group already gone) is the
+    // normal case and is ignored.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
 
     fn check(run: &str, expect: Option<&str>, timeout_secs: u64) -> Check {
         Check {
             id: "c".into(),
             run: run.into(),
             expect: expect.map(str::to_owned),
-            timeout_secs,
+            timeout_secs: NonZeroU64::new(timeout_secs).unwrap(),
         }
     }
 
-    async fn outcome(run: &str, expect: Option<&str>, timeout_secs: u64) -> Outcome {
+    async fn outcome(
+        run: &str,
+        expect: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<Outcome, CouldNotRun> {
         super::run(&check(run, expect, timeout_secs), Path::new("."), false).await
     }
 
-    fn kind(o: &Outcome) -> &'static str {
+    fn kind(o: &Result<Outcome, CouldNotRun>) -> &'static str {
         match o {
-            Outcome::Pass { .. } => "pass",
-            Outcome::Fail { .. } => "fail",
-            Outcome::CouldNotRun { .. } => "could not run",
+            Ok(Outcome::Pass { .. }) => "pass",
+            Ok(Outcome::Fail { .. }) => "fail",
+            Err(_) => "could not run",
         }
     }
 
@@ -287,49 +348,94 @@ mod tests {
         assert_eq!(kind(&outcome("true", None, 10).await), "pass");
         assert!(matches!(
             outcome("exit 3", None, 10).await,
-            Outcome::Fail {
+            Ok(Outcome::Fail {
                 exit_code: Some(3),
                 ..
-            }
+            })
         ));
         for missing in ["no-such-command-xyz", "./no-such-file", "sh -c 'exit 126'"] {
-            assert_eq!(
-                kind(&outcome(missing, None, 10).await),
-                "could not run",
-                "{missing}"
-            );
+            let o = outcome(missing, None, 10).await;
+            assert_eq!(kind(&o), "could not run", "{missing}");
         }
         let slow = outcome("sleep 5", None, 1).await;
-        assert!(matches!(&slow, Outcome::CouldNotRun { reason } if reason.contains("timed out")));
+        assert!(
+            matches!(&slow, Err(c) if c.reason.contains("timed out")),
+            "{slow:?}"
+        );
         // Exit 0 without the expected output (e.g. zero tests ran) is a fail.
         let empty = outcome("echo 'running 0 tests'", Some("1 passed"), 10).await;
         assert!(
-            matches!(&empty, Outcome::Fail { note: Some(n), .. } if n == "expected output missing")
+            matches!(&empty, Ok(Outcome::Fail { note: Some(n), .. }) if n == "expected output missing")
         );
-        assert_eq!(
-            kind(&outcome("echo '1 passed' >&2", Some("1 passed"), 10).await),
-            "pass"
-        );
-        // The needle split across reads is still found.
-        let split = "printf '1 pa'; sleep 0.2; printf 'ssed\\n'";
-        assert_eq!(kind(&outcome(split, Some("1 passed"), 10).await), "pass");
-        // Could-not-run is never evidence.
-        assert_eq!(
-            outcome("no-such-command-xyz", None, 10).await.observation(),
-            None
-        );
+        let on_stderr = outcome("echo '1 passed' >&2", Some("1 passed"), 10).await;
+        assert_eq!(kind(&on_stderr), "pass");
+    }
+
+    /// A reader that returns the given chunks one read at a time.
+    struct Chunks(Vec<Vec<u8>>);
+
+    impl AsyncRead for Chunks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.0.is_empty() {
+                let chunk = self.0.remove(0);
+                buf.put_slice(&chunk);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `left` bytes of `x`, then `tail`, produced as they are read.
+    struct Endless {
+        left: u64,
+        tail: Option<Vec<u8>>,
+    }
+
+    impl AsyncRead for Endless {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            const X: [u8; 8192] = [b'x'; 8192];
+            if self.left > 0 {
+                let n = (buf.remaining() as u64).min(self.left).min(8192) as usize;
+                buf.put_slice(&X[..n]);
+                self.left -= n as u64;
+            } else if let Some(t) = self.tail.take() {
+                buf.put_slice(&t);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_scanned_not_kept() {
+        // A needle split across reads is found.
+        let split = Chunks(vec![b"1 pa".to_vec(), b"ssed\n".to_vec()]);
+        assert!(scan(split, Some(b"1 passed"), false).await.unwrap());
+        // Gigabytes of output finish without being kept.
+        let huge = Endless {
+            left: 512 << 20,
+            tail: Some(b"the-end".to_vec()),
+        };
+        assert!(scan(huge, Some(b"the-end"), false).await.unwrap());
+        let none = Chunks(vec![b"nothing here".to_vec()]);
+        assert!(!scan(none, Some(b"the-end"), false).await.unwrap());
     }
 
     #[tokio::test]
     async fn checks_end_cleanly() {
         // A background child holding stdout open does not keep a finished
-        // check waiting, and is stopped when sh exits.
-        let dir = std::env::temp_dir().join(format!("ov-check-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pidfile = dir.join("bg.pid");
+        // check waiting, and is killed when sh exits.
+        let dir = crate::private_temp_dir("ov-check-").unwrap();
+        let pidfile = dir.path().join("bg.pid");
         let started = Instant::now();
         let run = format!("sleep 30 & echo $! > {}; echo done", pidfile.display());
-        let o = super::run(&check(&run, Some("done"), 20), &dir, false).await;
+        let o = super::run(&check(&run, Some("done"), 20), dir.path(), false).await;
         assert_eq!(kind(&o), "pass", "{o:?}");
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -344,23 +450,27 @@ mod tests {
             .success();
         assert!(!alive, "the background child outlived its check");
 
-        // Output is scanned, not kept: far more output than any buffer.
-        let big = "yes 0123456789abcdef | head -c 50000000; echo; echo the-end";
-        assert_eq!(kind(&outcome(big, Some("the-end"), 60).await), "pass");
-
-        // Stopped from outside: could not run. A crash: fail.
+        // Stopped from outside: could not run, whether sh reports it as an
+        // exit status or is itself the process that was signalled (sh may
+        // exec its last command). A crash: fail.
         for sig in ["HUP", "INT", "KILL", "TERM"] {
-            let o = outcome(&format!("sh -c 'kill -{sig} $$'"), None, 10).await;
-            assert_eq!(kind(&o), "could not run", "SIG{sig}: {o:?}");
-            let o = outcome(&format!("kill -{sig} $$"), None, 10).await;
-            assert_eq!(kind(&o), "could not run", "sh got SIG{sig}: {o:?}");
+            for form in [
+                format!("sh -c 'kill -{sig} $$'; exit $?"),
+                format!("sh -c 'kill -{sig} $$'"),
+                format!("kill -{sig} $$"),
+            ] {
+                let o = outcome(&form, None, 10).await;
+                assert_eq!(kind(&o), "could not run", "{form}: {o:?}");
+            }
         }
-        // A crash is a fail, whether sh reports it as 139 or (when it handed
-        // its last command over with exec) is itself the process that crashed.
         for crash in ["sh -c 'kill -SEGV $$'", "sh -c 'kill -SEGV $$'; exit $?"] {
             let o = outcome(crash, None, 10).await;
             assert_eq!(kind(&o), "fail", "{crash}: {o:?}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        // No controlling terminal: reading it fails at once.
+        let started = Instant::now();
+        let tty = outcome("read x < /dev/tty", None, 20).await;
+        assert_eq!(kind(&tty), "fail", "{tty:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

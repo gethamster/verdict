@@ -1112,6 +1112,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "libc",
+ "memchr",
  "oss-verdict-schema",
  "oss-verdict-server",
  "oss-verdict-store",
@@ -1119,12 +1120,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
  "tower",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

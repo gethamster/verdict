@@ -1,4 +1,5 @@
-//! The binary end to end: the demo, exit codes, and the `--server` path.
+//! The binary end to end: the demo, exit codes, signals, and the `--server`
+//! path.
 
 mod common;
 
@@ -12,29 +13,30 @@ use oss_verdict_cli::contract::FILE;
 use oss_verdict_cli::exit_code;
 use oss_verdict_schema::verdict::Decision;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-fn empty_dir(tag: &str) -> std::path::PathBuf {
-    let d = temp(tag);
-    std::fs::remove_dir(d.join(".oss-verdict")).unwrap();
-    d
-}
 
 fn is_empty(d: &Path) -> bool {
     std::fs::read_dir(d).unwrap().next().is_none()
 }
 
+fn empty(tag: &str) -> Dir {
+    let d = temp(tag);
+    std::fs::remove_dir(d.join(".oss-verdict")).unwrap();
+    d
+}
+
 #[tokio::test]
 async fn demo_needs_nothing_and_shows_accept_then_reject() {
-    let (home, cwd, tmp) = (empty_dir("home"), empty_dir("cwd"), empty_dir("tmp"));
+    let (home, cwd, tmp) = (empty("home"), empty("cwd"), empty("tmp"));
+    let only_sh = path_with_only_sh();
     let mut c = bin();
     c.arg("demo")
-        .current_dir(&cwd)
+        .current_dir(&*cwd)
         .env_clear()
-        .env("PATH", path_with_only_sh())
-        .env("HOME", &home)
-        .env("TMPDIR", &tmp);
+        .env("PATH", &*only_sh)
+        .env("HOME", &*home)
+        .env("TMPDIR", &*tmp);
     let started = Instant::now();
     let r = ran(c).await;
     let took = started.elapsed();
@@ -53,7 +55,7 @@ async fn demo_needs_nothing_and_shows_accept_then_reject() {
     }
 }
 
-fn project_dir(tag: &str, run: &str) -> std::path::PathBuf {
+fn project_dir(tag: &str, run: &str) -> Dir {
     let d = temp(tag);
     std::fs::write(d.join(FILE), contract_text(1, "It works.", run)).unwrap();
     d
@@ -66,6 +68,14 @@ async fn cli(args: &[&str], dir: Option<&Path>) -> Ran {
         c.arg("--dir").arg(d);
     }
     ran(c).await
+}
+
+/// A port nothing listens on.
+fn closed_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    url
 }
 
 #[tokio::test]
@@ -92,28 +102,30 @@ async fn exit_codes_are_total() {
     assert_eq!(broken.code, 3, "{}", broken.stderr);
     assert!(broken.stderr.contains("could not run"), "{}", broken.stderr);
 
-    // Usage errors are errors, not "needs evidence".
+    // Usage errors are errors, not "undecided".
     let dir = project_dir("x-usage", "true");
     for args in [
         &["run", "--bogus"][..],
-        &["run", "--ephemeral", "--json", "--in-toto"],
-        &[],
-        &["run"], // no store
+        &["run", "--ephemeral", "--format", "yaml"],
+        &["run", "--ephemeral", "--server", "http://x"],
     ] {
         let r = cli(args, Some(&dir)).await;
         assert_eq!(r.code, 3, "{args:?}: {}", r.stderr);
     }
+    assert_eq!(cli(&[], None).await.code, 3, "no subcommand");
     for args in [&["--help"][..], &["--version"], &["run", "--help"]] {
         assert_eq!(cli(args, None).await.code, 0, "{args:?}");
     }
 
-    // No verdict yet: 2, with a message.
+    // No verdict yet: 2. No service: 4.
     let url = serve(mem_app()).await;
     let r = cli(&["verdict", "show", "--server", &url], Some(&dir)).await;
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("no verdict"), "{}", r.stderr);
+    let r = cli(&["run", "--server", &closed_port()], Some(&dir)).await;
+    assert_eq!(r.code, 4, "{}", r.stderr);
 
-    // A panic exits 3.
+    // The hook the binary installs first thing in main exits 3 on a panic.
     let me = std::env::current_exe().unwrap();
     let child = std::process::Command::new(me)
         .args(["exit_codes_are_total", "--exact", "--nocapture"])
@@ -123,7 +135,62 @@ async fn exit_codes_are_total() {
     assert_eq!(child.status.code(), Some(3), "a panic did not exit 3");
 }
 
-/// The real service, with GET replies under `prefix` rewritten by `f`.
+#[tokio::test]
+async fn persistence_goes_through_a_service() {
+    let dir = project_dir("service", "true");
+    // Without --server the CLI uses $OSS_VERDICT_SERVER; DATABASE_URL is
+    // never opened, whatever it says.
+    let mut c = bin();
+    c.args(["run", "--quiet", "--dir"])
+        .arg(&*dir)
+        .env("OSS_VERDICT_SERVER", closed_port())
+        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none");
+    let r = ran(c).await;
+    assert_eq!(r.code, 4, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("Run the service") && r.stderr.contains("--ephemeral"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        !r.stderr.to_lowercase().contains("postgres"),
+        "{}",
+        r.stderr
+    );
+
+    // Through a running service: freeze, run, show.
+    let url = serve(mem_app()).await;
+    let at = ["--server", url.as_str()];
+    let freeze = cli(&[&["freeze"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(freeze.code, 0, "{}", freeze.stderr);
+    assert!(
+        freeze.stdout.contains("local/p/t v1 sha256:"),
+        "{}",
+        freeze.stdout
+    );
+    let run = cli(&[&["run", "--quiet"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let show = cli(&[&["verdict", "show"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(show.code, 0, "{}", show.stderr);
+}
+
+/// The real service, with replies under `prefix` for `method` rewritten.
+fn rewrite(method: Method, prefix: &'static str, f: fn(Response) -> Response) -> axum::Router {
+    mem_app().layer(from_fn(move |req: Request, next: Next| {
+        let method = method.clone();
+        async move {
+            let hit = req.method() == method && req.uri().path().starts_with(prefix);
+            let res = next.run(req).await;
+            if hit {
+                f(res)
+            } else {
+                res
+            }
+        }
+    }))
+}
+
+/// The real service, with GET replies under `prefix` rewritten as JSON.
 fn corrupt(prefix: &'static str, f: fn(&mut Value)) -> axum::Router {
     mem_app().layer(from_fn(move |req: Request, next: Next| async move {
         let hit = req.method() == Method::GET && req.uri().path().starts_with(prefix);
@@ -138,6 +205,55 @@ fn corrupt(prefix: &'static str, f: fn(&mut Value)) -> axum::Router {
         parts.headers.remove(header::CONTENT_LENGTH);
         Response::from_parts(parts, Body::from(v.to_string()))
     }))
+}
+
+fn conflict(code: &str) -> Response {
+    let body = serde_json::json!({"error": {"code": code, "message": format!("{code} here"), "request_id": "r"}});
+    (StatusCode::CONFLICT, axum::Json(body)).into_response()
+}
+
+#[tokio::test]
+async fn conflicts_are_told_apart() {
+    let dir = project_dir("conflicts", "true");
+    let cases: Vec<(&str, axum::Router, i32, &str)> = vec![
+        (
+            "attempt in progress",
+            rewrite(Method::POST, "/v1/attempts", |_| {
+                conflict("idempotency_in_progress")
+            }),
+            4,
+            "still handling an identical request",
+        ),
+        (
+            "attempt conflict",
+            rewrite(Method::POST, "/v1/attempts", |_| conflict("conflict")),
+            3,
+            "conflict here",
+        ),
+        (
+            "evidence conflict",
+            rewrite(Method::POST, "/v1/evidence", |_| conflict("conflict")),
+            3,
+            "conflict here",
+        ),
+        (
+            "verdict in progress",
+            rewrite(Method::POST, "/v1/verdicts", |_| {
+                conflict("idempotency_in_progress")
+            }),
+            4,
+            "still handling an identical request",
+        ),
+    ];
+    for (what, app, code, says) in cases {
+        let url = serve(app).await;
+        let freeze = cli(&["freeze", "--server", &url], Some(&dir)).await;
+        assert_eq!(freeze.code, 0, "{what}: {}", freeze.stderr);
+        let r = cli(&["run", "--quiet", "--server", &url], Some(&dir)).await;
+        assert_eq!(r.code, code, "{what}: {}{}", r.stdout, r.stderr);
+        assert!(r.stdout.is_empty(), "{what}: {}", r.stdout);
+        assert!(r.stderr.contains(says), "{what}: {}", r.stderr);
+    }
 }
 
 #[tokio::test]
@@ -164,21 +280,45 @@ async fn malformed_server_replies_are_errors() {
             "an unknown decision",
             corrupt("/v1/verdicts/", |v| v["decision"] = "maybe".into()),
             &["run", "--quiet"],
-            "unexpected reply",
+            "unexpected reply while reading the verdict",
         ),
         (
-            "a verdict without an id",
+            "an unknown state",
             corrupt("/v1/verdicts/", |v| {
-                v.as_object_mut().unwrap().remove("id");
+                v["obligations"][0]["state"] = "fine".into()
             }),
             &["run", "--quiet"],
-            "unexpected reply",
+            "unexpected reply while reading the verdict",
+        ),
+        (
+            "a verdict for other files",
+            corrupt("/v1/verdicts/", |v| {
+                v["artifact_digest"] = "sha256:00".into()
+            }),
+            &["run", "--quiet"],
+            "another contract or artifact",
+        ),
+        (
+            "a verdict citing missing evidence",
+            corrupt("/v1/verdicts/", |v| {
+                v["obligations"][0]["evidence_ids"] = serde_json::json!([999])
+            }),
+            &["run", "--quiet"],
+            "#999 it cites cannot be found",
+        ),
+        (
+            "an obligation outside the contract",
+            corrupt("/v1/verdicts/", |v| {
+                v["obligations"][0]["obligation_id"] = "zz".into()
+            }),
+            &["run", "--quiet"],
+            "`zz` is not in the frozen contract",
         ),
         (
             "an evidence list that is not a list",
             corrupt("/v1/evidence", |v| *v = serde_json::json!({})),
             &["run", "--quiet"],
-            "unexpected reply",
+            "unexpected reply while listing evidence",
         ),
         (
             "a contract without an id",
@@ -186,11 +326,12 @@ async fn malformed_server_replies_are_errors() {
                 v.as_object_mut().unwrap().remove("id");
             }),
             &["run", "--quiet"],
-            "unexpected reply",
+            "unexpected reply while reading the contract",
         ),
     ];
     for (what, app, args, says) in cases {
         let url = serve(app).await;
+        let _ = cli(&["freeze", "--server", &url], Some(&dir)).await;
         let mut a = args.to_vec();
         a.extend(["--server", &url]);
         let r = cli(&a, Some(&dir)).await;
@@ -199,6 +340,131 @@ async fn malformed_server_replies_are_errors() {
         assert!(r.stderr.contains(says), "{what}: {}", r.stderr);
         assert!(!r.stderr.contains("no verdict"), "{what}: {}", r.stderr);
     }
+}
+
+#[tokio::test]
+async fn foreign_or_raced_verdicts_never_exit_0() {
+    // Another environment: same files, already judged in env-a.
+    let dir = project_dir("foreign", "true");
+    let url = serve(mem_app()).await;
+    let at = ["--server", url.as_str(), "--quiet"];
+    assert_eq!(cli(&["freeze", "--server", &url], Some(&dir)).await.code, 0);
+    let a = cli(&[&["run", "--env", "env-a"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(a.code, 0, "{}", a.stderr);
+    let b = cli(&[&["run", "--env", "env-b"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(b.code, 2, "{}", b.stderr);
+    assert!(
+        b.stderr.contains("does not settle") && b.stderr.contains("env-b"),
+        "{}",
+        b.stderr
+    );
+    let again = cli(&[&["run", "--env", "env-a"][..], &at].concat(), Some(&dir)).await;
+    assert_eq!(
+        again.code, 0,
+        "a rerun where it was judged settles it: {}",
+        again.stderr
+    );
+
+    // A race: two runs of the same files in the same environment. The quick
+    // one passes and issues the verdict; the slow one fails afterwards, and
+    // its failure is not weighed, so it must not exit 0.
+    let race = project_dir(
+        "race",
+        "if [ -n \\\"$SLOW_FAIL\\\" ]; then sleep 2; exit 1; fi; sleep 0.3",
+    );
+    let url = serve(mem_app()).await;
+    assert_eq!(
+        cli(&["freeze", "--server", &url], Some(&race)).await.code,
+        0
+    );
+    let run = |slow: bool| {
+        let mut c = bin();
+        c.args(["run", "--quiet", "--env", "e", "--server", &url, "--dir"])
+            .arg(&*race);
+        if slow {
+            c.env("SLOW_FAIL", "1");
+        }
+        ran(c)
+    };
+    let (quick, slow) = tokio::join!(run(false), run(true));
+    assert_eq!(quick.code, 0, "{}", quick.stderr);
+    assert_eq!(slow.code, 2, "{}{}", slow.stdout, slow.stderr);
+    assert!(
+        slow.stderr.contains("another run issued the verdict")
+            && slow.stderr.contains("did not weigh this run's evidence"),
+        "{}",
+        slow.stderr
+    );
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[tokio::test]
+async fn signals_stop_checks_and_exit_3() {
+    for sig in ["TERM", "HUP", "INT"] {
+        let dir = temp("signals");
+        let pids = temp("signals-pids");
+        let pidfile: PathBuf = pids.join("check.pid");
+        std::fs::write(
+            dir.join(FILE),
+            contract_text(
+                1,
+                "It works.",
+                &format!("echo $$ > {}; sleep 60", pidfile.display()),
+            ),
+        )
+        .unwrap();
+        let mut c = bin();
+        c.args(["run", "--ephemeral", "--quiet", "--dir"])
+            .arg(&*dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = c.spawn().unwrap();
+        let cli_pid = child.id().unwrap();
+        let started = Instant::now();
+        while !pidfile.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the check never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let check_pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        std::process::Command::new("kill")
+            .args([format!("-{sig}"), cli_pid.to_string()])
+            .status()
+            .unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("the CLI did not stop")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "SIG{sig}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("interrupted by SIG{sig}")));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive(&check_pid), "SIG{sig}: the check outlived the CLI");
+    }
+
+    // Started with HUP and INT ignored (as under nohup or a script's
+    // background job), the CLI still gives its checks default handling.
+    let dir = project_dir(
+        "ignored",
+        "kill -INT $$; sleep 1; kill -HUP $$; echo survived",
+    );
+    let mut c = tokio::process::Command::new("sh");
+    c.arg("-c")
+        .arg("trap '' HUP INT; exec \"$0\" run --ephemeral --quiet --dir \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_oss-verdict"))
+        .arg(&*dir);
+    let r = ran(c).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("stopped by SIGINT"), "{}", r.stderr);
 }
 
 /// Markdown with timings blanked, since two runs never take the same time.
@@ -220,9 +486,15 @@ async fn server_path_matches_in_process() {
     let dir = project_dir("server", "true");
     let url = serve(mem_app()).await;
     let server = ["--server", url.as_str()];
+    assert_eq!(
+        cli(&[&["freeze"][..], &server].concat(), Some(&dir))
+            .await
+            .code,
+        0
+    );
 
     let run = cli(
-        &[&["run", "--quiet", "--json"][..], &server].concat(),
+        &[&["run", "--quiet", "--format", "json"][..], &server].concat(),
         Some(&dir),
     )
     .await;
@@ -236,33 +508,34 @@ async fn server_path_matches_in_process() {
         .await
         .unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(record, stored, "--json is not the stored record");
+    assert_eq!(record, stored, "--format json is not the stored record");
 
-    let show = |extra: &'static [&'static str]| {
-        let args = [&["verdict", "show"][..], &server, extra].concat();
-        let dir = dir.clone();
+    let show = |format: &'static str| {
+        let args = [&["verdict", "show", "--format", format][..], &server].concat();
+        let dir: &Path = &dir;
+        let dir = dir.to_owned();
         async move { cli(&args, Some(&dir)).await }
     };
-    let shown = show(&["--json"]).await;
+    let shown = show("json").await;
     assert_eq!((shown.code, &shown.stdout), (0, &run.stdout));
 
     // In process (a fresh in-memory store) judges the same way.
     let local = cli(&["run", "--quiet", "--ephemeral"], Some(&dir)).await;
-    let remote = show(&[]).await;
+    let remote = show("markdown").await;
     assert_eq!((local.code, remote.code), (0, 0));
     assert_eq!(untimed(&local.stdout), untimed(&remote.stdout));
 
-    let local = cli(&["run", "--quiet", "--ephemeral", "--in-toto"], Some(&dir)).await;
-    let remote = show(&["--in-toto"]).await;
+    let local = cli(
+        &["run", "--quiet", "--ephemeral", "--format", "in-toto"],
+        Some(&dir),
+    )
+    .await;
+    let remote = show("in-toto").await;
     let (local, remote): (Value, Value) = (
         serde_json::from_str(&local.stdout).unwrap(),
         serde_json::from_str(&remote.stdout).unwrap(),
     );
     assert_eq!(local["subject"], remote["subject"]);
-    assert_eq!(
-        local["predicate"]["artifact"],
-        remote["predicate"]["artifact"]
-    );
     assert_eq!(
         local["predicate"]["verdict"]["obligations"],
         remote["predicate"]["verdict"]["obligations"]

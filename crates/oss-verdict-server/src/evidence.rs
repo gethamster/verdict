@@ -11,13 +11,13 @@ use axum::{
 };
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_store::{EvidenceFilter, NewArtifact, NewEvidence, StoredEvidence};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 fn default_artifact_kind() -> String {
     "artifact".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AttachEvidenceRequest {
     #[serde(flatten)]
     pub evidence: NewEvidence,

@@ -36,12 +36,9 @@ check = "greeting"
 /// Run the demo, writing to `out`: the sample is accepted, then the broken
 /// sample is rejected. Anything else is an error.
 pub async fn run(out: &mut impl Write) -> Result<()> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("oss-verdict-demo-{}-{n}", std::process::id()));
-    let result = in_dir(&dir, out).await;
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    // Removed when dropped, whatever happens.
+    let dir = crate::private_temp_dir("oss-verdict-demo-")?;
+    in_dir(dir.path(), out).await
 }
 
 async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
@@ -56,8 +53,9 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         env: flow::default_env(),
         source: Source::Manifest,
         echo: false,
+        freeze: true,
     };
-    let p = Project::load(dir)?;
+    let p = Project::load(dir, "local")?;
     let mut say = |s: &str| writeln!(out, "{s}").map_err(io);
 
     say(&format!(

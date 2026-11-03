@@ -2,13 +2,24 @@
 //!
 //! **In a git work tree** (the directory or an ancestor has a `.git` entry)
 //! the artifact is the whole work tree, as the tree git would write if every
-//! change the checks can see were staged: tracked files, including ones that
-//! now match `.gitignore`, plus untracked files that are not ignored. It is
-//! computed in a copy of the index, so the real staging area is never
-//! touched. Files hidden from git by `assume-unchanged` or `skip-worktree`
-//! are looked at like any other, so an edit to them still changes the digest.
-//! Submodules count at their checked-out commit. In a work tree, git has to
-//! work: any git failure is an error, never a silent switch to a manifest.
+//! change to files git does not ignore were staged: tracked files, including
+//! ones that now match `.gitignore`, plus untracked files that are not
+//! ignored. Files flagged `assume-unchanged` or `skip-worktree` are looked at
+//! like any other. It is computed in a copy of the index inside a private
+//! temporary directory, so the real index is never touched (git does store
+//! the new blobs and trees as loose objects, as `git add` would).
+//!
+//! What the checks can see but the tree cannot hold is never silently left
+//! out:
+//! - a project directory that is not in the tree (for example ignored by the
+//!   repository) is an error;
+//! - a nested repository or submodule with uncommitted changes is an error
+//!   (one without them counts at its checked-out commit);
+//! - ignored files present before the checks run are reported in
+//!   [`Artifact::ignored`], and become limitations of the verdict.
+//!
+//! In a work tree git has to work: any git failure is an error, never a
+//! silent switch to a manifest.
 //!
 //! **Elsewhere** it is a manifest of every file under the directory: path,
 //! git-style mode and SHA-256 of the content (a symlink's target). Entries
@@ -24,12 +35,13 @@ use oss_verdict_schema::jcs;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const DOMAIN: &str = "oss-verdict.artifact";
+/// Hashed into every artifact digest: never change it (rename:keep).
+const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
 /// The `-c` settings every git call uses, so two machines hash the same tree
 /// and no cache can hide a change.
@@ -40,6 +52,9 @@ pub const GIT_SETTINGS: [&str; 4] = [
     "core.untrackedCache=false",
 ];
 
+/// How many ignored paths a report names before summarizing the rest.
+const IGNORED_SHOWN: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// The git tree in a work tree, otherwise a manifest.
@@ -48,11 +63,13 @@ pub enum Source {
     Manifest,
 }
 
+/// The files under evaluation. Built only by [`digest`], so the digest and
+/// what it was computed from always agree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
-    /// `sha256:<hex>`.
-    pub digest: String,
-    pub kind: Kind,
+    digest: String,
+    kind: Kind,
+    ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +79,7 @@ pub enum Kind {
         object_format: String,
         /// The tree object id, lowercase hex.
         tree: String,
+        /// Where the work tree is on this machine; not part of the identity.
         top: PathBuf,
     },
     Manifest {
@@ -77,6 +95,15 @@ pub struct Entry {
 }
 
 impl Artifact {
+    /// `sha256:<hex>`.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn kind(&self) -> &Kind {
+        &self.kind
+    }
+
     /// `git_tree` or `manifest`.
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
@@ -84,24 +111,41 @@ impl Artifact {
             Kind::Manifest { .. } => "manifest",
         }
     }
+
+    /// Ignored paths in the work tree (directories collapsed), which the
+    /// checks can see but the digest does not cover.
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
+    }
+
+    /// The verdict limitation for what the digest does not cover, if any.
+    pub fn limitation(&self) -> Option<String> {
+        if self.ignored.is_empty() {
+            return None;
+        }
+        let shown: Vec<&str> = self
+            .ignored
+            .iter()
+            .take(IGNORED_SHOWN)
+            .map(String::as_str)
+            .collect();
+        let more = self.ignored.len() - shown.len();
+        Some(format!(
+            "judged in a work tree with ignored files present, which the checks could read \
+             but the artifact digest does not cover: {}{}",
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ))
+    }
 }
 
 pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
     if source == Source::Auto && in_work_tree(dir) {
-        let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"], None)?);
-        let (object_format, tree) = git_tree(&top)?;
-        let body = json!({
-            "digest_version": 1, "kind": "git_tree",
-            "object_format": object_format, "tree": tree,
-        });
-        return Ok(Artifact {
-            digest: wrap(&body),
-            kind: Kind::GitTree {
-                object_format,
-                tree,
-                top,
-            },
-        });
+        return git_artifact(dir);
     }
     let mut files = Vec::new();
     walk(dir, dir, &mut files)?;
@@ -110,6 +154,7 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
     Ok(Artifact {
         digest: wrap(&body),
         kind: Kind::Manifest { files },
+        ignored: Vec::new(),
     })
 }
 
@@ -124,13 +169,13 @@ pub fn changed(before: &Artifact, after: &Artifact) -> Vec<String> {
         .map(|s| s.lines().map(str::to_owned).collect())
         .unwrap_or_else(|e| vec![format!("(could not list them: {e})")]),
         (Kind::Manifest { files: a }, Kind::Manifest { files: b }) => {
-            let index = |fs: &[Entry]| -> BTreeMap<String, (String, String)> {
+            let index = |fs: &[Entry]| -> BTreeMap<String, (&'static str, String)> {
                 fs.iter()
-                    .map(|e| (e.path.clone(), (e.mode.to_owned(), e.sha256.clone())))
+                    .map(|e| (e.path.clone(), (e.mode, e.sha256.clone())))
                     .collect()
             };
             let (a, b) = (index(a), index(b));
-            let paths: std::collections::BTreeSet<&String> = a
+            let paths: BTreeSet<&String> = a
                 .keys()
                 .chain(b.keys())
                 .filter(|p| a.get(*p) != b.get(*p))
@@ -175,94 +220,172 @@ fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Command {
 }
 
 fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    finish(git(dir, args, index).output(), args)
+    finish(git(dir, args, index).output(), args).map(|s| s.trim().to_owned())
 }
 
-fn finish(out: std::io::Result<std::process::Output>, args: &[&str]) -> Result<String> {
-    let what = format!("git {}", args.first().copied().unwrap_or(""));
-    let out = out.map_err(|e| match e.kind() {
+/// Run git with `input` on stdin.
+fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
+    let mut child = git(dir, args, index)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(args, e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .map_err(|e| Error::Local(format!("git {}: {e}", args[0])))?;
+    }
+    finish(child.wait_with_output(), args)
+}
+
+fn spawn_error(args: &[&str], e: std::io::Error) -> Error {
+    match e.kind() {
         std::io::ErrorKind::NotFound => Error::Local(
             "this is a git work tree, but git is not installed; install git, or pass a \
              directory outside the work tree"
                 .into(),
         ),
-        _ => Error::Local(format!("{what}: {e}")),
-    })?;
+        _ => Error::Local(format!("git {}: {e}", args.first().copied().unwrap_or(""))),
+    }
+}
+
+/// The raw stdout of a finished git, or its failure as an error.
+fn finish(out: std::io::Result<std::process::Output>, args: &[&str]) -> Result<String> {
+    let out = out.map_err(|e| spawn_error(args, e))?;
     if !out.status.success() {
         return Err(Error::Local(format!(
-            "{what} failed: {}",
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    String::from_utf8(out.stdout)
-        .map(|s| s.trim().to_owned())
-        .map_err(|_| Error::Local(format!("{what} printed something that is not UTF-8")))
+    String::from_utf8(out.stdout).map_err(|_| {
+        Error::Local(format!(
+            "git {} printed something that is not UTF-8",
+            args.first().copied().unwrap_or("")
+        ))
+    })
 }
 
-fn git_tree(top: &Path) -> Result<(String, String)> {
+fn git_artifact(dir: &Path) -> Result<Artifact> {
+    let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"], None)?);
+    // The project directory relative to the top, with a trailing slash.
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
     let real = PathBuf::from(git_out(
-        top,
+        &top,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         None,
     )?);
-    let tmp = TempIndex::new();
+    let tmp = crate::private_temp_dir("oss-verdict-index-")?;
+    let index = tmp.path().join("index");
     // Start from the real index, so unchanged files are not hashed again.
     if real.exists() {
-        std::fs::copy(&real, &tmp.0)
+        std::fs::copy(&real, &index)
             .map_err(|e| Error::Local(format!("copying the git index: {e}")))?;
     }
-    let idx = Some(tmp.0.as_path());
+    let idx = Some(index.as_path());
     // Look at every file, including ones flagged assume-unchanged or
-    // skip-worktree in the copy.
-    let mut list = git(top, &["ls-files", "-z"], idx);
-    let paths = list
-        .output()
-        .map_err(|e| Error::Local(format!("git ls-files: {e}")))?;
-    if !paths.status.success() {
-        return Err(Error::Local(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&paths.stderr).trim()
-        )));
-    }
-    // One flag per call: given both, git applies only the first.
+    // skip-worktree in the copy. One flag per call: given both, git applies
+    // only the first.
+    let paths = finish(git(&top, &["ls-files", "-z"], idx).output(), &["ls-files"])?;
     for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
-        let args = ["update-index", flag, "-z", "--stdin"];
-        let mut clear = git(top, &args, idx)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::Local(format!("git update-index: {e}")))?;
-        if let Some(mut stdin) = clear.stdin.take() {
-            stdin
-                .write_all(&paths.stdout)
-                .map_err(|e| Error::Local(format!("git update-index: {e}")))?;
+        git_with_input(
+            &top,
+            &["update-index", flag, "-z", "--stdin"],
+            idx,
+            paths.as_bytes(),
+        )?;
+    }
+    git_out(&top, &["add", "--all"], idx)?;
+    let tree = git_out(&top, &["write-tree"], idx)?;
+    let object_format = git_out(&top, &["rev-parse", "--show-object-format"], None)?;
+
+    if !prefix.is_empty() {
+        let entry = git_out(
+            &top,
+            &["ls-tree", "--name-only", &tree, "--", &prefix],
+            None,
+        )?;
+        if entry.is_empty() {
+            return Err(Error::Usage(format!(
+                "{} is not part of the files git sees in {} (is it ignored?), so no digest \
+                 would cover it. Judge it from outside that repository, or stop ignoring it.",
+                dir.display(),
+                top.display()
+            )));
         }
-        finish(clear.wait_with_output(), &args)?;
     }
-    git_out(top, &["add", "--all"], idx)?;
-    let tree = git_out(top, &["write-tree"], idx)?;
-    let format = git_out(top, &["rev-parse", "--show-object-format"], None)?;
-    Ok((format, tree))
+    refuse_dirty_nested(&top, idx)?;
+    let ignored = finish(
+        git(
+            &top,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+            idx,
+        )
+        .output(),
+        &["ls-files"],
+    )?
+    .split('\0')
+    .filter(|p| !p.is_empty())
+    .map(str::to_owned)
+    .collect();
+
+    let body = json!({
+        "digest_version": 1, "kind": "git_tree",
+        "object_format": object_format, "tree": tree,
+    });
+    Ok(Artifact {
+        digest: wrap(&body),
+        kind: Kind::GitTree {
+            object_format,
+            tree,
+            top,
+        },
+        ignored,
+    })
 }
 
-/// A temporary index file, removed when dropped.
-struct TempIndex(PathBuf);
-
-impl TempIndex {
-    /// Unique per process and call: clocks are too coarse to tell two
-    /// concurrent digests apart.
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!("oss-verdict-index-{}-{n}", std::process::id())))
+/// A nested repository or submodule counts at its checked-out commit, so
+/// uncommitted changes inside one would be invisible to the digest.
+fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
+    let staged = finish(
+        git(top, &["ls-files", "-s", "-z"], idx).output(),
+        &["ls-files"],
+    )?;
+    for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
+        let Some((_, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let nested = top.join(path);
+        if nested.join(".git").symlink_metadata().is_err() {
+            continue; // not checked out: there are no files to see
+        }
+        let mut status = Command::new("git");
+        status
+            .current_dir(&nested)
+            .env("LC_ALL", "C")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["status", "--porcelain", "--ignore-submodules=none"]);
+        let out = finish(status.output(), &["status"])?;
+        if !out.trim().is_empty() {
+            return Err(Error::Usage(format!(
+                "{path} is a nested repository with uncommitted changes, which the digest \
+                 cannot see (it records only the nested commit). Commit them there, or \
+                 remove them, then run again."
+            )));
+        }
     }
-}
-
-impl Drop for TempIndex {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+    Ok(())
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<()> {
