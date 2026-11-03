@@ -212,6 +212,14 @@ impl Reply {
     }
 
     fn fail(&self, what: &'static str) -> Error {
+        // The service, or a proxy in front of it, cannot serve right now.
+        if matches!(self.status, 502..=504) {
+            return Error::Unavailable(format!(
+                "{what}: HTTP {} ({}); retry shortly",
+                self.status,
+                self.message()
+            ));
+        }
         match self.envelope() {
             Some(e) => Error::Api {
                 what,
