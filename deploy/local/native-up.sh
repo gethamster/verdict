@@ -4,19 +4,21 @@
 # clickhouse exporter out). This mirrors docker-compose.yml for boxes without a
 # container runtime.
 #
-# Binaries are NOT vendored. Download them into $M2_TOOLS first (x86_64 linux):
+# Binaries are not vendored. Download them for your platform into
+# $OSS_VERDICT_TOOLS (default .local/tools in the repo):
 #   clickhouse      - curl https://clickhouse.com/ | sh   (single static binary)
-#   otelcol-contrib - github.com/open-telemetry/opentelemetry-collector-releases
-#                     release v0.164.1 (this box could only fetch v0.164.0; the
-#                     clickhouse exporter schema is identical for our columns).
-#   pg (initdb/pg_ctl/postgres) - a relocatable PostgreSQL build, e.g. the
-#                     io.zonky.test embedded-postgres binaries (runs without root).
+#   otelcol-contrib - github.com/open-telemetry/opentelemetry-collector-releases,
+#                     release v0.164.0
+#   pg/             - a relocatable PostgreSQL build with bin/initdb, pg_ctl and
+#                     postgres (for example the zonky embedded-postgres binaries)
 #
-# Then:  deploy/local/native-up.sh   and   source the printed env, run tests.
+# Then run this script and export the printed environment. Data persists in
+# $OSS_VERDICT_RUN (default .local/run); delete that directory to reset.
 set -euo pipefail
 
-TOOLS="${M2_TOOLS:-/workspace/m2/tools}"
-RUN="${M2_RUN:-/workspace/m2/run}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TOOLS="${OSS_VERDICT_TOOLS:-$ROOT/.local/tools}"
+RUN="${OSS_VERDICT_RUN:-$ROOT/.local/run}"
 CH_BIN="$TOOLS/clickhouse"
 OTELCOL_BIN="$TOOLS/otelcol-contrib"
 PG_DIR="$TOOLS/pg"
@@ -25,7 +27,7 @@ for b in "$CH_BIN" "$OTELCOL_BIN" "$PG_DIR/bin/postgres"; do
   [[ -x "$b" ]] || { echo "missing binary: $b (see header for downloads)" >&2; exit 1; }
 done
 
-rm -rf "$RUN"; mkdir -p "$RUN"/{ch/data,ch/logs,log}
+mkdir -p "$RUN"/{ch/data,ch/logs,log}
 
 # ---- ClickHouse -------------------------------------------------------------
 cat > "$RUN/ch/config.xml" <<XML
