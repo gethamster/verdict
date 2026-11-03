@@ -50,3 +50,17 @@ New / raised OPEN:
   the worst-case span lateness within raw retention; the concrete value is tied
   to the still-**OPEN** raw TTL.
 - `supabuild.event.id`: proposed new attribute (see `docs/supabuild-attributes.md`).
+
+## Obligations, evidence and verdicts (2 Nov 2026)
+
+- **Tenant key is the organization.** The `attempts`, `artifacts`, `evidence`
+  and `verdicts` tables carry `tenant_id` meaning the organization, and every
+  reference between them includes it. Nothing is keyed on email or `team.id`.
+  The `team.id` question above still applies to the OTel-derived tables
+  (`span_facts`, `event_facts`).
+- **Acting principal is recorded but NOT verified. OPEN.** Each write records
+  `principal_issuer` and `principal_subject` verbatim from the request. They
+  are a self-asserted claim, not an authenticated identity, and must not be
+  used for authorization until session proofs are verified.
+- **Migration version is 9.** Migrations `0005`-`0009` add the tables above,
+  and `contract/tests/c5_migrations.rs` pins `migration_version() == Some(9)`.
