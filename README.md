@@ -2,7 +2,7 @@
 
 oss-verdict checks whether work done by AI agents stays done. It records what an agent was asked to deliver, checks the result against evidence, returns a verdict, and tracks whether the work later came back. It is written in Rust and reads OpenTelemetry traces.
 
-> Early stage. The verdict engine and its HTTP API work; the CLI, the verdict page and the pull request check are **coming**.
+> Early stage. The verdict engine, its HTTP API and the CLI work; the pull request check is **coming**.
 
 ## Why
 
@@ -23,7 +23,47 @@ Agents report "done", and some of that work comes back as a revert, a reopened t
 
 See [docs/how-it-works.md](docs/how-it-works.md) for the rules and [docs/attributes.md](docs/attributes.md) for the OTel attributes it reads.
 
-## Run it locally
+## Try it
+
+```sh
+git clone https://github.com/gethamster/oss-verdict
+cd oss-verdict
+cargo run -q -p oss-verdict-cli -- demo
+```
+
+The demo freezes a one-obligation contract for a sample project, runs its check, and prints an `accept` verdict; then it breaks the sample and prints a `reject`. It needs no database, network or account, and writes nothing outside a temporary directory.
+
+On your own project:
+
+```sh
+oss-verdict init                 # writes .oss-verdict/contract.toml
+oss-verdict run --ephemeral      # run the checks, print the verdict, keep nothing
+```
+
+`.oss-verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
+
+```toml
+project = "my-project"
+thread = "main"
+version = 1                      # bump to freeze changed obligations
+
+[[check]]
+id = "tests"
+run = "cargo test"
+expect = "test result: ok"       # must appear in the output for a pass
+
+[[obligation]]
+id = "tests-pass"
+claim = "The test suite passes."
+falsifier = "any test fails"
+check = "tests"
+```
+
+A check that exits 0 (with its `expect` text present) is a pass and any other exit is a fail; a command that cannot run or times out is an error, which counts as no evidence rather than a contradiction. The artifact is the project's files: in a git work tree, the tree git would commit (untracked files included, ignored files excluded, your index untouched); elsewhere, a manifest of file hashes.
+
+Verdicts print as Markdown; `--json` prints the stored record. `run` exits 0 on accept, 1 on reject, 2 when more evidence is needed and 3 on an error. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
+
+## Run the service
 
 Needs Rust and Docker.
 
@@ -65,6 +105,7 @@ Trace tools show what happened in a run, and eval tools score an output. oss-ver
 - `crates/oss-verdict-schema`: attribute names, digests and the verdict rules, no I/O
 - `crates/oss-verdict-store`: Postgres state and the ClickHouse trace reader
 - `crates/oss-verdict-server`: HTTP service
+- `crates/oss-verdict-cli`: the `oss-verdict` command line
 - `crates/oss-verdict-client`: client library
 - `contract/`: frozen tests the implementation is checked against
 

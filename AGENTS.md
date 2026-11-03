@@ -11,7 +11,7 @@ oss-verdict records agent work, checks it against a frozen eval contract, and me
 - All service tables are insert-only.
 
 ## Layout
-`crates/oss-verdict-schema` is pure: attribute names, the semconv pin, the JCS plus SHA-256 digest and the verdict rules. `crates/oss-verdict-store` has the `Store` trait, `PgStore`, `MemStore`, the fact stores and `OtelReader`. `crates/oss-verdict-server` is the axum app. `crates/oss-verdict-client` is a typed stub. `contract/` holds the frozen tests. `fixtures/` holds OTLP JSON. `deploy/local/` is the local stack.
+`crates/oss-verdict-schema` is pure: attribute names, the semconv pin, the JCS plus SHA-256 digest and the verdict rules. `crates/oss-verdict-store` has the `Store` trait, `PgStore`, `MemStore`, the fact stores and `OtelReader`. `crates/oss-verdict-server` is the axum app. `crates/oss-verdict-cli` is the `oss-verdict` binary, a client of that API (in process or remote). `crates/oss-verdict-client` is a typed stub. `contract/` holds the frozen tests. `fixtures/` holds OTLP JSON. `deploy/local/` is the local stack.
 
 ## Commands
 ```sh
