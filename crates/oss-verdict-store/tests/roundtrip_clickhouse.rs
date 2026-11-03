@@ -8,6 +8,7 @@
 //! other service-backed tests. Bring the stack up with
 //! `deploy/local/native-up.sh` (native binaries) or docker compose.
 
+use oss_verdict_store::canon::span_payload_hash;
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otlp::RawSpan;
 use oss_verdict_store::{ClickHouseOtelReader, FactStore, MemFactStore, UpsertOutcome};
@@ -161,6 +162,22 @@ async fn fixture_round_trip_through_collector_dedups_retry() {
     assert_eq!(
         chat.attributes.get("supabuild.shims").map(String::as_str),
         Some(r#"["shim_a","shim_b"]"#)
+    );
+
+    // Read back from ClickHouse, every span and event hashes exactly as the
+    // OTLP that was sent: same attributes, same nanosecond times.
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    for s in &sent {
+        let back = raw
+            .iter()
+            .find(|r| r.span_id == s.span_id)
+            .expect("span read back");
+        assert_eq!(back, s, "span {} differs after the round trip", s.span_name);
+        assert_eq!(span_payload_hash(back), span_payload_hash(s));
+    }
+    assert!(
+        sent.iter().any(|s| !s.events.is_empty()),
+        "fixture has events"
     );
 }
 

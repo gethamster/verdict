@@ -16,9 +16,10 @@ use async_trait::async_trait;
 pub enum UpsertOutcome {
     /// First time this identity was seen; stored.
     Inserted,
-    /// Same identity, same payload hash: a harmless at-least-once redelivery.
+    /// Already recorded: the same payload as the stored fact, or a conflicting
+    /// payload that is already in quarantine. A harmless redelivery.
     DuplicateIdentical,
-    /// Same identity, different payload hash: quarantined, not overwritten.
+    /// Same identity, a new conflicting payload: quarantined, not overwritten.
     Quarantined,
 }
 
@@ -41,6 +42,14 @@ pub struct SpanConflict {
     pub conflicting_payload_hash: String,
 }
 
+/// A quarantined event conflict, visible to operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventConflict {
+    pub event_id: String,
+    pub existing_payload_hash: String,
+    pub conflicting_payload_hash: String,
+}
+
 /// Canonical state built from raw OTel. Implementations must be idempotent:
 /// offering the same fact twice is `DuplicateIdentical`, never a second row.
 #[async_trait]
@@ -50,11 +59,14 @@ pub trait FactStore: Send + Sync + 'static {
 
     /// Count of distinct span identities stored.
     async fn span_count(&self) -> Result<i64, StoreError>;
-    /// Count of distinct model calls, deduped on `supabuild.idempotency_key`
-    /// (`uniqExact`): a retried attempt arriving as two span ids counts once.
+    /// Count of distinct model calls, deduped on `supabuild.idempotency_key`:
+    /// a retried attempt arriving as two span ids counts once. A call without
+    /// a key counts once per span.
     async fn model_call_count(&self) -> Result<i64, StoreError>;
-    /// All quarantined span conflicts.
+    /// All quarantined span conflicts, each recorded once.
     async fn span_conflicts(&self) -> Result<Vec<SpanConflict>, StoreError>;
+    /// All quarantined event conflicts, each recorded once.
+    async fn event_conflicts(&self) -> Result<Vec<EventConflict>, StoreError>;
 
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError>;
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError>;
@@ -107,6 +119,16 @@ pub async fn ingest<S: FactStore + ?Sized>(
     Ok(stats)
 }
 
+/// Quarantine a conflict unless the same one is already recorded.
+fn record_once<T: PartialEq>(list: &mut Vec<T>, conflict: T) -> UpsertOutcome {
+    if list.contains(&conflict) {
+        UpsertOutcome::DuplicateIdentical
+    } else {
+        list.push(conflict);
+        UpsertOutcome::Quarantined
+    }
+}
+
 /// In-memory [`FactStore`] for tests. Mirrors the Postgres insert-only +
 /// quarantine semantics.
 #[derive(Default)]
@@ -114,6 +136,7 @@ pub struct MemFactStore {
     spans: std::sync::Mutex<std::collections::HashMap<(String, String), SpanFact>>,
     events: std::sync::Mutex<std::collections::HashMap<String, EventFact>>,
     conflicts: std::sync::Mutex<Vec<SpanConflict>>,
+    event_conflicts: std::sync::Mutex<Vec<EventConflict>>,
     checkpoints: std::sync::Mutex<std::collections::HashMap<String, Checkpoint>>,
 }
 
@@ -136,15 +159,15 @@ impl FactStore for MemFactStore {
             Some(existing) if existing.payload_hash == fact.payload_hash => {
                 Ok(UpsertOutcome::DuplicateIdentical)
             }
-            Some(existing) => {
-                self.conflicts.lock().expect("lock").push(SpanConflict {
+            Some(existing) => Ok(record_once(
+                &mut self.conflicts.lock().expect("lock"),
+                SpanConflict {
                     trace_id: fact.trace_id.clone(),
                     span_id: fact.span_id.clone(),
                     existing_payload_hash: existing.payload_hash.clone(),
                     conflicting_payload_hash: fact.payload_hash.clone(),
-                });
-                Ok(UpsertOutcome::Quarantined)
-            }
+                },
+            )),
         }
     }
 
@@ -158,7 +181,14 @@ impl FactStore for MemFactStore {
             Some(existing) if existing.payload_hash == fact.payload_hash => {
                 Ok(UpsertOutcome::DuplicateIdentical)
             }
-            Some(_) => Ok(UpsertOutcome::Quarantined),
+            Some(existing) => Ok(record_once(
+                &mut self.event_conflicts.lock().expect("lock"),
+                EventConflict {
+                    event_id: fact.event_id.clone(),
+                    existing_payload_hash: existing.payload_hash.clone(),
+                    conflicting_payload_hash: fact.payload_hash.clone(),
+                },
+            )),
         }
     }
 
@@ -168,16 +198,23 @@ impl FactStore for MemFactStore {
 
     async fn model_call_count(&self) -> Result<i64, StoreError> {
         let spans = self.spans.lock().expect("lock");
-        let keys: std::collections::HashSet<&String> = spans
+        let keys: std::collections::HashSet<String> = spans
             .values()
             .filter(|f| f.is_model_call)
-            .filter_map(|f| f.idempotency_key.as_ref())
+            .map(|f| match &f.idempotency_key {
+                Some(k) => format!("key:{k}"),
+                None => format!("span:{}:{}", f.trace_id, f.span_id),
+            })
             .collect();
         Ok(keys.len() as i64)
     }
 
     async fn span_conflicts(&self) -> Result<Vec<SpanConflict>, StoreError> {
         Ok(self.conflicts.lock().expect("lock").clone())
+    }
+
+    async fn event_conflicts(&self) -> Result<Vec<EventConflict>, StoreError> {
+        Ok(self.event_conflicts.lock().expect("lock").clone())
     }
 
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError> {
