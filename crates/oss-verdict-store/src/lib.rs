@@ -27,6 +27,9 @@ pub enum StoreError {
     Conflict(String),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// A fault on the service side, such as a row that cannot be decoded.
+    #[error("internal: {0}")]
+    Internal(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,7 +55,183 @@ pub struct StoredContract {
     pub id: i64,
     #[serde(flatten)]
     pub contract: NewContract,
+    /// The typed obligations frozen with the contract (JSON array). Empty for a
+    /// contract frozen without obligations.
+    #[serde(default)]
+    pub obligations: serde_json::Value,
     pub frozen_at: DateTime<Utc>,
+}
+
+/// Register an Attempt. `id` is caller-supplied. `tenant_id` is
+/// the organization; `principal_*` are stored verbatim and not verified.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewAttempt {
+    pub id: String,
+    pub thread_id: String,
+    pub contract_id: i64,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_settings: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolset_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_policy_version: Option<String>,
+    #[serde(default)]
+    pub active_shims: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_artifact_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredAttempt {
+    #[serde(flatten)]
+    pub attempt: NewAttempt,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Record an Artifact. `artifact_digest` is opaque and stored
+/// verbatim; the service never recomputes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewArtifact {
+    pub artifact_digest: String,
+    pub kind: String,
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    pub thread_id: String,
+    pub tenant_id: String,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredArtifact {
+    #[serde(flatten)]
+    pub artifact: NewArtifact,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Attach Evidence to an obligation. `check_run_id` references the
+/// raw Observation when the producer is a Check; `observation` carries the
+/// structured result otherwise. There is no decision field here: a
+/// producer records observations and cannot write the acceptance decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewEvidence {
+    pub contract_id: i64,
+    pub obligation_id: String,
+    pub attempt_id: String,
+    pub artifact_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_identity: Option<String>,
+    pub tenant_id: String,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run_id: Option<i64>,
+    #[serde(default)]
+    pub observation: serde_json::Value,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    pub collection_status: String,
+    pub artifact_match: bool,
+}
+
+impl NewEvidence {
+    /// Check the fields the verdict rules read, so a malformed observation is
+    /// refused at write time instead of being judged as something else later.
+    /// Postgres enforces the same rules with CHECK constraints.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !matches!(
+            self.observation.get("result").and_then(|v| v.as_str()),
+            Some("pass" | "fail" | "error" | "skip")
+        ) {
+            return Err("observation.result must be one of pass, fail, error, skip");
+        }
+        if let Some(c) = self.observation.get("confidence") {
+            if !c.as_f64().is_some_and(|c| (0.0..=1.0).contains(&c)) {
+                return Err("observation.confidence must be a number from 0 to 1");
+            }
+        }
+        if !matches!(self.collection_status.as_str(), "complete" | "partial") {
+            return Err("collection_status must be complete or partial");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvidence {
+    pub id: i64,
+    #[serde(flatten)]
+    pub evidence: NewEvidence,
+    pub collected_at: DateTime<Utc>,
+}
+
+/// Lookup filter for `query_evidence`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceFilter {
+    pub tenant_id: String,
+    pub contract_id: i64,
+    pub obligation_id: Option<String>,
+    pub artifact_digest: Option<String>,
+}
+
+/// One per-obligation row of a Verdict. The server computes
+/// `state` via the frozen schema rules; the store persists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerdictObligationRow {
+    pub obligation_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub evidence_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Issue a Verdict. Unique per `(contract_id, contract_version,
+/// artifact_digest, evaluator_version)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewVerdict {
+    pub contract_id: i64,
+    pub contract_version: i32,
+    pub artifact_digest: String,
+    pub evaluator_version: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_scope: Option<serde_json::Value>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    pub runner_id: String,
+    pub tenant_id: String,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+    pub obligations: Vec<VerdictObligationRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredVerdict {
+    pub id: i64,
+    #[serde(flatten)]
+    pub verdict: NewVerdict,
+    pub issued_at: DateTime<Utc>,
 }
 
 /// Result of claiming an Idempotency-Key.
@@ -75,8 +254,63 @@ pub trait Store: Send + Sync + 'static {
     async fn migration_version(&self) -> Result<Option<i64>, StoreError>;
 
     /// Insert-only. Fails with `Conflict` if the identity already exists.
-    async fn insert_contract(&self, c: NewContract) -> Result<StoredContract, StoreError>;
+    /// Freezes the contract with no obligations; the obligation-carrying path is
+    /// [`Store::insert_contract_with_obligations`].
+    async fn insert_contract(&self, c: NewContract) -> Result<StoredContract, StoreError> {
+        self.insert_contract_with_obligations(c, serde_json::Value::Array(Vec::new()))
+            .await
+    }
+    /// Freeze a contract together with its typed obligations. Insert-only.
+    async fn insert_contract_with_obligations(
+        &self,
+        c: NewContract,
+        obligations: serde_json::Value,
+    ) -> Result<StoredContract, StoreError>;
     async fn get_contract(&self, key: &ContractKey) -> Result<Option<StoredContract>, StoreError>;
+    /// Look a contract up by its id within one organization.
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError>;
+
+    /// Register an Attempt. Insert-only; a repeated id is a `Conflict`.
+    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError>;
+    /// Attempt ids are unique only within an organization.
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError>;
+
+    /// Record an Artifact. Insert-only; a repeated `(tenant_id, artifact_digest)`
+    /// is a `Conflict`, and the same digest in another organization is a
+    /// separate row.
+    async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError>;
+
+    /// Attach Evidence to an obligation. Insert-only.
+    async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError>;
+    /// Register the evaluated artifact if this organization has not yet, and
+    /// attach the evidence, in one transaction: a refused evidence row leaves
+    /// no artifact behind. An already registered artifact keeps its first
+    /// descriptor.
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError>;
+    async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError>;
+
+    /// Issue a Verdict with its per-obligation rows in one transaction.
+    /// Insert-only; a repeated `(contract_id, contract_version, artifact_digest,
+    /// evaluator_version)` is a `Conflict`.
+    async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError>;
+    async fn get_verdict(
+        &self,
+        key: &ContractKey,
+        artifact_digest: &str,
+        evaluator_version: &str,
+    ) -> Result<Option<StoredVerdict>, StoreError>;
 
     async fn idem_claim(
         &self,

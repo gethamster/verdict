@@ -1,18 +1,30 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
-use crate::{ContractKey, IdemClaim, NewContract, Store, StoreError, StoredContract};
+use crate::{
+    ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
+    NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
+    StoredVerdict,
+};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// (scope, key) -> (request_hash, final status once completed)
-type IdemMap = HashMap<(String, String), (String, Option<u16>)>;
+/// (scope, key) -> (request_hash, final status once completed, claimed at)
+type IdemMap = HashMap<(String, String), (String, Option<u16>, Instant)>;
+
+/// How long an uncompleted claim blocks its key before it can be reclaimed.
+const IDEM_LEASE: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct MemStore {
     down: AtomicBool,
     contracts: Mutex<Vec<StoredContract>>,
+    attempts: Mutex<Vec<StoredAttempt>>,
+    artifacts: Mutex<Vec<StoredArtifact>>,
+    evidence: Mutex<Vec<StoredEvidence>>,
+    verdicts: Mutex<Vec<StoredVerdict>>,
     idem: Mutex<IdemMap>,
 }
 
@@ -22,6 +34,13 @@ impl MemStore {
     }
     pub fn set_down(&self, down: bool) {
         self.down.store(down, Ordering::SeqCst);
+    }
+    fn contract_in_org(&self, id: i64, tenant_id: &str) -> bool {
+        self.contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|s| s.id == id && s.contract.key.tenant == tenant_id)
     }
     fn up(&self) -> Result<(), StoreError> {
         if self.down.load(Ordering::SeqCst) {
@@ -39,9 +58,14 @@ impl Store for MemStore {
     }
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {
         self.up()?;
-        Ok(Some(4))
+        Ok(Some(9))
     }
-    async fn insert_contract(&self, c: NewContract) -> Result<StoredContract, StoreError> {
+
+    async fn insert_contract_with_obligations(
+        &self,
+        c: NewContract,
+        obligations: serde_json::Value,
+    ) -> Result<StoredContract, StoreError> {
         self.up()?;
         let mut all = self.contracts.lock().expect("lock");
         if all.iter().any(|s| s.contract.key == c.key) {
@@ -50,6 +74,7 @@ impl Store for MemStore {
         let s = StoredContract {
             id: all.len() as i64 + 1,
             contract: c,
+            obligations,
             frozen_at: chrono::Utc::now(),
         };
         all.push(s.clone());
@@ -60,30 +85,242 @@ impl Store for MemStore {
         let all = self.contracts.lock().expect("lock");
         Ok(all.iter().find(|s| &s.contract.key == k).cloned())
     }
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError> {
+        self.up()?;
+        let all = self.contracts.lock().expect("lock");
+        Ok(all
+            .iter()
+            .find(|s| s.id == id && s.contract.key.tenant == tenant_id)
+            .cloned())
+    }
+
+    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
+        self.up()?;
+        if !self.contract_in_org(a.contract_id, &a.tenant_id) {
+            return Err(StoreError::Conflict(
+                "attempt references a contract outside its organization".into(),
+            ));
+        }
+        let mut all = self.attempts.lock().expect("lock");
+        // The attempt id is unique only within an organization (PK is
+        // (tenant_id, id)); two organizations may reuse the same id.
+        if all
+            .iter()
+            .any(|s| s.attempt.id == a.id && s.attempt.tenant_id == a.tenant_id)
+        {
+            return Err(StoreError::Conflict("attempt id exists".into()));
+        }
+        let s = StoredAttempt {
+            attempt: a,
+            started_at: chrono::Utc::now(),
+        };
+        all.push(s.clone());
+        Ok(s)
+    }
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError> {
+        self.up()?;
+        let all = self.attempts.lock().expect("lock");
+        Ok(all
+            .iter()
+            .find(|s| s.attempt.id == id && s.attempt.tenant_id == tenant_id)
+            .cloned())
+    }
+
+    async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError> {
+        self.up()?;
+        let mut all = self.artifacts.lock().expect("lock");
+        // The digest is unique only within an organization (PK is
+        // (tenant_id, artifact_digest)); the same digest registered by another
+        // organization is a separate artifact, not a conflict.
+        if all.iter().any(|s| {
+            s.artifact.artifact_digest == a.artifact_digest && s.artifact.tenant_id == a.tenant_id
+        }) {
+            return Err(StoreError::Conflict("artifact digest exists".into()));
+        }
+        let s = StoredArtifact {
+            artifact: a,
+            recorded_at: chrono::Utc::now(),
+        };
+        all.push(s.clone());
+        Ok(s)
+    }
+
+    async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
+        self.up()?;
+        e.validate().map_err(|m| StoreError::Conflict(m.into()))?;
+        // Mirror the foreign keys: the contract, attempt and artifact must all
+        // belong to the evidence's organization, and the attempt must belong to
+        // the evidence's contract. Check runs are not held in memory, so any
+        // `check_run_id` is an unknown reference here.
+        if !self.contract_in_org(e.contract_id, &e.tenant_id) {
+            return Err(StoreError::Conflict(
+                "evidence references a contract outside its organization".into(),
+            ));
+        }
+        if !self.attempts.lock().expect("lock").iter().any(|s| {
+            s.attempt.id == e.attempt_id
+                && s.attempt.tenant_id == e.tenant_id
+                && s.attempt.contract_id == e.contract_id
+        }) {
+            return Err(StoreError::Conflict(
+                "evidence references an attempt outside its organization or contract".into(),
+            ));
+        }
+        if !self.artifacts.lock().expect("lock").iter().any(|s| {
+            s.artifact.artifact_digest == e.artifact_digest && s.artifact.tenant_id == e.tenant_id
+        }) {
+            return Err(StoreError::Conflict(
+                "evidence references an artifact outside its organization".into(),
+            ));
+        }
+        if e.check_run_id.is_some() {
+            return Err(StoreError::Conflict("unknown check run".into()));
+        }
+        let mut all = self.evidence.lock().expect("lock");
+        let s = StoredEvidence {
+            id: all.len() as i64 + 1,
+            evidence: e,
+            collected_at: chrono::Utc::now(),
+        };
+        all.push(s.clone());
+        Ok(s)
+    }
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError> {
+        let added = match self.insert_artifact(a.clone()).await {
+            Ok(_) => true,
+            Err(StoreError::Conflict(_)) => false, // already registered: keep it
+            Err(err) => return Err(err),
+        };
+        let res = self.insert_evidence(e).await;
+        if res.is_err() && added {
+            // Roll back, as the Postgres transaction would.
+            self.artifacts.lock().expect("lock").retain(|s| {
+                !(s.artifact.tenant_id == a.tenant_id
+                    && s.artifact.artifact_digest == a.artifact_digest)
+            });
+        }
+        res
+    }
+    async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError> {
+        self.up()?;
+        let all = self.evidence.lock().expect("lock");
+        Ok(all
+            .iter()
+            .filter(|s| {
+                s.evidence.tenant_id == f.tenant_id && s.evidence.contract_id == f.contract_id
+            })
+            .filter(|s| {
+                f.obligation_id
+                    .as_ref()
+                    .is_none_or(|o| &s.evidence.obligation_id == o)
+            })
+            .filter(|s| {
+                f.artifact_digest
+                    .as_ref()
+                    .is_none_or(|a| &s.evidence.artifact_digest == a)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
+        self.up()?;
+        if !self.contract_in_org(v.contract_id, &v.tenant_id) {
+            return Err(StoreError::Conflict(
+                "verdict references a contract outside its organization".into(),
+            ));
+        }
+        let mut all = self.verdicts.lock().expect("lock");
+        if all.iter().any(|s| {
+            s.verdict.contract_id == v.contract_id
+                && s.verdict.contract_version == v.contract_version
+                && s.verdict.artifact_digest == v.artifact_digest
+                && s.verdict.evaluator_version == v.evaluator_version
+        }) {
+            return Err(StoreError::Conflict("verdict identity exists".into()));
+        }
+        let s = StoredVerdict {
+            id: all.len() as i64 + 1,
+            verdict: v,
+            issued_at: chrono::Utc::now(),
+        };
+        all.push(s.clone());
+        Ok(s)
+    }
+    async fn get_verdict(
+        &self,
+        key: &ContractKey,
+        artifact_digest: &str,
+        evaluator_version: &str,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        self.up()?;
+        let Some(contract_id) = self
+            .contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|s| &s.contract.key == key)
+            .map(|s| s.id)
+        else {
+            return Ok(None);
+        };
+        let all = self.verdicts.lock().expect("lock");
+        Ok(all
+            .iter()
+            .find(|s| {
+                s.verdict.contract_id == contract_id
+                    && s.verdict.artifact_digest == artifact_digest
+                    && s.verdict.evaluator_version == evaluator_version
+            })
+            .cloned())
+    }
+
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
         self.up()?;
         let mut m = self.idem.lock().expect("lock");
-        Ok(match m.get(&(s.into(), k.into())) {
-            None => {
-                m.insert((s.into(), k.into()), (h.into(), None));
+        let key = (s.to_owned(), k.to_owned());
+        Ok(match m.get(&key) {
+            Some((_, None, at)) if at.elapsed() >= IDEM_LEASE => {
+                m.insert(key, (h.into(), None, Instant::now()));
                 IdemClaim::New
             }
-            Some((hash, _)) if hash != h => IdemClaim::Mismatch,
-            Some((_, None)) => IdemClaim::InProgress,
-            Some((_, Some(st))) => IdemClaim::Replay { status: *st },
+            None => {
+                m.insert(key, (h.into(), None, Instant::now()));
+                IdemClaim::New
+            }
+            Some((hash, ..)) if hash != h => IdemClaim::Mismatch,
+            Some((_, None, _)) => IdemClaim::InProgress,
+            Some((_, Some(st), _)) => IdemClaim::Replay { status: *st },
         })
     }
     async fn idem_complete(&self, s: &str, k: &str, st: u16) -> Result<(), StoreError> {
         self.up()?;
-        if let Some(e) = self
+        match self
             .idem
             .lock()
             .expect("lock")
             .get_mut(&(s.into(), k.into()))
         {
-            e.1 = Some(st);
+            Some(e) => {
+                e.1 = Some(st);
+                Ok(())
+            }
+            None => Err(StoreError::Internal(
+                "idempotency key vanished before completion".into(),
+            )),
         }
-        Ok(())
     }
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
         self.up()?;

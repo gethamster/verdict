@@ -39,7 +39,8 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
         )
         .into_response();
     };
-    let scope = format!("{} {}", req.method(), req.uri().path());
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
     let (parts, body) = req.into_parts();
     let bytes = match to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
@@ -53,10 +54,25 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
             .into_response()
         }
     };
+    // Scope is "METHOD path" plus the tenant, so two organizations reusing an
+    // Idempotency-Key never collide. Only the tenant field is read here.
+    #[derive(serde::Deserialize)]
+    struct Tenant {
+        tenant: Option<String>,
+        tenant_id: Option<String>,
+    }
+    let tenant = match serde_json::from_slice::<Tenant>(&bytes) {
+        Ok(t) => t.tenant.or(t.tenant_id).unwrap_or_default(),
+        Err(_) => {
+            return ApiError::bad_request("request body must be a JSON object", &rid)
+                .into_response()
+        }
+    };
+    let scope = format!("{method} {path} {tenant}");
     let hash = hex::encode(Sha256::digest(&bytes));
 
     match st.store.idem_claim(&scope, &key, &hash).await {
-        Err(_) => ApiError::store_unavailable(&rid).into_response(),
+        Err(e) => ApiError::from_store(e, &rid).into_response(),
         Ok(IdemClaim::Mismatch) => ApiError::new(
             StatusCode::CONFLICT,
             "idempotency_key_reused",
@@ -81,15 +97,20 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
                 .run(Request::from_parts(parts, Body::from(bytes)))
                 .await;
             if res.status().is_success() {
-                if st.store.idem_complete(&scope, &key, 202).await.is_err() {
+                if let Err(e) = st.store.idem_complete(&scope, &key, 202).await {
+                    // The write itself succeeded; a retry replays or reclaims.
+                    tracing::error!(request_id = %rid, "idempotency complete failed: {e}");
                     return ApiError::store_unavailable(&rid).into_response();
                 }
                 let (mut p, b) = res.into_parts();
                 p.status = StatusCode::ACCEPTED;
                 Response::from_parts(p, b)
             } else {
-                // Failed attempts don't burn the key. Best effort.
-                let _ = st.store.idem_release(&scope, &key).await;
+                // A failed request does not burn the key. If the release fails
+                // too, the key is reclaimed once its lease expires.
+                if let Err(e) = st.store.idem_release(&scope, &key).await {
+                    tracing::warn!(request_id = %rid, "idempotency release failed: {e}");
+                }
                 res
             }
         }
