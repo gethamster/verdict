@@ -3,12 +3,13 @@
 //! is unsigned; it is the payload a DSSE envelope or Sigstore bundle signs
 //! (`payloadType` `application/vnd.in-toto+json`).
 //!
-//! The predicate is documented in `docs/verdict-predicate-v1.md`.
+//! The predicate is the stored records, unchanged: the verdict, the frozen
+//! contract it was judged under and the evidence it weighed. It is documented
+//! in `docs/verdict-predicate-v1.md`.
 
-use crate::contract::ContractFile;
+use crate::artifact::Kind;
 use crate::flow::Report;
-use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
 
 pub const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 
@@ -22,62 +23,23 @@ pub const PREDICATE_TYPE: &str =
 /// `sha256` key, because it is not a hash of the artifact's bytes.
 pub const MANIFEST_DIGEST_KEY: &str = "ossVerdictManifestSha256";
 
-pub fn statement(c: &ContractFile, r: &Report) -> Value {
+pub fn statement(r: &Report) -> Value {
+    let digest = match &r.artifact.kind {
+        // The standard DigestSet key: anyone with git can recompute it.
+        Kind::GitTree { tree, .. } => json!({ "gitTree": tree }),
+        Kind::Manifest { .. } => json!({
+            MANIFEST_DIGEST_KEY: r.artifact.digest.trim_start_matches("sha256:"),
+        }),
+    };
     json!({
         "_type": STATEMENT_TYPE,
-        "subject": [{ "name": c.project, "digest": subject_digest(r) }],
+        "subject": [{ "name": r.contract.contract.key.project, "digest": digest }],
         "predicateType": PREDICATE_TYPE,
-        "predicate": predicate(c, r),
-    })
-}
-
-fn subject_digest(r: &Report) -> Value {
-    let mut d = Map::new();
-    match &r.artifact.git_tree {
-        // The standard DigestSet key: anyone with git can recompute it.
-        Some(tree) => d.insert("gitTree".into(), tree.as_str().into()),
-        None => d.insert(
-            MANIFEST_DIGEST_KEY.into(),
-            r.artifact
-                .digest
-                .trim_start_matches("sha256:")
-                .to_owned()
-                .into(),
-        ),
-    };
-    Value::Object(d)
-}
-
-fn predicate(c: &ContractFile, r: &Report) -> Value {
-    let weighed: BTreeSet<i64> = r.verdict["obligations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|o| o["evidence_ids"].as_array().into_iter().flatten())
-        .filter_map(Value::as_i64)
-        .collect();
-    let evidence: Vec<Value> = r
-        .evidence
-        .iter()
-        .filter(|e| e["id"].as_i64().is_some_and(|id| weighed.contains(&id)))
-        .map(|e| {
-            json!({
-                "id": e["id"], "obligation_id": e["obligation_id"],
-                "procedure_id": e["procedure_id"], "procedure_version": e["procedure_version"],
-                "producer_identity": e["producer_identity"], "observation": e["observation"],
-                "artifact_digest": e["artifact_digest"], "environment_id": e["environment_id"],
-                "collected_at": e["collected_at"],
-            })
-        })
-        .collect();
-    json!({
-        "verdict": r.verdict,
-        "contract": {
-            "tenant": c.tenant, "project": c.project, "thread": c.thread,
-            "version": c.version, "digest": r.contract["digest"],
+        "predicate": {
+            "verdict": r.record,
+            "contract": r.contract,
+            "evidence": r.evidence,
+            "artifact": { "digest": r.artifact.digest, "kind": r.artifact.kind_name() },
         },
-        "artifact": { "digest": r.artifact.digest, "kind": r.artifact.kind },
-        "environment": r.env,
-        "evidence": evidence,
     })
 }

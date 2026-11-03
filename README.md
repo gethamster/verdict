@@ -33,9 +33,10 @@ cargo run -q -p oss-verdict-cli -- demo
 
 The demo freezes a one-obligation contract for a sample project, runs its check, and prints an `accept` verdict; then it breaks the sample and prints a `reject`. It needs no database, network or account, and writes nothing outside a temporary directory.
 
-On your own project:
+On your own project, install the binary and write a contract:
 
 ```sh
+cargo install --path crates/oss-verdict-cli
 oss-verdict init                 # writes .oss-verdict/contract.toml
 oss-verdict run --ephemeral      # run the checks, print the verdict, keep nothing
 ```
@@ -45,23 +46,29 @@ oss-verdict run --ephemeral      # run the checks, print the verdict, keep nothi
 ```toml
 project = "my-project"
 thread = "main"
-version = 1                      # bump to freeze changed obligations
+version = 1                      # bump to freeze any change to checks or obligations
 
 [[check]]
 id = "tests"
 run = "cargo test"
 expect = "test result: ok"       # must appear in the output for a pass
+# timeout_secs = 600             # the default
 
 [[obligation]]
 id = "tests-pass"
 claim = "The test suite passes."
 falsifier = "any test fails"
 check = "tests"
+# mandatory = true               # the default; optional obligations never block
 ```
 
-A check that exits 0 (with its `expect` text present) is a pass and any other exit is a fail; a command that cannot run or times out is an error, which counts as no evidence rather than a contradiction. The artifact is the project's files: in a git work tree, the tree git would commit (untracked files included, ignored files excluded, your index untouched); elsewhere, a manifest of file hashes.
+Optional top-level fields: `tenant` (default `local`), `author` (who wrote the obligations) and `decision_refs`.
 
-Verdicts print as Markdown; `--json` prints the stored record, and `--in-toto` prints it as an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed. `run` exits 0 on accept, 1 on reject, 2 when more evidence is needed and 3 on an error. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
+**Checks.** A check runs as `sh -c <run>` in the project directory. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. A check that cannot start, is not found, times out or is stopped from outside **could not run**. That says nothing about your files, so nothing is recorded: fix the cause and run again. When a check's shell exits, anything it left running in the background is stopped. Checks must not write into the files they judge; if they do, the run stops and names what changed.
+
+**The artifact** is the project's files. In a git work tree it is the whole work tree, as the tree git would write with every change staged: tracked files, plus untracked files that are not ignored. Your index is untouched, and on a clean checkout the artifact is `HEAD^{tree}`. Elsewhere it is a manifest of every file's hash. Once files have a verdict, `run` shows it and runs nothing, because a verdict is final for its contract and files. To judge another environment, give it its own `thread`.
+
+**Output.** Verdicts print as Markdown. `--json` prints the stored record, and `--in-toto` prints it as an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed. `run` and `verdict show` exit 0 on accept, 1 on reject, 2 when more evidence is needed or there is no verdict yet, and 3 on any error, including invalid arguments. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
 
 ## Run the service
 

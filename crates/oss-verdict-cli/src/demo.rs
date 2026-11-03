@@ -2,9 +2,11 @@
 //! database, network, account or toolchain. The sample's check is plain `sh`.
 
 use crate::api::Api;
-use crate::artifact::{nanos, Source};
+use crate::artifact::Source;
 use crate::contract::Project;
-use crate::{flow, render, Error, Result};
+use crate::flow::{self, Options};
+use crate::{render, Error, Result};
+use oss_verdict_schema::verdict::Decision;
 use std::io::Write;
 use std::path::Path;
 
@@ -31,55 +33,56 @@ falsifier = "it prints anything else"
 check = "greeting"
 "#;
 
-/// Run the demo, writing to `out`. Returns true when the sample is accepted
-/// and the broken sample is rejected.
-pub async fn run(out: &mut impl Write) -> Result<bool> {
-    let dir = std::env::temp_dir().join(format!(
-        "oss-verdict-demo-{}-{}",
-        std::process::id(),
-        nanos()
-    ));
+/// Run the demo, writing to `out`: the sample is accepted, then the broken
+/// sample is rejected. Anything else is an error.
+pub async fn run(out: &mut impl Write) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("oss-verdict-demo-{}-{n}", std::process::id()));
     let result = in_dir(&dir, out).await;
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<bool> {
-    let io = |e: std::io::Error| Error::Usage(format!("demo: {e}"));
+async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
+    let io = |e: std::io::Error| Error::Local(format!("demo: {e}"));
     std::fs::create_dir_all(dir.join(".oss-verdict")).map_err(io)?;
     std::fs::write(dir.join("hello.sh"), HELLO).map_err(io)?;
     std::fs::write(dir.join("check.sh"), CHECK).map_err(io)?;
     std::fs::write(dir.join(crate::contract::FILE), CONTRACT).map_err(io)?;
 
     let api = Api::memory();
-    let env = flow::default_env();
+    let opts = Options {
+        env: flow::default_env(),
+        source: Source::Manifest,
+        echo: false,
+    };
     let p = Project::load(dir)?;
-    let say = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(io);
+    let mut say = |s: &str| writeln!(out, "{s}").map_err(io);
 
-    say(
-        out,
-        format!(
-            "Sample project in {} (deleted afterwards), held in memory.\n",
-            dir.display()
-        ),
-    )?;
-    say(out, "1. hello.sh prints \"hello, world\":\n".into())?;
-    let good = flow::run(&api, &p, &env, Source::Manifest).await?;
-    say(out, render::markdown(&p.contract, &good))?;
+    say(&format!(
+        "Sample project in {} (deleted afterwards), held in memory.\n",
+        dir.display()
+    ))?;
+    say("1. hello.sh prints \"hello, world\":\n")?;
+    let good = flow::run(&api, &p, &opts).await?;
+    say(&render::markdown(&good))?;
 
     std::fs::write(dir.join("hello.sh"), BROKEN).map_err(io)?;
-    say(
-        out,
-        "2. Now hello.sh prints \"hello world\", without the comma:\n".into(),
-    )?;
-    let bad = flow::run(&api, &p, &env, Source::Manifest).await?;
-    say(out, render::markdown(&p.contract, &bad))?;
+    say("2. Now hello.sh prints \"hello world\", without the comma:\n")?;
+    let bad = flow::run(&api, &p, &opts).await?;
+    say(&render::markdown(&bad))?;
 
     say(
-        out,
         "Same contract, two artifacts, two verdicts. To try it on your own project: \
-         `oss-verdict init`, edit .oss-verdict/contract.toml, then `oss-verdict run --ephemeral`."
-            .into(),
+         `oss-verdict init`, edit .oss-verdict/contract.toml, then `oss-verdict run --ephemeral`.",
     )?;
-    Ok(good.decision() == "accept" && bad.decision() == "reject")
+    match (good.decision, bad.decision) {
+        (Decision::Accept, Decision::Reject) => Ok(()),
+        (g, b) => Err(Error::Local(format!(
+            "demo: expected accept, then reject; got {}, then {}",
+            g.as_str(),
+            b.as_str()
+        ))),
+    }
 }

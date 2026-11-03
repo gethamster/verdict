@@ -1,236 +1,342 @@
-//! `oss-verdict run`: freeze the contract, record the attempt, run each check
-//! once, attach the evidence and ask the service for the verdict.
+//! `oss-verdict run` and `oss-verdict verdict show`.
+//!
+//! `run` freezes the contract (or confirms the frozen one is identical) and
+//! digests the files. Files that already have a verdict are not run again,
+//! because a verdict is final for its contract and files. Otherwise every
+//! check runs once. If any check could not run, the run stops there and
+//! nothing about the files is recorded, so fixing the cause and running again
+//! works. Then it records the attempt and one piece of evidence per
+//! obligation, and asks the service for the verdict.
+//!
+//! A [`Report`] is built only from stored records: the verdict, the frozen
+//! contract it was judged under, and the evidence it weighed. Nothing in it
+//! comes from the request or from the local contract file.
 
-use crate::api::{segment, Api};
+use crate::api::{parse, segment, Api, Written};
 use crate::artifact::{self, Artifact, Source};
-use crate::check;
-use crate::contract::Project;
+use crate::check::{self, Outcome};
+use crate::contract::{Project, FILE};
 use crate::{Error, Result};
+use oss_verdict_schema::obligation::Obligation;
+use oss_verdict_schema::verdict::{Decision, ObligationState};
+use oss_verdict_store::{StoredContract, StoredEvidence, StoredVerdict};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+/// Who the CLI says produced its evidence and asked for its verdicts.
 const RUNNER: &str = "oss-verdict-cli";
+const ISSUER: &str = "local";
 
-/// The default environment id: operating system and architecture. Evidence
-/// only counts toward a verdict issued for the same environment.
+/// The default environment id: `$OSS_VERDICT_ENV`, or the operating system
+/// and architecture. Evidence counts toward a verdict only when it was
+/// collected in the environment the verdict is issued for.
 pub fn default_env() -> String {
     std::env::var("OSS_VERDICT_ENV")
         .unwrap_or_else(|_| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH))
 }
 
 #[derive(Debug, Clone)]
-pub struct Report {
-    /// The stored verdict, exactly as the API returns it.
-    pub verdict: Value,
-    /// The evidence for this artifact, as the API returns it.
-    pub evidence: Vec<Value>,
-    pub artifact: Artifact,
-    /// The frozen contract, as the API returns it.
-    pub contract: Value,
+pub struct Options {
+    /// The environment id this run's evidence is collected in.
     pub env: String,
-    /// True when this artifact already had a verdict and nothing was rerun.
-    pub reused: bool,
+    pub source: Source,
+    /// Copy check output to stderr as it runs.
+    pub echo: bool,
+}
+
+/// How a report came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The checks ran and the verdict was issued now.
+    Ran,
+    /// `run` found a verdict for these files and ran nothing.
+    AlreadyJudged,
+    /// `verdict show`.
+    Shown,
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// The stored verdict, exactly as the service returned it.
+    pub record: Value,
+    pub verdict: StoredVerdict,
+    pub decision: Decision,
+    /// The frozen contract the verdict was judged under.
+    pub contract: StoredContract,
+    /// One row per obligation the verdict judged, in the verdict's order.
+    pub judged: Vec<Judged>,
+    /// The evidence the verdict weighed, ordered by id.
+    pub evidence: Vec<StoredEvidence>,
+    pub artifact: Artifact,
+    pub origin: Origin,
+    /// What the reader should know that is not in the record; printed to
+    /// stderr.
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Judged {
+    /// The obligation as it was frozen.
+    pub obligation: Obligation,
+    pub state: ObligationState,
+    pub evidence_ids: Vec<i64>,
 }
 
 impl Report {
-    pub fn decision(&self) -> &str {
-        self.verdict["decision"].as_str().unwrap_or("")
+    /// The environments the weighed evidence was collected in, which is where
+    /// the verdict was judged.
+    pub fn environments(&self) -> BTreeSet<&str> {
+        self.evidence
+            .iter()
+            .filter_map(|e| e.evidence.environment_id.as_deref())
+            .collect()
+    }
+
+    pub fn evidence(&self, id: i64) -> Option<&StoredEvidence> {
+        self.evidence.iter().find(|e| e.id == id)
     }
 }
 
-pub async fn run(api: &Api, p: &Project, env: &str, source: Source) -> Result<Report> {
+pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let contract = ensure_frozen(api, p).await?;
-    let contract_id = contract["id"].as_i64().unwrap_or_default();
-    let artifact = artifact::digest(&p.dir, source)?;
-    if let Some(verdict) = get_verdict(api, p, &artifact.digest).await? {
-        let evidence = list_evidence(api, p, contract_id, &artifact.digest).await?;
-        return Ok(Report {
-            verdict,
-            evidence,
-            artifact,
-            contract,
-            env: env.into(),
-            reused: true,
-        });
+    let artifact = artifact::digest(&p.dir, opts.source)?;
+    if let Some(record) = get_verdict(api, p, &artifact.digest).await? {
+        let mut r = report(api, record, contract, artifact, Origin::AlreadyJudged).await?;
+        if !r.environments().contains(opts.env.as_str()) {
+            let judged: Vec<&str> = r.environments().into_iter().collect();
+            let judged = match judged.is_empty() {
+                true => "with no weighed evidence".to_owned(),
+                false => format!("in {}", judged.join(", ")),
+            };
+            r.notes.push(format!(
+                "these files were judged {judged}; this run's environment, {}, was not checked. \
+                 A verdict is final for its contract and files: to judge another environment, \
+                 give it its own contract `thread`.",
+                opts.env
+            ));
+        }
+        return Ok(r);
     }
 
     let c = &p.contract;
-    // One attempt per contract, artifact and environment: the same files
-    // judged under another contract are another attempt.
-    let attempt_id = format!(
-        "att-{}",
-        &hex::encode(Sha256::digest(format!(
-            "{contract_id}\0{}\0{env}",
-            artifact.digest
-        )))[..24]
-    );
-    let attempt = api
-        .post(
-            "/v1/attempts",
-            &json!({
-                "id": attempt_id, "thread_id": c.thread, "contract_id": contract_id,
-                "tenant_id": c.tenant, "project_id": c.project,
-                "principal_issuer": "local", "principal_subject": RUNNER,
-                "environment_id": env, "input_artifact_digest": artifact.digest,
-            }),
-        )
-        .await?;
-    // 409: an earlier run that stopped part-way registered this attempt.
-    if !attempt.ok() && attempt.status != 409 {
-        return Err(attempt.fail("recording the attempt"));
-    }
-
     // Each check runs once, however many obligations it proves.
-    let mut outcomes = HashMap::new();
+    let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     for o in &c.obligations {
-        if !outcomes.contains_key(&o.check) {
-            outcomes.insert(o.check.clone(), check::run(c.check(&o.check), &p.dir).await);
+        if !outcomes.contains_key(o.check.as_str()) {
+            let outcome = check::run(c.check(&o.check)?, &p.dir, opts.echo).await;
+            outcomes.insert(&o.check, outcome);
         }
     }
-    if artifact::digest(&p.dir, source)?.digest != artifact.digest {
-        return Err(Error::Usage(
-            "the files changed while the checks ran, so the evidence would not match \
-             one artifact; run again"
-                .into(),
-        ));
+    let could_not_run: Vec<String> = outcomes
+        .iter()
+        .filter_map(|(id, o)| match o {
+            Outcome::CouldNotRun { reason } => Some(format!("`{id}` ({reason})")),
+            _ => None,
+        })
+        .collect();
+    if !could_not_run.is_empty() {
+        return Err(Error::Local(format!(
+            "could not run {}. Nothing was recorded for these files; fix the cause and run again.",
+            could_not_run.join(", ")
+        )));
+    }
+    let after = artifact::digest(&p.dir, opts.source)?;
+    if after.digest != artifact.digest {
+        return Err(Error::Local(format!(
+            "the checks changed the files they were judging, so their evidence would not \
+             describe one artifact. Changed: {}. Keep check output out of the project (in \
+             git, ignore it), then run again.",
+            artifact::changed(&artifact, &after).join(", ")
+        )));
     }
 
+    let attempt_id = attempt_id(contract.id, &artifact.digest, &opts.env);
+    // A conflict means an earlier run that stopped part-way registered it.
+    api.post(
+        "/v1/attempts",
+        &json!({
+            "id": attempt_id, "thread_id": c.thread, "contract_id": contract.id,
+            "tenant_id": c.tenant, "project_id": c.project,
+            "principal_issuer": ISSUER, "principal_subject": RUNNER,
+            "environment_id": opts.env, "input_artifact_digest": artifact.digest,
+        }),
+        "recording the attempt",
+    )
+    .await?;
     for o in &c.obligations {
-        let reply = api
-            .post(
-                "/v1/evidence",
-                &json!({
-                    "contract_id": contract_id, "obligation_id": o.id, "attempt_id": attempt_id,
-                    "artifact_digest": artifact.digest, "environment_id": env,
-                    "procedure_id": o.check, "producer_identity": RUNNER,
-                    "tenant_id": c.tenant, "principal_issuer": "local", "principal_subject": RUNNER,
-                    "observation": outcomes[&o.check].observation(),
-                    "collection_status": "complete", "artifact_match": true,
-                    "artifact_kind": artifact.kind,
-                }),
-            )
-            .await?;
-        if !reply.ok() {
-            return Err(reply.fail("attaching evidence"));
+        let observation = outcomes[o.check.as_str()]
+            .observation()
+            .expect("checks that could not run returned above");
+        let body = json!({
+            "contract_id": contract.id, "obligation_id": o.id, "attempt_id": attempt_id,
+            "artifact_digest": artifact.digest, "environment_id": opts.env,
+            "procedure_id": o.check, "producer_identity": RUNNER,
+            "tenant_id": c.tenant, "principal_issuer": ISSUER, "principal_subject": RUNNER,
+            "observation": observation, "collection_status": "complete",
+            "artifact_match": true, "artifact_kind": artifact.kind_name(),
+        });
+        if let Written::Conflict(message) = api
+            .post("/v1/evidence", &body, "attaching evidence")
+            .await?
+        {
+            return Err(Error::Api {
+                what: "attaching evidence",
+                status: 409,
+                message,
+            });
         }
     }
-
-    let reply = api
-        .post(
-            "/v1/verdicts",
-            &json!({
-                "tenant": c.tenant, "project": c.project, "thread": c.thread, "version": c.version,
-                "artifact_digest": artifact.digest, "environment_id": env, "runner_id": RUNNER,
-                "principal_issuer": "local", "principal_subject": RUNNER,
-            }),
-        )
-        .await?;
-    if !reply.ok() {
-        return Err(reply.fail("issuing the verdict"));
-    }
-    // Read back the stored record rather than trusting the write response.
-    let verdict = get_verdict(api, p, &artifact.digest)
+    // A conflict means another run issued it first; it is read back below.
+    api.post(
+        "/v1/verdicts",
+        &json!({
+            "tenant": c.tenant, "project": c.project, "thread": c.thread, "version": c.version,
+            "artifact_digest": artifact.digest, "environment_id": opts.env, "runner_id": RUNNER,
+            "principal_issuer": ISSUER, "principal_subject": RUNNER,
+        }),
+        "issuing the verdict",
+    )
+    .await?;
+    let record = get_verdict(api, p, &artifact.digest)
         .await?
-        .ok_or_else(|| Error::Unavailable("the verdict was issued but cannot be read".into()))?;
-    let evidence = list_evidence(api, p, contract_id, &artifact.digest).await?;
-    Ok(Report {
-        verdict,
-        evidence,
-        artifact,
-        contract,
-        env: env.into(),
-        reused: false,
-    })
+        .ok_or_else(|| Error::Protocol {
+            what: "issuing the verdict",
+            detail: "the verdict was issued but cannot be read back".into(),
+        })?;
+    report(api, record, contract, artifact, Origin::Ran).await
 }
 
 /// The stored verdict for the project's current files, if there is one.
-pub async fn show(api: &Api, p: &Project, env: &str, source: Source) -> Result<Option<Report>> {
+pub async fn show(api: &Api, p: &Project, source: Source) -> Result<Option<Report>> {
     let Some(contract) = get_contract(api, p).await? else {
         return Ok(None);
     };
-    let contract_id = contract["id"].as_i64().unwrap_or_default();
     let artifact = artifact::digest(&p.dir, source)?;
-    let Some(verdict) = get_verdict(api, p, &artifact.digest).await? else {
+    let Some(record) = get_verdict(api, p, &artifact.digest).await? else {
         return Ok(None);
     };
-    let evidence = list_evidence(api, p, contract_id, &artifact.digest).await?;
-    Ok(Some(Report {
-        verdict,
-        evidence,
-        artifact,
-        contract,
-        env: env.into(),
-        reused: true,
-    }))
+    let mut r = report(api, record, contract, artifact, Origin::Shown).await?;
+    if !p.contract.matches(&r.contract) {
+        r.notes.push(format!(
+            "{FILE} differs from the frozen v{}; this shows what was judged.",
+            r.contract.contract.key.version
+        ));
+    }
+    Ok(Some(r))
 }
 
-/// Freeze the contract, or confirm the frozen one is identical. Returns the
-/// stored contract.
-async fn ensure_frozen(api: &Api, p: &Project) -> Result<Value> {
+/// One attempt per contract, artifact and environment.
+fn attempt_id(contract_id: i64, digest: &str, env: &str) -> String {
+    let h = Sha256::digest(format!("{contract_id}\0{digest}\0{env}"));
+    format!("att-{}", &hex::encode(h)[..24])
+}
+
+/// Freeze the contract, or confirm the frozen one is identical.
+async fn ensure_frozen(api: &Api, p: &Project) -> Result<StoredContract> {
     let c = &p.contract;
-    let reply = api.post("/v1/contracts", &c.freeze_body()).await?;
-    if !reply.ok() && reply.status != 409 {
-        return Err(reply.fail("freezing the contract"));
-    }
-    let stored = get_contract(api, p)
-        .await?
-        .ok_or_else(|| reply.fail("freezing the contract"))?;
-    let same = stored["checks"] == c.checks_json()
-        && stored["obligations"] == json!(c.obligations())
-        && stored["decision_refs"] == json!(c.decision_refs);
-    if !same {
+    // A conflict means it is already frozen; it is compared below.
+    api.post("/v1/contracts", &c.freeze_body(), "freezing the contract")
+        .await?;
+    let stored = get_contract(api, p).await?.ok_or_else(|| Error::Protocol {
+        what: "freezing the contract",
+        detail: "the service accepted the contract but cannot find it".into(),
+    })?;
+    if !c.matches(&stored) {
         return Err(Error::Usage(format!(
-            "{} is already frozen with different checks or obligations. A frozen \
-             contract never changes: bump `version` in {} to freeze this one.",
-            c.label(),
-            crate::contract::FILE
+            "{}/{}/{} v{} is already frozen with different checks, obligations or \
+             decision_refs. A frozen contract never changes: bump `version` in {FILE} to \
+             freeze this one.",
+            c.tenant, c.project, c.thread, c.version
         )));
     }
     Ok(stored)
 }
 
-async fn get_contract(api: &Api, p: &Project) -> Result<Option<Value>> {
-    let reply = api
-        .get(&format!("/v1/contracts{}", p.contract.key_path()))
-        .await?;
-    match reply.status {
-        200 => Ok(Some(reply.body)),
-        404 => Ok(None),
-        _ => Err(reply.fail("reading the contract")),
+async fn get_contract(api: &Api, p: &Project) -> Result<Option<StoredContract>> {
+    let what = "reading the contract";
+    let path = format!("/v1/contracts{}", p.contract.key_path());
+    match api.get(&path, what).await? {
+        Some(v) => parse(&v, what).map(Some),
+        None => Ok(None),
     }
 }
 
 async fn get_verdict(api: &Api, p: &Project, digest: &str) -> Result<Option<Value>> {
-    let reply = api
-        .get(&format!(
-            "/v1/verdicts{}/{}",
-            p.contract.key_path(),
-            segment(digest)
-        ))
-        .await?;
-    match reply.status {
-        200 => Ok(Some(reply.body)),
-        404 => Ok(None),
-        _ => Err(reply.fail("reading the verdict")),
-    }
+    let path = format!("/v1/verdicts{}/{}", p.contract.key_path(), segment(digest));
+    api.get(&path, "reading the verdict").await
 }
 
-async fn list_evidence(
+/// Check the records against each other and build the report.
+async fn report(
     api: &Api,
-    p: &Project,
-    contract_id: i64,
-    digest: &str,
-) -> Result<Vec<Value>> {
-    let reply = api
-        .get(&format!(
-            "/v1/evidence?tenant={}&contract={contract_id}&artifact={}",
-            segment(&p.contract.tenant),
-            segment(digest)
-        ))
-        .await?;
-    if !reply.ok() {
-        return Err(reply.fail("listing evidence"));
+    record: Value,
+    contract: StoredContract,
+    artifact: Artifact,
+    origin: Origin,
+) -> Result<Report> {
+    let what = "reading the verdict";
+    let bad = |detail: String| Error::Protocol { what, detail };
+    let verdict: StoredVerdict = parse(&record, what)?;
+    let decision: Decision = parse(&json!(verdict.verdict.decision), what)?;
+    if verdict.verdict.contract_id != contract.id
+        || verdict.verdict.artifact_digest != artifact.digest
+    {
+        return Err(bad("the verdict is for another contract or artifact".into()));
     }
-    Ok(reply.body.as_array().cloned().unwrap_or_default())
+    let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
+
+    let path = format!(
+        "/v1/evidence?tenant={}&contract={}&artifact={}",
+        segment(&contract.contract.key.tenant),
+        contract.id,
+        segment(&artifact.digest)
+    );
+    let listed = api
+        .get(&path, "listing evidence")
+        .await?
+        .ok_or_else(|| bad("the evidence list is missing".into()))?;
+    let listed: Vec<StoredEvidence> = parse(&listed, "listing evidence")?;
+
+    let mut judged = Vec::with_capacity(verdict.verdict.obligations.len());
+    let mut cited = BTreeSet::new();
+    for row in &verdict.verdict.obligations {
+        let obligation = obligations
+            .iter()
+            .find(|o| o.id == row.obligation_id)
+            .cloned()
+            .ok_or_else(|| {
+                bad(format!(
+                    "obligation `{}` is not in the frozen contract",
+                    row.obligation_id
+                ))
+            })?;
+        for id in &row.evidence_ids {
+            if !listed.iter().any(|e| e.id == *id) {
+                return Err(bad(format!("evidence #{id} it cites cannot be found")));
+            }
+            cited.insert(*id);
+        }
+        judged.push(Judged {
+            obligation,
+            state: parse(&json!(row.state), what)?,
+            evidence_ids: row.evidence_ids.clone(),
+        });
+    }
+    let mut evidence: Vec<StoredEvidence> = listed
+        .into_iter()
+        .filter(|e| cited.contains(&e.id))
+        .collect();
+    evidence.sort_by_key(|e| e.id);
+    Ok(Report {
+        record,
+        verdict,
+        decision,
+        contract,
+        judged,
+        evidence,
+        artifact,
+        origin,
+        notes: Vec::new(),
+    })
 }
