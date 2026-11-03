@@ -1,22 +1,32 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
+use oss_verdict_cli::api::Api;
 use oss_verdict_cli::artifact::Source;
 use oss_verdict_cli::contract::{Project, FILE};
 use oss_verdict_cli::flow::Options;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-/// A fresh directory with an empty `.oss-verdict/`.
-pub fn temp(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let d = std::env::temp_dir().join(format!("ov-cli-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(d.join(".oss-verdict")).unwrap();
-    d
+/// A fresh private directory with an empty `.oss-verdict/`, removed when
+/// dropped.
+pub struct Dir(tempfile::TempDir);
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+pub fn temp(tag: &str) -> Dir {
+    let d = tempfile::Builder::new()
+        .prefix(&format!("ov-cli-{tag}-"))
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir_all(d.path().join(".oss-verdict")).unwrap();
+    Dir(d)
 }
 
 /// A contract with two obligations sharing one check; `o2` is optional.
@@ -48,26 +58,45 @@ mandatory = false
 
 pub fn project(dir: &Path, version: u32, claim: &str, run: &str) -> Project {
     std::fs::write(dir.join(FILE), contract_text(version, claim, run)).unwrap();
-    Project::load(dir).unwrap()
+    Project::load(dir, "local").unwrap()
 }
 
+/// Options for a throwaway in-memory store, which may freeze.
 pub fn opts(env: &str, source: Source) -> Options {
     Options {
         env: env.into(),
         source,
         echo: false,
+        freeze: true,
     }
 }
 
-/// Run git for test setup, isolated from the machine's git config.
+/// Options for a store that keeps records: the contract must be frozen.
+pub fn kept(env: &str, source: Source) -> Options {
+    Options {
+        freeze: false,
+        ..opts(env, source)
+    }
+}
+
+pub async fn get(api: &Api, path: &str) -> Option<serde_json::Value> {
+    api.get(path, "test").await.unwrap()
+}
+
+/// Run git for test setup, isolated from the machine's git config and from
+/// any repository the tests themselves run in.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(["-c", "init.defaultBranch=main", "-c", "core.autocrlf=false"])
+        .args(["-c", "protocol.file.allow=always"])
         .args(args)
         .output()
         .unwrap();
@@ -91,10 +120,20 @@ pub fn index_bytes(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join(".git/index")).unwrap()
 }
 
-/// The CLI binary.
+/// The CLI binary, with no store, service or git location inherited.
 pub fn bin() -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict"));
-    c.env_remove("DATABASE_URL").env_remove("OSS_VERDICT_ENV");
+    for var in [
+        "DATABASE_URL",
+        "OSS_VERDICT_ENV",
+        "OSS_VERDICT_SERVER",
+        "OSS_VERDICT_TENANT",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+    ] {
+        c.env_remove(var);
+    }
     c
 }
 
@@ -127,7 +166,7 @@ pub async fn serve(app: axum::Router) -> String {
 }
 
 /// A directory holding only a link to `sh`, for a PATH with nothing else.
-pub fn path_with_only_sh() -> PathBuf {
+pub fn path_with_only_sh() -> Dir {
     let d = temp("path");
     std::os::unix::fs::symlink("/bin/sh", d.join("sh")).unwrap();
     d

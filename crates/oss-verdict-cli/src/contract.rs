@@ -1,40 +1,54 @@
 //! The contract file, `.oss-verdict/contract.toml`: checks (commands that
 //! produce evidence) and the obligations they prove.
+//!
+//! The file names a contract by project, thread and version; the tenant comes
+//! from the connection (`--tenant`). Defaults are part of the file format and
+//! never change, so the same file always freezes to the same contract.
 
 use crate::{Error, Result};
+use oss_verdict_schema::digest::{contract_digest, ContractInput};
 use oss_verdict_schema::obligation::{
     EvidenceRequirement, Obligation, ObligationKind, ObligationOrigin,
 };
+use oss_verdict_server::contracts::FreezeRequest;
 use oss_verdict_store::StoredContract;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = ".oss-verdict/contract.toml";
 
-const DEFAULT_TIMEOUT_SECS: u64 = 600;
-
-/// A parsed and validated contract file. Build one with [`ContractFile::parse`].
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A parsed and validated contract file. [`ContractFile::parse`] is the only
+/// way to make one.
+#[derive(Debug, Clone)]
 pub struct ContractFile {
-    #[serde(default = "default_tenant")]
-    pub tenant: String,
     pub project: String,
     pub thread: String,
     /// Bump this to freeze any change to the checks, obligations or
     /// decision_refs.
     pub version: u32,
     /// Who wrote the obligations: a person or a model id.
-    #[serde(default = "default_author")]
     pub author: String,
-    #[serde(default)]
     pub decision_refs: Vec<String>,
-    #[serde(rename = "check", default)]
     pub checks: Vec<Check>,
-    #[serde(rename = "obligation", default)]
     pub obligations: Vec<ObligationSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    project: String,
+    thread: String,
+    version: u32,
+    #[serde(default = "default_author")]
+    author: String,
+    #[serde(default)]
+    decision_refs: Vec<String>,
+    #[serde(rename = "check", default)]
+    checks: Vec<Check>,
+    #[serde(rename = "obligation", default)]
+    obligations: Vec<ObligationSpec>,
 }
 
 /// A command whose result is evidence. It runs with `sh -c` in the project
@@ -48,11 +62,10 @@ pub struct Check {
     /// exits 0 without doing the work (for example running zero tests) fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
-    #[serde(
-        default = "default_timeout",
-        skip_serializing_if = "is_default_timeout"
-    )]
-    pub timeout_secs: u64,
+    /// Always frozen explicitly, so the default can never change a frozen
+    /// contract.
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: NonZeroU64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,17 +95,11 @@ pub struct ObligationSpec {
     pub required_coverage: String,
 }
 
-fn default_tenant() -> String {
-    "local".into()
-}
 fn default_author() -> String {
     "unspecified".into()
 }
-fn default_timeout() -> u64 {
-    DEFAULT_TIMEOUT_SECS
-}
-fn is_default_timeout(t: &u64) -> bool {
-    *t == DEFAULT_TIMEOUT_SECS
+fn default_timeout() -> NonZeroU64 {
+    NonZeroU64::new(600).expect("600 is not zero")
 }
 fn default_kind() -> ObligationKind {
     ObligationKind::Outcome
@@ -113,53 +120,36 @@ fn default_origin() -> ObligationOrigin {
     ObligationOrigin::ExplicitUserRequirement
 }
 
-/// A directory with a contract file.
-#[derive(Debug, Clone)]
-pub struct Project {
-    pub dir: PathBuf,
-    pub contract: ContractFile,
-}
-
-impl Project {
-    pub fn load(dir: &Path) -> Result<Self> {
-        Self::load_from(dir, &dir.join(FILE))
+/// A key segment must survive a URL path unchanged.
+fn segment_ok(what: &str, v: &str) -> std::result::Result<(), String> {
+    if v.is_empty() || v == "." || v == ".." || v.contains('/') || v.chars().any(char::is_control) {
+        return Err(format!(
+            "`{what}` must be non-empty, not `.` or `..`, and contain no `/` or control characters"
+        ));
     }
-
-    /// A project whose contract file lives elsewhere.
-    pub fn load_from(dir: &Path, path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
-            Error::Usage(format!(
-                "cannot read {}: {e}. Create one with `oss-verdict init`.",
-                path.display()
-            ))
-        })?;
-        let contract = ContractFile::parse(&text)
-            .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            contract,
-        })
-    }
+    Ok(())
 }
 
 impl ContractFile {
-    /// Parse and validate. Every `ContractFile` the CLI uses comes from here.
+    /// Parse and validate.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
-        let c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let r: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+        let c = Self {
+            project: r.project,
+            thread: r.thread,
+            version: r.version,
+            author: r.author,
+            decision_refs: r.decision_refs,
+            checks: r.checks,
+            obligations: r.obligations,
+        };
         c.validate()?;
         Ok(c)
     }
 
     fn validate(&self) -> std::result::Result<(), String> {
-        for (what, v) in [
-            ("tenant", &self.tenant),
-            ("project", &self.project),
-            ("thread", &self.thread),
-        ] {
-            if v.trim().is_empty() {
-                return Err(format!("`{what}` must not be empty"));
-            }
-        }
+        segment_ok("project", &self.project)?;
+        segment_ok("thread", &self.thread)?;
         let mut checks = HashSet::new();
         for c in &self.checks {
             if c.id.trim().is_empty() || c.run.trim().is_empty() {
@@ -167,9 +157,6 @@ impl ContractFile {
             }
             if !checks.insert(c.id.as_str()) {
                 return Err(format!("check `{}` is defined twice", c.id));
-            }
-            if c.timeout_secs == 0 {
-                return Err(format!("check `{}` needs a timeout above 0", c.id));
             }
             if c.expect.as_deref() == Some("") {
                 return Err(format!(
@@ -180,8 +167,11 @@ impl ContractFile {
         }
         let mut obligations = HashSet::new();
         for o in &self.obligations {
-            if o.id.trim().is_empty() || o.claim.trim().is_empty() {
-                return Err("every obligation needs an `id` and a `claim`".into());
+            if [&o.id, &o.claim, &o.falsifier]
+                .iter()
+                .any(|s| s.trim().is_empty())
+            {
+                return Err("every obligation needs an `id`, a `claim` and a `falsifier`".into());
             }
             if !obligations.insert(o.id.as_str()) {
                 return Err(format!("obligation `{}` is defined twice", o.id));
@@ -197,14 +187,6 @@ impl ContractFile {
             return Err("at least one obligation must be mandatory".into());
         }
         Ok(())
-    }
-
-    /// The check an obligation names.
-    pub fn check(&self, id: &str) -> Result<&Check> {
-        self.checks
-            .iter()
-            .find(|c| c.id == id)
-            .ok_or_else(|| Error::Usage(format!("{FILE}: check `{id}` is not defined")))
     }
 
     pub fn obligations(&self) -> Vec<Obligation> {
@@ -229,41 +211,100 @@ impl ContractFile {
             })
             .collect()
     }
+}
 
-    /// The body of `POST /v1/contracts`.
-    pub fn freeze_body(&self) -> Value {
-        json!({
-            "tenant": self.tenant, "project": self.project, "thread": self.thread,
-            "version": self.version, "checks": self.checks,
-            "obligations": self.obligations(), "decision_refs": self.decision_refs,
-            "content_hashes": {}, "author_model": self.author,
+/// A contract file, the tenant it is frozen under, and the directory whose
+/// files are judged.
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub dir: PathBuf,
+    pub tenant: String,
+    pub contract: ContractFile,
+}
+
+impl Project {
+    pub fn load(dir: &Path, tenant: &str) -> Result<Self> {
+        Self::load_from(dir, &dir.join(FILE), tenant)
+    }
+
+    /// A project whose contract file lives elsewhere.
+    pub fn load_from(dir: &Path, path: &Path, tenant: &str) -> Result<Self> {
+        segment_ok("tenant", tenant).map_err(Error::Usage)?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Usage(format!(
+                "cannot read {}: {e}. Create one with `oss-verdict init`.",
+                path.display()
+            ))
+        })?;
+        let contract = ContractFile::parse(&text)
+            .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            tenant: tenant.to_owned(),
+            contract,
         })
     }
 
-    /// Whether `stored` froze exactly this file's checks, obligations and
-    /// decision_refs.
-    pub fn matches(&self, stored: &StoredContract) -> bool {
-        stored.contract.checks == json!(self.checks)
-            && stored.obligations == json!(self.obligations())
-            && stored.contract.decision_refs == self.decision_refs
+    /// The contract as the schema digests it.
+    pub fn input(&self) -> ContractInput {
+        let c = &self.contract;
+        ContractInput {
+            tenant: self.tenant.clone(),
+            project: c.project.clone(),
+            thread: c.thread.clone(),
+            version: c.version,
+            checks: serde_json::to_value(&c.checks).expect("checks serialize"),
+            obligations: c.obligations(),
+            decision_refs: c.decision_refs.clone(),
+            content_hashes: BTreeMap::new(),
+        }
+    }
+
+    /// The body of `POST /v1/contracts`.
+    pub fn freeze_request(&self) -> FreezeRequest {
+        FreezeRequest {
+            input: self.input(),
+            author_model: self.contract.author.clone(),
+        }
+    }
+
+    /// The digest this file freezes to.
+    pub fn digest(&self) -> Result<String> {
+        contract_digest(&self.input()).map_err(|e| Error::Usage(format!("{FILE}: {e}")))
+    }
+
+    /// Whether `stored` is exactly the contract this file freezes to.
+    pub fn matches(&self, stored: &StoredContract) -> Result<bool> {
+        Ok(stored.contract.digest == self.digest()?)
     }
 
     /// `/{tenant}/{project}/{thread}/{version}`, encoded.
     pub fn key_path(&self) -> String {
         use crate::api::segment;
+        let c = &self.contract;
         format!(
             "/{}/{}/{}/{}",
             segment(&self.tenant),
-            segment(&self.project),
-            segment(&self.thread),
-            self.version
+            segment(&c.project),
+            segment(&c.thread),
+            c.version
         )
+    }
+
+    pub fn label(&self) -> String {
+        let c = &self.contract;
+        format!("{}/{}/{} v{}", self.tenant, c.project, c.thread, c.version)
     }
 }
 
+/// The checks a stored contract froze.
+pub fn frozen_checks(stored: &StoredContract) -> Result<Vec<Check>> {
+    crate::api::parse(&stored.contract.checks, "reading the frozen checks")
+}
+
 /// The file `oss-verdict init` writes.
-pub const TEMPLATE: &str = r#"# oss-verdict contract. It is frozen the first time it is run against a
-# store that keeps records; to change it afterwards, bump `version`.
+pub const TEMPLATE: &str = r#"# oss-verdict contract. Freeze it before the work with `oss-verdict freeze`;
+# to change it afterwards, bump `version` and freeze again.
 project = "my-project"
 thread = "main"
 version = 1
@@ -285,31 +326,46 @@ check = "tests"
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_template_is_a_valid_contract() {
-        let c = ContractFile::parse(TEMPLATE).unwrap();
-        assert_eq!(c.obligations().len(), 1);
+    fn template() -> Project {
+        Project {
+            dir: PathBuf::from("."),
+            tenant: "local".into(),
+            contract: ContractFile::parse(TEMPLATE).unwrap(),
+        }
     }
 
     #[test]
-    fn checks_freeze_minimally() {
-        let c = ContractFile::parse(TEMPLATE).unwrap();
+    fn contract_files_are_strict_and_stable() {
+        // The template freezes to this exact digest. If this changes, a
+        // default or the frozen form changed, and every contract written
+        // against an earlier CLI would stop matching its frozen self.
+        let p = template();
         assert_eq!(
-            json!(c.checks),
-            json!([{"id": "tests", "run": "cargo test", "expect": "test result: ok"}])
+            serde_json::to_value(&p.contract.checks).unwrap(),
+            serde_json::json!([{
+                "id": "tests", "run": "cargo test",
+                "expect": "test result: ok", "timeout_secs": 600,
+            }]),
+            "every timeout is frozen explicitly"
         );
-    }
+        assert_eq!(p.digest().unwrap(), TEMPLATE_DIGEST);
 
-    #[test]
-    fn invalid_contracts_are_refused() {
         let base = "project = \"p\"\nthread = \"t\"\nversion = 1\n";
         let ok = "[[check]]\nid = \"c\"\nrun = \"true\"\n[[obligation]]\nid = \"o\"\nclaim = \"x\"\nfalsifier = \"y\"\ncheck = \"c\"\n";
         assert!(ContractFile::parse(&format!("{base}{ok}")).is_ok());
-        for (bad, why) in [
-            (
-                format!("{}{ok}", base.replace("\"p\"", "\"\"")),
-                "empty project",
-            ),
+        let mut bad: Vec<(String, &str)> = Vec::new();
+        for key in ["", ".", "..", "a/b", "a\tb"] {
+            bad.push((
+                base.replace("\"p\"", &format!("{key:?}")) + ok,
+                "unsafe project",
+            ));
+            bad.push((
+                base.replace("\"t\"", &format!("{key:?}")) + ok,
+                "unsafe thread",
+            ));
+        }
+        bad.extend([
+            (format!("tenant = \"x\"\n{base}{ok}"), "tenant in the file"),
             (
                 format!("{base}{}", ok.replace("\"true\"", "\"\"")),
                 "empty run",
@@ -317,6 +373,13 @@ mod tests {
             (
                 format!("{base}{}", ok.replace("check = \"c\"", "check = \"d\"")),
                 "unknown check",
+            ),
+            (
+                format!(
+                    "{base}{}",
+                    ok.replace("falsifier = \"y\"", "falsifier = \"\"")
+                ),
+                "empty falsifier",
             ),
             (
                 format!("{base}{ok}mandatory = false\n"),
@@ -329,12 +392,35 @@ mod tests {
             (
                 format!(
                     "{base}{}",
+                    ok.replace("run = \"true\"", "run = \"true\"\ntimeout_secs = 0")
+                ),
+                "zero timeout",
+            ),
+            (
+                format!(
+                    "{base}{}",
                     ok.replace("run = \"true\"", "run = \"true\"\nexpect = \"\"")
                 ),
                 "empty expect",
             ),
-        ] {
-            assert!(ContractFile::parse(&bad).is_err(), "{why} was accepted");
+        ]);
+        for (text, why) in bad {
+            assert!(
+                ContractFile::parse(&text).is_err(),
+                "{why} was accepted:\n{text}"
+            );
+        }
+        for tenant in ["", "..", "a/b"] {
+            let dir = crate::private_temp_dir("ov-contract-").unwrap();
+            std::fs::create_dir_all(dir.path().join(".oss-verdict")).unwrap();
+            std::fs::write(dir.path().join(FILE), TEMPLATE).unwrap();
+            assert!(
+                Project::load(dir.path(), tenant).is_err(),
+                "tenant {tenant:?}"
+            );
         }
     }
+
+    const TEMPLATE_DIGEST: &str =
+        "sha256:693aa468a312d3d909e8bc154f2567c662a56d0237cf3174f3de46d2ef5819b8";
 }

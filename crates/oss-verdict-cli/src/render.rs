@@ -2,19 +2,19 @@
 //! job summaries, check runs and pull request comments. The JSON record stays
 //! the source of truth; this is a view of it, built only from stored records.
 
-use crate::flow::{Origin, Report};
+use crate::flow::Report;
 use oss_verdict_store::StoredEvidence;
 use serde_json::Value;
 use std::fmt::Write;
 
 /// How a verdict is printed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
     /// For people, terminals and GitHub.
     Markdown,
     /// The stored verdict record, exactly as the service returned it.
     Json,
-    /// An in-toto Statement v1 with the verdict as its predicate.
+    /// An unsigned in-toto Statement v1 about the judged files.
     InToto,
 }
 
@@ -50,7 +50,7 @@ pub fn markdown(r: &Report) -> String {
     let _ = writeln!(
         s,
         "| Artifact | {} ({}) |",
-        code(&r.artifact.digest),
+        code(r.artifact.digest()),
         r.artifact.kind_name().replace('_', " ")
     );
     let _ = writeln!(
@@ -89,8 +89,8 @@ pub fn markdown(r: &Report) -> String {
     if let Some(next) = &v.verdict.next_action {
         let _ = writeln!(s, "\nNext: {}", next.replace('_', " "));
     }
-    if r.origin == Origin::AlreadyJudged {
-        let _ = writeln!(s, "\nThese files were already judged; nothing was rerun.");
+    for l in &v.verdict.limitations {
+        let _ = writeln!(s, "\nLimitation: {}", cell(l));
     }
     s
 }

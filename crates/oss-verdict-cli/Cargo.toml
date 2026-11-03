@@ -18,7 +18,7 @@ oss-verdict-server.workspace = true
 axum.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
-tokio = { workspace = true, features = ["process", "time", "fs", "io-util"] }
+tokio = { workspace = true, features = ["process", "time", "fs", "io-util", "io-std"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,8 +27,8 @@ hex.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 toml.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+tempfile = "3"
+memchr = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

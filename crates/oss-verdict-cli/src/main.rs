@@ -1,17 +1,19 @@
 use clap::{error::ErrorKind, Parser, Subcommand};
-use oss_verdict_cli::api::Api;
+use oss_verdict_cli::api::{default_server, Api};
 use oss_verdict_cli::artifact::Source;
 use oss_verdict_cli::contract::{Project, FILE, TEMPLATE};
 use oss_verdict_cli::flow::{self, Options, Report};
-use oss_verdict_cli::{demo, exit_code, render, Error, Result, EXIT_ERROR, EXIT_GATHER};
+use oss_verdict_cli::render::{self, Format};
+use oss_verdict_cli::{check, demo, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Check whether agent work stays done: freeze obligations, run the checks
-/// that prove them, and get a verdict per artifact.
+/// Check whether agent work stays done: freeze obligations before the work,
+/// run the checks that prove them, and get a verdict per artifact.
 ///
-/// Exit codes: 0 accept, 1 reject, 2 more evidence needed or no verdict yet,
-/// 3 error (including invalid arguments).
+/// Exit codes: 0 accept, 1 reject, 2 undecided (more evidence needed, no
+/// verdict yet, or not settled by this run), 3 error (including invalid
+/// arguments), 4 the service is unavailable (retry).
 #[derive(Parser)]
 #[command(name = "oss-verdict", version)]
 struct Cli {
@@ -29,29 +31,36 @@ enum Command {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
-    /// Freeze the contract, run its checks on the current files and issue a
-    /// verdict. If these files already have one, it is shown and nothing is
-    /// run. If a check cannot run, nothing is recorded.
+    /// Freeze the contract before the work. A frozen contract never changes;
+    /// to change it, bump `version` and freeze again.
+    Freeze {
+        #[command(flatten)]
+        at: At,
+    },
+    /// Judge the current files against the frozen contract: run its checks
+    /// and issue a verdict. If these files already have one, it is shown and
+    /// nothing is run. If a check cannot run, nothing is recorded.
     Run {
         #[command(flatten)]
-        target: Target,
-        /// Keep nothing: use an in-memory store for this run only.
+        at: At,
+        /// Keep nothing: freeze and judge in an in-memory store for this run
+        /// only.
         #[arg(long, conflicts_with = "server")]
         ephemeral: bool,
+        /// The environment id this run's evidence is collected in. Defaults to
+        /// $OSS_VERDICT_ENV, or the OS and architecture (e.g. macos-aarch64).
+        #[arg(long)]
+        env: Option<String>,
         /// Do not copy check output to stderr.
         #[arg(long, short)]
         quiet: bool,
+        #[arg(long, value_enum, default_value_t = Format::Markdown)]
+        format: Format,
     },
     /// Show verdicts.
     Verdict {
         #[command(subcommand)]
         command: VerdictCommand,
-    },
-    /// Serve the HTTP API over Postgres (needs DATABASE_URL).
-    Serve {
-        /// The address to listen on.
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        addr: String,
     },
 }
 
@@ -61,31 +70,42 @@ enum VerdictCommand {
     /// `run`; 2 when there is no verdict yet.
     Show {
         #[command(flatten)]
-        target: Target,
+        at: At,
+        #[arg(long, value_enum, default_value_t = Format::Markdown)]
+        format: Format,
     },
 }
 
+/// Which contract, files and service.
 #[derive(clap::Args)]
-struct Target {
-    /// The project directory (holds .oss-verdict/contract.toml).
+struct At {
+    /// The project directory whose files are judged (holds
+    /// .oss-verdict/contract.toml).
     #[arg(long, default_value = ".")]
     dir: PathBuf,
-    /// A running oss-verdict service. Without it, DATABASE_URL is used in process.
-    #[arg(long)]
-    server: Option<String>,
     /// The contract file, if not .oss-verdict/contract.toml under --dir.
     #[arg(long)]
     contract: Option<PathBuf>,
-    /// The environment id this run's evidence is collected in. Defaults to
-    /// $OSS_VERDICT_ENV, or the OS and architecture (e.g. macos-aarch64).
+    /// The oss-verdict service that keeps records. Defaults to
+    /// $OSS_VERDICT_SERVER, or http://127.0.0.1:8080.
     #[arg(long)]
-    env: Option<String>,
-    /// Print the stored verdict record as JSON instead of Markdown.
-    #[arg(long)]
-    json: bool,
-    /// Print the verdict as an unsigned in-toto Statement v1.
-    #[arg(long, conflicts_with = "json")]
-    in_toto: bool,
+    server: Option<String>,
+    /// The organization the contract belongs to.
+    #[arg(long, env = "OSS_VERDICT_TENANT", default_value = "local")]
+    tenant: String,
+}
+
+impl At {
+    fn project(&self) -> Result<Project> {
+        match &self.contract {
+            Some(path) => Project::load_from(&self.dir, path, &self.tenant),
+            None => Project::load(&self.dir, &self.tenant),
+        }
+    }
+
+    fn service(&self) -> Result<Api> {
+        Api::remote(&self.server.clone().unwrap_or_else(default_server))
+    }
 }
 
 #[tokio::main]
@@ -99,24 +119,45 @@ async fn main() {
             std::process::exit(if ok { 0 } else { EXIT_ERROR });
         }
     };
-    let code = match cli.command {
-        Command::Serve { addr } => serve(&addr).await.map(|()| 0),
-        // On Ctrl-C the command is dropped, which stops any check still running.
-        command => tokio::select! {
-            r = run(command) => r,
-            () = interrupted() => Err(Error::Local("interrupted".into())),
-        },
+    // On a stop signal the command is dropped and every running check is
+    // killed, so nothing outlives the CLI.
+    let code = tokio::select! {
+        r = run(cli.command) => r,
+        name = stop_signal() => {
+            check::stop_all();
+            Err(Error::Local(format!("interrupted by {name}")))
+        }
     };
     std::process::exit(code.unwrap_or_else(|e| {
         eprintln!("oss-verdict: {e}");
-        EXIT_ERROR
+        e.exit_code()
     }));
 }
 
-/// Resolves on Ctrl-C, or never if the handler cannot be installed.
-async fn interrupted() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+/// Resolves with the signal's name on SIGINT, SIGTERM or SIGHUP; never if the
+/// handlers cannot be installed.
+#[cfg(unix)]
+async fn stop_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = int.recv() => "SIGINT",
+        _ = term.recv() => "SIGTERM",
+        _ = hup.recv() => "SIGHUP",
+    }
+}
+
+#[cfg(not(unix))]
+async fn stop_signal() -> &'static str {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "Ctrl-C",
+        Err(_) => std::future::pending().await,
     }
 }
 
@@ -136,48 +177,58 @@ async fn run(command: Command) -> Result<i32> {
             std::fs::create_dir_all(path.parent().expect("FILE has a parent")).map_err(io)?;
             std::fs::write(&path, TEMPLATE).map_err(io)?;
             eprintln!(
-                "wrote {}; edit it, then run `oss-verdict run`",
+                "wrote {}; edit it, then freeze it with `oss-verdict freeze`",
                 path.display()
             );
             Ok(0)
         }
+        Command::Freeze { at } => {
+            let p = at.project()?;
+            let stored = flow::freeze(&at.service()?, &p).await?;
+            println!("{} {}", p.label(), stored.contract.digest);
+            Ok(0)
+        }
         Command::Run {
-            target,
+            at,
             ephemeral,
+            env,
             quiet,
+            format,
         } => {
-            let p = target.project()?;
+            let p = at.project()?;
             let api = match ephemeral {
                 true => Api::memory(),
-                false => target.connect().await?,
+                false => at.service()?,
             };
+            let env = env
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(flow::default_env);
             let opts = Options {
-                env: target.env.clone().unwrap_or_else(flow::default_env),
+                env,
                 source: Source::Auto,
                 echo: !quiet,
+                freeze: ephemeral,
             };
             let report = flow::run(&api, &p, &opts).await?;
-            print(&report, target.format())
+            print(&report, format)
         }
         Command::Verdict {
-            command: VerdictCommand::Show { target },
+            command: VerdictCommand::Show { at, format },
         } => {
-            let p = target.project()?;
-            let api = target.connect().await?;
-            match flow::show(&api, &p, Source::Auto).await? {
-                Some(report) => print(&report, target.format()),
+            let p = at.project()?;
+            match flow::show(&at.service()?, &p, Source::Auto).await? {
+                Some(report) => print(&report, format),
                 None => {
                     eprintln!("oss-verdict: no verdict for these files yet; run `oss-verdict run`");
-                    Ok(EXIT_GATHER)
+                    Ok(EXIT_UNDECIDED)
                 }
             }
         }
-        Command::Serve { addr } => serve(&addr).await.map(|()| 0),
     }
 }
 
-/// Print the report and return the exit code for its decision.
-fn print(r: &Report, format: render::Format) -> Result<i32> {
+/// Print the report and return its exit code.
+fn print(r: &Report, format: Format) -> Result<i32> {
     for note in &r.notes {
         eprintln!("oss-verdict: note: {note}");
     }
@@ -185,64 +236,5 @@ fn print(r: &Report, format: render::Format) -> Result<i32> {
     out.write_all(render::output(r, format).as_bytes())
         .and_then(|()| out.flush())
         .map_err(|e| Error::Local(format!("writing the verdict: {e}")))?;
-    Ok(exit_code(r.decision))
-}
-
-impl Target {
-    fn format(&self) -> render::Format {
-        match (self.json, self.in_toto) {
-            (true, _) => render::Format::Json,
-            (_, true) => render::Format::InToto,
-            _ => render::Format::Markdown,
-        }
-    }
-
-    fn project(&self) -> Result<Project> {
-        match &self.contract {
-            Some(path) => Project::load_from(&self.dir, path),
-            None => Project::load(&self.dir),
-        }
-    }
-
-    async fn connect(&self) -> Result<Api> {
-        if let Some(url) = &self.server {
-            return Api::remote(url);
-        }
-        match std::env::var("DATABASE_URL") {
-            Ok(url) => Api::postgres(&url).await,
-            Err(_) => Err(Error::Usage(
-                "no store: set DATABASE_URL, pass --server URL, or use `run --ephemeral` \
-                 for a one-off run that keeps nothing"
-                    .into(),
-            )),
-        }
-    }
-}
-
-async fn serve(addr: &str) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .json()
-        .init();
-    let url = std::env::var("DATABASE_URL")
-        .map_err(|_| Error::Usage("serve needs DATABASE_URL".into()))?;
-    let unavailable = |e: oss_verdict_store::StoreError| Error::Unavailable(e.to_string());
-    let store = oss_verdict_store::PgStore::connect(&url)
-        .await
-        .map_err(unavailable)?;
-    store.migrate().await.map_err(unavailable)?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Local(format!("bind {addr}: {e}")))?;
-    tracing::info!(%addr, "listening");
-    eprintln!("oss-verdict serving on http://{addr}");
-    axum::serve(
-        listener,
-        oss_verdict_server::app(std::sync::Arc::new(store)),
-    )
-    .with_graceful_shutdown(interrupted())
-    .await
-    .map_err(|e| Error::Unavailable(e.to_string()))
+    Ok(r.exit_code())
 }

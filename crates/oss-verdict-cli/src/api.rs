@@ -2,54 +2,71 @@
 //!
 //! Every reply is checked at this boundary. A body that is not JSON, or a 404
 //! that is not the service's own "not found", is an error rather than an empty
-//! result, so a wrong `--server` URL can never look like "no verdict yet".
+//! result, so a wrong `--server` URL can never look like "no verdict yet". A
+//! 409 is read by its error code.
 
 use crate::{Error, Result};
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use oss_verdict_store::{MemStore, PgStore};
+use oss_verdict_store::MemStore;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+/// The service `run` and `verdict show` use without `--server`:
+/// `$OSS_VERDICT_SERVER`, or the address `oss-verdict-server` listens on.
+pub fn default_server() -> String {
+    std::env::var("OSS_VERDICT_SERVER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into())
+}
+
 pub struct Api(Transport);
 
 enum Transport {
-    /// The service's router, called in this process.
-    Local(axum::Router),
+    /// The service's router over an in-memory store, called in this process.
+    Memory(axum::Router),
     /// A running service.
     Remote { http: reqwest::Client, base: String },
 }
 
 /// The outcome of a write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Written {
-    /// Stored now, or replayed from an identical earlier request.
-    Done,
+    /// Stored now; the reply body (a replay's body says only that it replayed).
+    Done(Value),
     /// The service already holds a different record under this identity.
     Conflict(String),
+}
+
+impl Written {
+    /// The stored reply, or the conflict as an error.
+    pub fn stored(self, what: &'static str) -> Result<Value> {
+        match self {
+            Self::Done(v) => Ok(v),
+            Self::Conflict(message) => Err(Error::Api {
+                what,
+                status: 409,
+                code: "conflict".into(),
+                message,
+            }),
+        }
+    }
 }
 
 impl Api {
     /// In memory: nothing is kept after the process exits.
     pub fn memory() -> Self {
-        Self(Transport::Local(oss_verdict_server::app(Arc::new(
+        Self(Transport::Memory(oss_verdict_server::app(Arc::new(
             MemStore::new(),
         ))))
-    }
-
-    /// In process over Postgres, applying migrations first.
-    pub async fn postgres(url: &str) -> Result<Self> {
-        let unavailable = |e: oss_verdict_store::StoreError| Error::Unavailable(e.to_string());
-        let store = PgStore::connect(url).await.map_err(unavailable)?;
-        store.migrate().await.map_err(unavailable)?;
-        Ok(Self(Transport::Local(oss_verdict_server::app(Arc::new(
-            store,
-        )))))
     }
 
     /// A running service at `base`. Requests time out, and redirects are
@@ -72,20 +89,30 @@ impl Api {
         let reply = self.send(Method::GET, path, None).await?;
         match reply.status {
             200 => reply.json(what).map(Some),
-            404 if reply.error_code() == Some("not_found") => Ok(None),
+            404 if reply.code().as_deref() == Some("not_found") => Ok(None),
             _ => Err(reply.fail(what)),
         }
     }
 
     /// POST with an Idempotency-Key derived from the path and body, so sending
     /// the same request again is a replay rather than a second write.
-    pub async fn post(&self, path: &str, body: &Value, what: &'static str) -> Result<Written> {
-        let reply = self
-            .send(Method::POST, path, Some(body.to_string()))
-            .await?;
-        match reply.status {
-            200..=299 => Ok(Written::Done),
-            409 => Ok(Written::Conflict(reply.message())),
+    pub async fn post(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        what: &'static str,
+    ) -> Result<Written> {
+        let body = serde_json::to_string(body).map_err(|e| Error::Protocol {
+            what,
+            detail: format!("encoding the request: {e}"),
+        })?;
+        let reply = self.send(Method::POST, path, Some(body)).await?;
+        match (reply.status, reply.code().as_deref()) {
+            (200..=299, _) => reply.json(what).map(Written::Done),
+            (409, Some("conflict")) => Ok(Written::Conflict(reply.message())),
+            (409, Some("idempotency_in_progress")) => Err(Error::Unavailable(format!(
+                "the service is still handling an identical request ({what}); retry shortly"
+            ))),
             _ => Err(reply.fail(what)),
         }
     }
@@ -93,7 +120,7 @@ impl Api {
     async fn send(&self, method: Method, path: &str, body: Option<String>) -> Result<Reply> {
         let key = body.as_deref().map(|b| idempotency_key(path, b));
         match &self.0 {
-            Transport::Local(app) => {
+            Transport::Memory(app) => {
                 let mut req = Request::builder().method(method).uri(path);
                 if let Some(k) = &key {
                     req = req
@@ -102,7 +129,10 @@ impl Api {
                 }
                 let req = req
                     .body(body.map(Body::from).unwrap_or_else(Body::empty))
-                    .map_err(|e| Error::Usage(format!("bad request path {path}: {e}")))?;
+                    .map_err(|e| Error::Protocol {
+                        what: "building a request",
+                        detail: format!("{path}: {e}"),
+                    })?;
                 let res = match app.clone().oneshot(req).await {
                     Ok(res) => res,
                     Err(never) => match never {},
@@ -126,7 +156,12 @@ impl Api {
                         .header("content-type", "application/json")
                         .body(b);
                 }
-                let unavailable = |e: reqwest::Error| Error::Unavailable(format!("{url}: {e}"));
+                let unavailable = |e: reqwest::Error| {
+                    Error::Unavailable(format!(
+                        "{base}: {e}. Start a service (see \"Run the service\" in the README) \
+                         and pass --server, or use `run --ephemeral` to keep nothing."
+                    ))
+                };
                 let res = req.send().await.map_err(unavailable)?;
                 let status = res.status().as_u16();
                 let bytes = res.bytes().await.map_err(unavailable)?.to_vec();
@@ -166,12 +201,8 @@ impl Reply {
         v.get("error").filter(|e| e["code"].is_string()).cloned()
     }
 
-    fn error_code(&self) -> Option<&'static str> {
-        // Only the codes the CLI acts on.
-        match self.envelope()?["code"].as_str()? {
-            "not_found" => Some("not_found"),
-            _ => None,
-        }
+    fn code(&self) -> Option<String> {
+        Some(self.envelope()?["code"].as_str()?.to_owned())
     }
 
     fn message(&self) -> String {
@@ -185,6 +216,7 @@ impl Reply {
             Some(e) => Error::Api {
                 what,
                 status: self.status,
+                code: e["code"].as_str().unwrap_or("").to_owned(),
                 message: e["message"].as_str().unwrap_or("").to_owned(),
             },
             None => Error::Protocol {

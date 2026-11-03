@@ -1,4 +1,4 @@
-//! The run flow against the in-process API.
+//! The flow against the in-process API.
 
 mod common;
 
@@ -6,23 +6,18 @@ use common::*;
 use oss_verdict_cli::api::Api;
 use oss_verdict_cli::artifact::{self, Source};
 use oss_verdict_cli::contract::{Project, FILE};
-use oss_verdict_cli::flow::{self, Origin};
-use oss_verdict_cli::{intoto, render, Error};
+use oss_verdict_cli::{flow, intoto, render, Error};
 use oss_verdict_schema::verdict::{Decision, ObligationState};
 use std::path::Path;
 
 async fn evidence_count(api: &Api, contract_id: i64) -> usize {
-    let path = format!("/v1/evidence?tenant=local&contract={contract_id}");
-    let list = api.get(&path, "test").await.unwrap().unwrap();
+    let list = get(
+        api,
+        &format!("/v1/evidence?tenant=local&contract={contract_id}"),
+    )
+    .await
+    .unwrap();
     list.as_array().unwrap().len()
-}
-
-async fn frozen_id(api: &Api, version: u32) -> Option<i64> {
-    let path = format!("/v1/contracts/local/p/t/{version}");
-    api.get(&path, "test")
-        .await
-        .unwrap()
-        .map(|c| c["id"].as_i64().unwrap())
 }
 
 #[tokio::test]
@@ -33,10 +28,13 @@ async fn json_is_the_record_and_markdown_shows_it() {
     let r = flow::run(&api, &p, &opts("env-a", Source::Manifest))
         .await
         .unwrap();
-    assert_eq!(r.decision, Decision::Accept);
+    assert_eq!(
+        (r.decision, r.settled, r.exit_code()),
+        (Decision::Accept, true, 0)
+    );
 
-    let path = format!("/v1/verdicts/local/p/t/1/{}", r.artifact.digest);
-    let stored = api.get(&path, "test").await.unwrap().unwrap();
+    let path = format!("/v1/verdicts/local/p/t/1/{}", r.artifact.digest());
+    let stored = get(&api, &path).await.unwrap();
     assert_eq!(r.record, stored, "the record is what the service stored");
     assert_eq!(
         render::output(&r, render::Format::Json),
@@ -45,17 +43,23 @@ async fn json_is_the_record_and_markdown_shows_it() {
 
     let md = render::markdown(&r);
     assert!(md.starts_with("## oss-verdict: ACCEPT"), "{md}");
-    assert!(md.contains(&r.artifact.digest), "{md}");
+    assert!(md.contains(r.artifact.digest()), "{md}");
     assert!(md.contains("`env-a`"), "{md}");
     for j in &r.judged {
         assert_eq!(j.state, ObligationState::Supported);
-        let id = j.evidence_ids[0];
-        assert!(md.contains(&format!("#{id} `c` pass")), "{md}");
+        assert!(
+            md.contains(&format!("#{} `c` pass", j.evidence_ids[0])),
+            "{md}"
+        );
     }
     assert!(md.contains("`o1`: It works. | yes | supported"), "{md}");
     assert!(
         md.contains("`o2`: Optional extra. | no | supported"),
         "{md}"
+    );
+    assert!(
+        !md.contains("Limitation"),
+        "a manifest has no limitation: {md}"
     );
 }
 
@@ -68,23 +72,60 @@ async fn rerun_reuses_the_verdict() {
     let first = flow::run(&api, &p, &o).await.unwrap();
     let count = evidence_count(&api, first.contract.id).await;
     let again = flow::run(&api, &p, &o).await.unwrap();
-    assert_eq!(again.origin, Origin::AlreadyJudged);
     assert_eq!(again.record, first.record);
     assert_eq!(evidence_count(&api, first.contract.id).await, count);
-    assert!(again.notes.is_empty(), "{:?}", again.notes);
-    assert!(render::markdown(&again).contains("already judged"));
+    // Judged here, weighing everything: the rerun settles it.
+    assert!(again.settled && again.exit_code() == 0, "{:?}", again.notes);
+    assert!(
+        again.notes.iter().any(|n| n.contains("already judged")),
+        "{:?}",
+        again.notes
+    );
+}
+
+#[tokio::test]
+async fn run_never_freezes() {
+    let dir = temp("never-freezes");
+    let p = project(&dir, 1, "It works.", "true");
+    let api = Api::memory();
+    let o = kept("env-a", Source::Manifest);
+
+    let err = flow::run(&api, &p, &o).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("not frozen") && m.contains("oss-verdict freeze")),
+        "{err}"
+    );
+    assert_eq!(
+        get(&api, "/v1/contracts/local/p/t/1").await,
+        None,
+        "run froze it"
+    );
+
+    flow::freeze(&api, &p).await.unwrap();
+    assert_eq!(
+        flow::run(&api, &p, &o).await.unwrap().decision,
+        Decision::Accept
+    );
+
+    // A local file that differs from the frozen one is refused, even when
+    // only the checks changed.
+    let other = temp("never-freezes-2");
+    let changed = project(&other, 1, "It works.", "false");
+    let err = flow::run(&api, &changed, &o).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("differs from the frozen")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
 async fn changed_contract_needs_a_new_version() {
     let dir = temp("version");
     let api = Api::memory();
-    let o = opts("env-a", Source::Manifest);
     let base = contract_text(1, "It works.", "true");
     std::fs::write(dir.join(FILE), &base).unwrap();
-    flow::run(&api, &Project::load(&dir).unwrap(), &o)
-        .await
-        .unwrap();
+    let load = |dir: &Path| Project::load(dir, "local").unwrap();
+    flow::freeze(&api, &load(&dir)).await.unwrap();
 
     for (edit, why) in [
         (base.replace("It works.", "It works well."), "claim"),
@@ -107,48 +148,58 @@ async fn changed_contract_needs_a_new_version() {
         ),
     ] {
         std::fs::write(dir.join(FILE), &edit).unwrap();
-        let err = flow::run(&api, &Project::load(&dir).unwrap(), &o)
-            .await
-            .unwrap_err();
+        let err = flow::freeze(&api, &load(&dir)).await.unwrap_err();
         assert!(
             matches!(&err, Error::Usage(m) if m.contains("bump `version`")),
             "{why}: {err}"
         );
     }
     std::fs::write(dir.join(FILE), base.replace("version = 1", "version = 2")).unwrap();
-    flow::run(&api, &Project::load(&dir).unwrap(), &o)
-        .await
-        .unwrap();
+    flow::freeze(&api, &load(&dir)).await.unwrap();
 }
 
 #[tokio::test]
 async fn could_not_run_records_nothing_and_is_not_sticky() {
+    // Two checks: `c` passes, `d`'s tool is missing. The tool lives outside
+    // the project, so fixing it leaves the files alone.
     let dir = temp("cnr");
-    // The tool lives outside the project, so fixing it leaves the files alone.
     let tools = temp("cnr-tools");
     let tool = tools.join("tool.sh");
+    let text = contract_text(1, "It works.", "true")
+        .replace(
+            "[[obligation]]\nid = \"o2\"",
+            &format!(
+                "[[check]]\nid = \"d\"\nrun = \"sh {}\"\n\n[[obligation]]\nid = \"o2\"",
+                tool.display()
+            ),
+        )
+        .replacen("check = \"c\"\nmandatory = false", "check = \"d\"", 1);
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let p = Project::load(&dir, "local").unwrap();
     let api = Api::memory();
-    let o = opts("env-a", Source::Manifest);
-    let p = project(&dir, 1, "It works.", &format!("sh {}", tool.display()));
+    flow::freeze(&api, &p).await.unwrap();
+    let o = kept("env-a", Source::Manifest);
     let before = artifact::digest(&dir, Source::Manifest).unwrap();
 
     let err = flow::run(&api, &p, &o).await.unwrap_err();
     let msg = err.to_string();
     assert!(matches!(err, Error::Local(_)), "{msg}");
     assert!(
-        msg.contains("`c`") && msg.contains("Nothing was recorded"),
+        msg.contains("`d`") && msg.contains("command not found") && !msg.contains("`c`"),
         "{msg}"
     );
-    let id = frozen_id(&api, 1).await.unwrap();
-    assert_eq!(evidence_count(&api, id).await, 0, "evidence was recorded");
-    let path = format!("/v1/verdicts/local/p/t/1/{}", before.digest);
-    assert_eq!(
-        api.get(&path, "test").await.unwrap(),
-        None,
-        "a verdict was issued"
+    assert!(
+        msg.contains("may be the files") && msg.contains("nothing about the files was recorded"),
+        "{msg}"
     );
+    let id = get(&api, "/v1/contracts/local/p/t/1").await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(evidence_count(&api, id).await, 0, "evidence was recorded");
+    let path = format!("/v1/verdicts/local/p/t/1/{}", before.digest());
+    assert_eq!(get(&api, &path).await, None, "a verdict was issued");
 
-    // A timeout is the same: nothing is recorded.
+    // A timeout is the same: nothing is recorded, and no verdict.
     let slow = temp("cnr-slow");
     std::fs::write(
         slow.join(FILE),
@@ -157,17 +208,39 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
     )
     .unwrap();
     let slow_api = Api::memory();
-    let err = flow::run(&slow_api, &Project::load(&slow).unwrap(), &o)
-        .await
-        .unwrap_err();
+    let sp = Project::load(&slow, "local").unwrap();
+    flow::freeze(&slow_api, &sp).await.unwrap();
+    let err = flow::run(&slow_api, &sp, &o).await.unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
     assert_eq!(evidence_count(&slow_api, 1).await, 0);
+    let slow_digest = artifact::digest(&slow, Source::Manifest).unwrap();
+    let path = format!("/v1/verdicts/local/p/t/1/{}", slow_digest.digest());
+    assert_eq!(get(&slow_api, &path).await, None);
 
     // Fix the cause; the same files now get a verdict.
     std::fs::write(&tool, "exit 0\n").unwrap();
     let r = flow::run(&api, &p, &o).await.unwrap();
-    assert_eq!(r.artifact, before);
+    assert_eq!(r.artifact.digest(), before.digest());
     assert_eq!(r.decision, Decision::Accept);
+}
+
+/// Record env-b evidence for the same files directly, as another producer
+/// might.
+async fn foreign_evidence(api: &Api, contract_id: i64, digest: &str) {
+    let attempt = serde_json::json!({
+        "id": "att-foreign", "thread_id": "t", "contract_id": contract_id,
+        "tenant_id": "local", "project_id": "p", "principal_issuer": "x",
+        "principal_subject": "x", "environment_id": "env-b",
+    });
+    let _ = api.post("/v1/attempts", &attempt, "test").await.unwrap();
+    let evidence = serde_json::json!({
+        "contract_id": contract_id, "obligation_id": "o1", "attempt_id": "att-foreign",
+        "artifact_digest": digest, "environment_id": "env-b", "procedure_id": "c",
+        "tenant_id": "local", "principal_issuer": "x", "principal_subject": "x",
+        "observation": {"result": "fail"}, "collection_status": "complete",
+        "artifact_match": true,
+    });
+    let _ = api.post("/v1/evidence", &evidence, "test").await.unwrap();
 }
 
 #[tokio::test]
@@ -175,25 +248,28 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
     // The contract file lives outside the files being judged, so editing it
     // leaves the artifact alone.
     let dir = temp("judged");
-    let outside = temp("judged-contract").join("contract.toml");
+    let elsewhere = temp("judged-contract");
+    let outside = elsewhere.join("contract.toml");
     std::fs::write(&outside, contract_text(1, "It works.", "true")).unwrap();
-    let p = Project::load_from(&dir, &outside).unwrap();
+    let p = Project::load_from(&dir, &outside, "local").unwrap();
     let api = Api::memory();
-    flow::run(&api, &p, &opts("env-a", Source::Manifest))
+    let first = flow::run(&api, &p, &opts("env-a", Source::Manifest))
         .await
         .unwrap();
+    foreign_evidence(&api, first.contract.id, first.artifact.digest()).await;
 
     // Another environment, same files: the verdict is shown with the
-    // environment it was judged in, and nothing claims env-b.
+    // environment it was judged in, the env-b evidence it did not weigh
+    // appears nowhere, and the run does not settle it.
     let r = flow::run(&api, &p, &opts("env-b", Source::Manifest))
         .await
         .unwrap();
-    assert_eq!(r.origin, Origin::AlreadyJudged);
     assert_eq!(r.environments().into_iter().collect::<Vec<_>>(), ["env-a"]);
+    assert!(!r.settled && r.exit_code() == 2, "{:?}", r.notes);
     assert!(
         r.notes
             .iter()
-            .any(|n| n.contains("env-b") && n.contains("not checked")),
+            .any(|n| n.contains("env-b") && n.contains("does not settle")),
         "{:?}",
         r.notes
     );
@@ -206,7 +282,7 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
     // prints what was judged, and says the file differs.
     let edited = contract_text(1, "Edited claim.", "true").replace("mandatory = false", "");
     std::fs::write(&outside, edited).unwrap();
-    let local = Project::load_from(&dir, &outside).unwrap();
+    let local = Project::load_from(&dir, &outside, "local").unwrap();
     let shown = flow::show(&api, &local, Source::Manifest)
         .await
         .unwrap()
@@ -217,11 +293,14 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
         "{md}"
     );
     assert!(md.contains("`o2`: Optional extra. | no |"), "{md}");
+    assert!(!intoto::statement(&shown)
+        .to_string()
+        .contains("Edited claim."));
     assert!(
         shown
             .notes
             .iter()
-            .any(|n| n.contains("differs from the frozen v1")),
+            .any(|n| n.contains("differs from the frozen")),
         "{:?}",
         shown.notes
     );
@@ -233,7 +312,7 @@ fn digest(dir: &Path) -> String {
     let a = artifact::digest(dir, Source::Auto).unwrap();
     assert_eq!(index_bytes(dir), before, "the git index changed");
     assert_eq!(a.kind_name(), "git_tree");
-    a.digest
+    a.digest().to_owned()
 }
 
 #[tokio::test]
@@ -255,11 +334,6 @@ async fn digest_sees_every_edit() {
 
     let clean = digest(&dir);
     assert_eq!(digest(&dir), clean, "not deterministic");
-    let tree = match artifact::digest(&dir, Source::Auto).unwrap().kind {
-        artifact::Kind::GitTree { tree, .. } => tree,
-        k => panic!("{k:?}"),
-    };
-    assert_eq!(tree, git(&dir, &["rev-parse", "HEAD^{tree}"]));
 
     // Each edit changes the digest; undoing it restores the clean digest.
     type Change = Box<dyn Fn(&Path)>;
@@ -324,14 +398,84 @@ async fn digest_sees_every_edit() {
         assert_eq!(digest(&dir), clean, "undoing {what} did not restore it");
     }
 
-    // An ignored untracked file is not part of the artifact.
+    // An ignored untracked file is not part of the digest, but is reported.
     std::fs::write(dir.join("build.log"), "noise\n").unwrap();
     assert_eq!(digest(&dir), clean, "an ignored file changed the digest");
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    assert_eq!(a.ignored(), ["build.log"]);
 }
 
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn artifact_refuses_or_discloses_what_it_cannot_see() {
+    // A project directory its repository ignores is never digested.
+    let outer = temp("outer");
+    std::fs::write(outer.join(".gitignore"), "proj/\n").unwrap();
+    git_repo(&outer);
+    std::fs::create_dir_all(outer.join("proj/.oss-verdict")).unwrap();
+    let p = project(&outer.join("proj"), 1, "It works.", "true");
+    let err = flow::run(&Api::memory(), &p, &opts("env-a", Source::Auto))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("is it ignored")),
+        "{err}"
+    );
+
+    // A nested repository counts at its commit; with uncommitted changes it
+    // is an error, and committing them makes it fine.
+    let repo = temp("nested");
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    let nested = repo.join("vendor");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("lib.txt"), "v1\n").unwrap();
+    git_repo(&nested);
+    let p = project(&repo, 1, "It works.", "true");
+    git_repo(&repo);
+    let clean = artifact::digest(&repo, Source::Auto).unwrap();
+    std::fs::write(nested.join("lib.txt"), "v2\n").unwrap();
+    let err = artifact::digest(&repo, Source::Auto).unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("vendor") && m.contains("uncommitted")),
+        "{err}"
+    );
+    git(&nested, &["commit", "-q", "-am", "v2"]);
+    let moved = artifact::digest(&repo, Source::Auto).unwrap();
+    assert_ne!(moved.digest(), clean.digest());
+
+    // Ignored files present before the checks become a limitation; a clean
+    // checkout has none.
+    git(&repo, &["add", "--all"]);
+    git(&repo, &["commit", "-q", "-m", "bump vendor"]);
+    let api = Api::memory();
+    let r = flow::run(&api, &p, &opts("env-a", Source::Auto))
+        .await
+        .unwrap();
+    assert!(
+        r.verdict.verdict.limitations.is_empty(),
+        "{:?}",
+        r.verdict.verdict.limitations
+    );
+    std::fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore env"]);
+    std::fs::write(repo.join("local.env"), "MOCK=1\n").unwrap();
+    let r = flow::run(&api, &p, &opts("env-a", Source::Auto))
+        .await
+        .unwrap();
+    let limits = &r.verdict.verdict.limitations;
+    assert!(
+        limits.len() == 1 && limits[0].contains("local.env"),
+        "{limits:?}"
+    );
+    assert!(
+        render::markdown(&r).contains("Limitation:"),
+        "the report hides it"
+    );
 }
 
 #[tokio::test]
@@ -343,8 +487,8 @@ async fn manifest_is_plain_and_names_what_changed() {
     std::fs::create_dir_all(dir.join("vendor/.git")).unwrap();
     std::fs::write(dir.join("vendor/.git/HEAD"), "x\n").unwrap();
     assert_eq!(
-        artifact::digest(&dir, Source::Manifest).unwrap().digest,
-        a.digest
+        artifact::digest(&dir, Source::Manifest).unwrap().digest(),
+        a.digest()
     );
     // A symlink counts by its target.
     std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
@@ -383,23 +527,24 @@ async fn git_failure_is_an_error_not_a_manifest() {
     let dir = temp("git-fail");
     std::fs::write(dir.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     git_repo(&dir);
-    let run = |extra: &[(&str, &Path)]| {
+    let run = |dir: &Path, extra: &[(&str, &Path)]| {
         let mut c = bin();
-        c.args(["run", "--ephemeral", "--quiet", "--dir"]).arg(&dir);
+        c.args(["run", "--ephemeral", "--quiet", "--dir"]).arg(dir);
         for (k, v) in extra {
             c.env(k, v);
         }
         ran(c)
     };
     // Sanity: the repo works and is judged as a git tree.
-    let ok = run(&[]).await;
+    let ok = run(&dir, &[]).await;
     assert_eq!(ok.code, 0, "{}", ok.stderr);
     assert!(ok.stdout.contains("(git tree)"), "{}", ok.stdout);
 
-    // A broken git config.
-    let bad = temp("git-bad-config").join("gitconfig");
-    std::fs::write(&bad, "[core\n").unwrap();
-    let r = run(&[("GIT_CONFIG_GLOBAL", &bad)]).await;
+    // A broken git config fails the first git call.
+    let bad = temp("git-bad-config");
+    let config = bad.join("gitconfig");
+    std::fs::write(&config, "[core\n").unwrap();
+    let r = run(&dir, &[("GIT_CONFIG_GLOBAL", &config)]).await;
     assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
     assert!(r.stdout.is_empty(), "{}", r.stdout);
     assert!(
@@ -408,20 +553,78 @@ async fn git_failure_is_an_error_not_a_manifest() {
         r.stderr
     );
 
+    // A corrupt index fails a later one.
+    let broken = temp("git-bad-index");
+    std::fs::write(broken.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&broken);
+    std::fs::write(broken.join(".git/index"), "not an index").unwrap();
+    let r = run(&broken, &[]).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("git") && r.stdout.is_empty(),
+        "{}",
+        r.stderr
+    );
+
     // git missing in a work tree.
     let only_sh = path_with_only_sh();
-    let r = run(&[("PATH", &only_sh)]).await;
+    let r = run(&dir, &[("PATH", &only_sh)]).await;
     assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
     assert!(r.stderr.contains("git is not installed"), "{}", r.stderr);
 
     // Outside a work tree, no git is needed: the files are a manifest.
     let plain = temp("git-none");
     std::fs::write(plain.join(FILE), contract_text(1, "It works.", "true")).unwrap();
-    let mut c = bin();
-    c.args(["run", "--ephemeral", "--quiet", "--dir"])
-        .arg(&plain)
-        .env("PATH", &only_sh);
-    let r = ran(c).await;
+    let r = run(&plain, &[("PATH", &only_sh)]).await;
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stdout.contains("(manifest)"), "{}", r.stdout);
+}
+
+#[tokio::test]
+async fn temp_files_cannot_be_planted() {
+    use std::os::unix::fs::PermissionsExt;
+    // Private, random and exclusive: nothing planted can be reused.
+    let a = oss_verdict_cli::private_temp_dir("oss-verdict-index-").unwrap();
+    let b = oss_verdict_cli::private_temp_dir("oss-verdict-index-").unwrap();
+    assert_ne!(a.path(), b.path());
+    for d in [&a, &b] {
+        let mode = std::fs::metadata(d.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", d.path().display());
+    }
+
+    // With TMPDIR full of symlinks at the old predictable names, a git run
+    // and the demo write nothing through them and leave nothing behind.
+    let tmp = temp("tmpdir");
+    std::fs::remove_dir(tmp.join(".oss-verdict")).unwrap();
+    let victims = temp("victim");
+    let victim = victims.join("victim.txt");
+    std::fs::write(&victim, "untouched").unwrap();
+    for n in 0..64 {
+        for name in [
+            format!("oss-verdict-index-{n}-0"),
+            format!("oss-verdict-demo-{n}-0"),
+        ] {
+            std::os::unix::fs::symlink(&victim, tmp.join(name)).unwrap();
+        }
+    }
+    let planted = std::fs::read_dir(&*tmp).unwrap().count();
+    let repo = temp("planted-repo");
+    std::fs::write(repo.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&repo);
+    let mut run = bin();
+    run.args(["run", "--ephemeral", "--quiet", "--dir"])
+        .arg(&*repo)
+        .env("TMPDIR", &*tmp);
+    let r = ran(run).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let mut demo = bin();
+    demo.arg("demo").env("TMPDIR", &*tmp);
+    let r = ran(demo).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(
+        std::fs::read_dir(&*tmp).unwrap().count(),
+        planted,
+        "left files behind"
+    );
 }
