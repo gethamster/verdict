@@ -61,7 +61,7 @@ check = "tests"
 
 A check that exits 0 (with its `expect` text present) is a pass and any other exit is a fail; a command that cannot run or times out is an error, which counts as no evidence rather than a contradiction. The artifact is the project's files: in a git work tree, the tree git would commit (untracked files included, ignored files excluded, your index untouched); elsewhere, a manifest of file hashes.
 
-Verdicts print as Markdown; `--json` prints the stored record. `run` exits 0 on accept, 1 on reject, 2 when more evidence is needed and 3 on an error. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
+Verdicts print as Markdown; `--json` prints the stored record, and `--in-toto` prints it as an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed. `run` exits 0 on accept, 1 on reject, 2 when more evidence is needed and 3 on an error. To keep verdicts, point the CLI at Postgres with `DATABASE_URL`, or at a running service with `--server URL`; `oss-verdict verdict show` reads them back.
 
 ## Run the service
 

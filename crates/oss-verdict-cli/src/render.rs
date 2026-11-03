@@ -7,6 +7,27 @@ use crate::flow::Report;
 use serde_json::Value;
 use std::fmt::Write;
 
+/// How a verdict is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// For people, terminals and GitHub.
+    Markdown,
+    /// The stored verdict record.
+    Json,
+    /// An in-toto Statement v1 with the verdict as its predicate.
+    InToto,
+}
+
+pub fn output(c: &ContractFile, r: &Report, format: Format) -> String {
+    let pretty =
+        |v: &Value| serde_json::to_string_pretty(v).expect("a JSON value serializes") + "\n";
+    match format {
+        Format::Markdown => markdown(c, r),
+        Format::Json => pretty(&r.verdict),
+        Format::InToto => pretty(&crate::intoto::statement(c, r)),
+    }
+}
+
 pub fn markdown(c: &ContractFile, r: &Report) -> String {
     let v = &r.verdict;
     let decision = v["decision"].as_str().unwrap_or("unknown");

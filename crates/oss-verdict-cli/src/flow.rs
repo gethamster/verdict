@@ -26,6 +26,8 @@ pub struct Report {
     /// The evidence for this artifact, as the API returns it.
     pub evidence: Vec<Value>,
     pub artifact: Artifact,
+    /// The frozen contract, as the API returns it.
+    pub contract: Value,
     pub env: String,
     /// True when this artifact already had a verdict and nothing was rerun.
     pub reused: bool,
@@ -38,7 +40,8 @@ impl Report {
 }
 
 pub async fn run(api: &Api, p: &Project, env: &str, source: Source) -> Result<Report> {
-    let contract_id = ensure_frozen(api, p).await?;
+    let contract = ensure_frozen(api, p).await?;
+    let contract_id = contract["id"].as_i64().unwrap_or_default();
     let artifact = artifact::digest(&p.dir, source)?;
     if let Some(verdict) = get_verdict(api, p, &artifact.digest).await? {
         let evidence = list_evidence(api, p, contract_id, &artifact.digest).await?;
@@ -46,6 +49,7 @@ pub async fn run(api: &Api, p: &Project, env: &str, source: Source) -> Result<Re
             verdict,
             evidence,
             artifact,
+            contract,
             env: env.into(),
             reused: true,
         });
@@ -134,6 +138,7 @@ pub async fn run(api: &Api, p: &Project, env: &str, source: Source) -> Result<Re
         verdict,
         evidence,
         artifact,
+        contract,
         env: env.into(),
         reused: false,
     })
@@ -154,13 +159,15 @@ pub async fn show(api: &Api, p: &Project, env: &str, source: Source) -> Result<O
         verdict,
         evidence,
         artifact,
+        contract,
         env: env.into(),
         reused: true,
     }))
 }
 
-/// Freeze the contract, or confirm the frozen one is identical. Returns its id.
-async fn ensure_frozen(api: &Api, p: &Project) -> Result<i64> {
+/// Freeze the contract, or confirm the frozen one is identical. Returns the
+/// stored contract.
+async fn ensure_frozen(api: &Api, p: &Project) -> Result<Value> {
     let c = &p.contract;
     let reply = api.post("/v1/contracts", &c.freeze_body()).await?;
     if !reply.ok() && reply.status != 409 {
@@ -180,7 +187,7 @@ async fn ensure_frozen(api: &Api, p: &Project) -> Result<i64> {
             crate::contract::FILE
         )));
     }
-    Ok(stored["id"].as_i64().unwrap_or_default())
+    Ok(stored)
 }
 
 async fn get_contract(api: &Api, p: &Project) -> Result<Option<Value>> {

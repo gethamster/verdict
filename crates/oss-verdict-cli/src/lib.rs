@@ -11,6 +11,7 @@ pub mod check;
 pub mod contract;
 pub mod demo;
 pub mod flow;
+pub mod intoto;
 pub mod render;
 
 /// Everything that stops the CLI before it can report a verdict. All of these
