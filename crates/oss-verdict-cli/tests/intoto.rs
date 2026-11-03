@@ -1,261 +1,219 @@
-//! Verdicts exported as in-toto Statements v1.
+//! `--in-toto`: the statement's shape, its subject, and its predicate.
 
-use oss_verdict_cli::api::{segment, Api};
+mod common;
+
+use common::*;
+use oss_verdict_cli::api::Api;
 use oss_verdict_cli::artifact::Source;
-use oss_verdict_cli::contract::{Project, FILE};
-use oss_verdict_cli::flow;
-use oss_verdict_cli::intoto::{MANIFEST_DIGEST_KEY, PREDICATE_TYPE, STATEMENT_TYPE};
-use oss_verdict_cli::render::{output, Format};
+use oss_verdict_cli::flow::{self, Report};
+use oss_verdict_cli::intoto::{statement, MANIFEST_DIGEST_KEY, PREDICATE_TYPE, STATEMENT_TYPE};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::BTreeSet;
+use std::path::Path;
 
-fn temp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "ov-intoto-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(d.join(".oss-verdict")).unwrap();
-    std::fs::write(
-        d.join(FILE),
-        "project = \"p\"\nthread = \"t\"\nversion = 1\n\n[[check]]\nid = \"c\"\nrun = \"true\"\n\n\
-         [[obligation]]\nid = \"o1\"\nclaim = \"It works.\"\nfalsifier = \"it fails\"\ncheck = \"c\"\n\n\
-         [[obligation]]\nid = \"o2\"\nclaim = \"Optional.\"\nfalsifier = \"it fails\"\ncheck = \"c\"\nmandatory = false\n",
-    )
-    .unwrap();
-    d
+const DOC: &str = include_str!("../../../docs/verdict-predicate-v1.md");
+
+async fn judged(api: &Api, dir: &Path, run: &str, source: Source) -> Report {
+    let p = project(dir, 1, "It works.", run);
+    flow::run(api, &p, &opts("env-a", source)).await.unwrap()
 }
 
-/// Judge `dir`, then print the stored verdict the way `verdict show --in-toto` does.
-async fn shown(api: &Api, dir: &Path, source: Source) -> (Project, Value) {
-    let p = Project::load(dir).unwrap();
-    flow::run(api, &p, "env-a", source).await.unwrap();
-    let r = flow::show(api, &p, "env-a", source).await.unwrap().unwrap();
-    let printed = output(&p.contract, &r, Format::InToto);
-    (p, serde_json::from_str(&printed).unwrap())
+fn keys(v: &Value) -> BTreeSet<String> {
+    v.as_object().unwrap().keys().cloned().collect()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| s.to_string()).collect()
 }
 
 #[tokio::test]
 async fn in_toto_statement_has_the_v1_shape() {
     let dir = temp("shape");
-    let (_, s) = shown(&Api::memory(), &dir, Source::Manifest).await;
-    let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["_type", "predicate", "predicateType", "subject"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git_repo(&dir);
+    let s = statement(&judged(&Api::memory(), &dir, "true", Source::Auto).await);
+    assert_eq!(
+        keys(&s),
+        set(&["_type", "subject", "predicateType", "predicate"])
+    );
     assert_eq!(s["_type"], STATEMENT_TYPE);
-    assert_eq!(s["_type"], "https://in-toto.io/Statement/v1");
     assert_eq!(s["predicateType"], PREDICATE_TYPE);
-    assert!(
-        PREDICATE_TYPE.contains("v1"),
-        "the type names its major version"
-    );
-    assert!(s["predicate"].is_object());
     let subject = s["subject"].as_array().unwrap();
-    assert!(!subject.is_empty());
-    for entry in subject {
-        assert!(
-            !entry["digest"].as_object().unwrap().is_empty(),
-            "every subject has a digest"
-        );
-    }
+    assert_eq!(subject.len(), 1);
+    assert_eq!(subject[0]["name"], "p");
+    assert_eq!(keys(&subject[0]["digest"]), set(&["gitTree"]));
+    let tree = subject[0]["digest"]["gitTree"].as_str().unwrap();
+    assert!(
+        tree.len() == 40
+            && tree
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(
+        keys(&s["predicate"]),
+        set(&["verdict", "contract", "evidence", "artifact"])
+    );
 
-    // The binary prints the same shape.
-    let out = Command::new(env!("CARGO_BIN_EXE_oss-verdict"))
-        .args(["run", "--ephemeral", "--in-toto", "--dir"])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["_type"], STATEMENT_TYPE);
-    assert_eq!(printed["predicateType"], PREDICATE_TYPE);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> String {
-    let mut c = Command::new("git");
-    c.current_dir(dir)
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "-c",
-            "core.autocrlf=false",
-        ])
-        .args(args);
-    if let Some(i) = index {
-        c.env("GIT_INDEX_FILE", i);
-    }
-    let out = c.output().unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    // The binary prints the same statement.
+    let mut c = bin();
+    c.args(["run", "--ephemeral", "--quiet", "--in-toto", "--dir"])
+        .arg(&dir);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let printed: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(printed["subject"], s["subject"]);
+    assert_eq!(keys(&printed["predicate"]), keys(&s["predicate"]));
 }
 
 #[tokio::test]
-async fn in_toto_subject_is_recomputable() {
-    // In git: the subject is {gitTree}, the tree git itself writes.
-    let dir = temp("subject");
-    git(&dir, &["init", "-q"], None);
-    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
-    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-    git(&dir, &["add", "."], None);
-    git(&dir, &["commit", "-qm", "init"], None);
-    std::fs::write(dir.join("untracked.txt"), "u\n").unwrap();
-    std::fs::write(dir.join("ignored.log"), "x\n").unwrap();
-
-    let (_, s) = shown(&Api::memory(), &dir, Source::Auto).await;
-    let digest = s["subject"][0]["digest"].as_object().unwrap();
-    let scratch = dir.join("..").join(format!(
-        "{}.idx",
-        dir.file_name().unwrap().to_string_lossy()
-    ));
-    git(&dir, &["add", "-A"], Some(&scratch));
-    let tree = git(&dir, &["write-tree"], Some(&scratch));
-    std::fs::remove_file(&scratch).unwrap();
-    assert_eq!(digest.len(), 1);
-    assert_eq!(
-        digest["gitTree"],
-        tree.as_str(),
-        "anyone can recompute it with git"
-    );
-    assert!(tree
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-
-    // Outside git: the documented custom key, never the standard sha256 key.
-    let plain = temp("subject-plain");
-    let (_, s) = shown(&Api::memory(), &plain, Source::Manifest).await;
-    let digest = s["subject"][0]["digest"].as_object().unwrap();
-    assert!(!digest.contains_key("sha256"));
-    let wrapped = s["predicate"]["artifact"]["digest"].as_str().unwrap();
-    assert_eq!(
-        digest[MANIFEST_DIGEST_KEY],
-        wrapped.trim_start_matches("sha256:")
-    );
-    for d in [dir, plain] {
-        std::fs::remove_dir_all(d).unwrap();
-    }
-}
-
-#[tokio::test]
-async fn in_toto_predicate_matches_the_record() {
-    let dir = temp("predicate");
+async fn in_toto_predicate_is_the_records() {
+    let dir = temp("records");
     let api = Api::memory();
-    let (p, s) = shown(&api, &dir, Source::Manifest).await;
+    let r = judged(&api, &dir, "true", Source::Manifest).await;
+    let s = statement(&r);
     let pr = &s["predicate"];
-    let artifact = pr["artifact"]["digest"].as_str().unwrap();
-
-    let verdict = api
-        .get(&format!("/v1/verdicts/local/p/t/1/{}", segment(artifact)))
-        .await
-        .unwrap()
-        .body;
-    assert_eq!(pr["verdict"], verdict, "the verdict record, unchanged");
-    let contract = api.get("/v1/contracts/local/p/t/1").await.unwrap().body;
-    assert_eq!(pr["contract"]["digest"], contract["digest"]);
+    let get = |path: String| {
+        let api = &api;
+        async move { api.get(&path, "test").await.unwrap().unwrap() }
+    };
+    let digest = &r.artifact.digest;
     assert_eq!(
-        (
-            &pr["contract"]["tenant"],
-            &pr["contract"]["project"],
-            &pr["contract"]["thread"],
-            &pr["contract"]["version"]
-        ),
-        (
-            &Value::from("local"),
-            &Value::from("p"),
-            &Value::from("t"),
-            &Value::from(1)
-        )
+        pr["verdict"],
+        get(format!("/v1/verdicts/local/p/t/1/{digest}")).await
     );
-    assert_eq!(pr["artifact"]["kind"], "manifest");
-    assert_eq!(pr["environment"], "env-a");
+    assert_eq!(
+        pr["contract"],
+        get("/v1/contracts/local/p/t/1".into()).await
+    );
+    let listed = get(format!(
+        "/v1/evidence?tenant=local&contract={}&artifact={digest}",
+        r.contract.id
+    ))
+    .await;
+    assert_eq!(
+        pr["evidence"], listed,
+        "every listed record was weighed here"
+    );
+    assert_eq!(
+        pr["artifact"],
+        serde_json::json!({"digest": digest, "kind": "manifest"})
+    );
+    // Outside git: the documented custom key, never the standard sha256 key.
+    let subject = &s["subject"][0]["digest"];
+    assert_eq!(keys(subject), set(&[MANIFEST_DIGEST_KEY]));
+    assert_eq!(
+        subject[MANIFEST_DIGEST_KEY],
+        digest.trim_start_matches("sha256:")
+    );
+}
 
-    // Every weighed evidence id is present with its stored observation.
-    let rows = api
-        .get(&format!(
-            "/v1/evidence?tenant=local&contract={}&artifact={}",
-            contract["id"],
-            segment(artifact)
-        ))
-        .await
-        .unwrap()
-        .body;
-    let weighed: Vec<i64> = verdict["obligations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|o| {
-            o["evidence_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|i| i.as_i64().unwrap())
-        })
-        .collect();
-    let exported = pr["evidence"].as_array().unwrap();
-    assert_eq!(exported.len(), weighed.len());
-    assert!(!weighed.is_empty());
-    for id in weighed {
-        let stored = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == id)
-            .unwrap();
-        let e = exported.iter().find(|e| e["id"] == id).unwrap();
-        for f in [
-            "obligation_id",
-            "procedure_id",
-            "observation",
-            "artifact_digest",
-            "environment_id",
-            "collected_at",
-        ] {
-            assert_eq!(e[f], stored[f], "evidence {id} field {f}");
+/// Every object key under `v`, except inside maps keyed by data.
+fn field_names(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                out.insert(k.clone());
+                if k != "content_hashes" {
+                    field_names(child, out);
+                }
+            }
         }
+        Value::Array(items) => items.iter().for_each(|i| field_names(i, out)),
+        _ => {}
     }
-    assert_eq!(p.contract.project, "p");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn in_toto_predicate_is_documented() {
-    let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verdict-predicate-v1.md"),
-    )
-    .unwrap();
-    assert!(PREDICATE_TYPE.ends_with("/docs/verdict-predicate-v1.md"));
-    assert!(doc.contains(PREDICATE_TYPE));
-    let dir = temp("doc");
-    let (_, s) = shown(&Api::memory(), &dir, Source::Manifest).await;
-    let pr = s["predicate"].as_object().unwrap();
-    let mut names: Vec<String> = pr.keys().cloned().collect();
-    for section in ["verdict", "contract", "artifact"] {
-        names.extend(pr[section].as_object().unwrap().keys().cloned());
-    }
-    names.extend(pr["evidence"][0].as_object().unwrap().keys().cloned());
-    names.extend(
-        pr["verdict"]["obligations"][0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned(),
+    let dir = temp("documented");
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git_repo(&dir);
+    let mut names = BTreeSet::new();
+    // An accept, and a fail with a note, so every field appears.
+    let accept = statement(&judged(&Api::memory(), &dir, "true", Source::Auto).await);
+    let other = temp("documented-fail");
+    let text = contract_text(1, "It works.", "echo nope").replace(
+        "run = \"echo nope\"",
+        "run = \"echo nope\"\nexpect = \"yes\"",
     );
-    for name in names {
-        assert!(
-            doc.contains(&format!("`{name}`")),
-            "docs/verdict-predicate-v1.md lacks `{name}`"
-        );
+    std::fs::write(other.join(oss_verdict_cli::contract::FILE), text).unwrap();
+    let p = oss_verdict_cli::contract::Project::load(&other).unwrap();
+    let fail = flow::run(&Api::memory(), &p, &opts("env-a", Source::Manifest))
+        .await
+        .unwrap();
+    let fail = statement(&fail);
+    let observation = &fail["predicate"]["evidence"][0]["observation"];
+    assert_eq!(observation["note"], "expected output missing");
+    for s in [&accept, &fail] {
+        field_names(s, &mut names);
     }
-    for key in ["gitTree", MANIFEST_DIGEST_KEY] {
-        assert!(
-            doc.contains(&format!("`{key}`")),
-            "digest key {key} undocumented"
-        );
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|n| !DOC.contains(&format!("`{n}`")))
+        .collect();
+    assert!(missing.is_empty(), "undocumented fields: {missing:?}");
+}
+
+/// The `sh` block under "Recompute the subject".
+fn recipe() -> String {
+    let after = DOC.split("### Recompute the subject").nth(1).unwrap();
+    let block = after.split("```sh\n").nth(1).unwrap();
+    block.split("```").next().unwrap().to_owned()
+}
+
+fn tree_of(r: &Report) -> String {
+    match &r.artifact.kind {
+        oss_verdict_cli::artifact::Kind::GitTree { tree, .. } => tree.clone(),
+        k => panic!("{k:?}"),
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn documented_recipe_reproduces_the_subject() {
+    let dir = temp("recipe");
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("secret.log"), "tracked\n").unwrap();
+    git_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    git(&dir, &["add", ".gitignore"]);
+    git(&dir, &["commit", "-q", "-m", "ignore logs"]);
+    // A dirty tree: a tracked-but-ignored edit, a hidden edit, an untracked
+    // file and an ignored one.
+    std::fs::write(dir.join("secret.log"), "edited\n").unwrap();
+    git(&dir, &["update-index", "--assume-unchanged", "a.txt"]);
+    std::fs::write(dir.join("a.txt"), "hidden edit\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+    std::fs::write(dir.join("build.log"), "noise\n").unwrap();
+
+    // The recipe runs under the same git config as the CLI.
+    let run_recipe = |dir: &Path| {
+        let index = index_bytes(dir);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(recipe())
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(index_bytes(dir), index, "the recipe changed the real index");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let api = Api::memory();
+    let dirty = judged(&api, &dir, "true", Source::Auto).await;
+    let s = statement(&dirty);
+    assert_eq!(s["subject"][0]["digest"]["gitTree"], run_recipe(&dir));
+    assert_ne!(tree_of(&dirty), git(&dir, &["rev-parse", "HEAD^{tree}"]));
+
+    // Clean: the subject is HEAD's tree, the same on any machine.
+    git(&dir, &["update-index", "--no-assume-unchanged", "a.txt"]);
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "-q", "-m", "everything"]);
+    let clean = judged(&api, &dir, "true", Source::Auto).await;
+    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(tree_of(&clean), head);
+    assert_eq!(run_recipe(&dir), head);
 }

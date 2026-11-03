@@ -5,13 +5,17 @@ use crate::{Error, Result};
 use oss_verdict_schema::obligation::{
     EvidenceRequirement, Obligation, ObligationKind, ObligationOrigin,
 };
-use serde::Deserialize;
+use oss_verdict_store::StoredContract;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = ".oss-verdict/contract.toml";
 
+const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+/// A parsed and validated contract file. Build one with [`ContractFile::parse`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContractFile {
@@ -19,7 +23,8 @@ pub struct ContractFile {
     pub tenant: String,
     pub project: String,
     pub thread: String,
-    /// Bump this to freeze changed obligations or checks.
+    /// Bump this to freeze any change to the checks, obligations or
+    /// decision_refs.
     pub version: u32,
     /// Who wrote the obligations: a person or a model id.
     #[serde(default = "default_author")]
@@ -33,17 +38,20 @@ pub struct ContractFile {
 }
 
 /// A command whose result is evidence. It runs with `sh -c` in the project
-/// directory.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+/// directory. Serialized exactly as it is frozen with the contract.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
     pub id: String,
     pub run: String,
     /// Text that must appear in the output for a pass, so a command that
     /// exits 0 without doing the work (for example running zero tests) fails.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
-    #[serde(default = "default_timeout")]
+    #[serde(
+        default = "default_timeout",
+        skip_serializing_if = "is_default_timeout"
+    )]
     pub timeout_secs: u64,
 }
 
@@ -69,8 +77,6 @@ pub struct ObligationSpec {
     pub limitations: String,
     #[serde(default = "default_origin")]
     pub origin: ObligationOrigin,
-    #[serde(default)]
-    pub min_confidence: Option<f64>,
     /// How much evidence counts as enough, in words.
     #[serde(default = "default_coverage")]
     pub required_coverage: String,
@@ -83,7 +89,10 @@ fn default_author() -> String {
     "unspecified".into()
 }
 fn default_timeout() -> u64 {
-    600
+    DEFAULT_TIMEOUT_SECS
+}
+fn is_default_timeout(t: &u64) -> bool {
+    *t == DEFAULT_TIMEOUT_SECS
 }
 fn default_kind() -> ObligationKind {
     ObligationKind::Outcome
@@ -124,9 +133,8 @@ impl Project {
                 path.display()
             ))
         })?;
-        let contract: ContractFile =
-            toml::from_str(&text).map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
-        contract.validate()?;
+        let contract = ContractFile::parse(&text)
+            .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
         Ok(Self {
             dir: dir.to_owned(),
             contract,
@@ -135,46 +143,68 @@ impl Project {
 }
 
 impl ContractFile {
-    fn validate(&self) -> Result<()> {
-        let bad = |m: String| Err(Error::Usage(format!("{FILE}: {m}")));
-        let mut ids = HashSet::new();
-        for c in &self.checks {
-            if !ids.insert(c.id.as_str()) {
-                return bad(format!("check `{}` is defined twice", c.id));
-            }
-            if c.timeout_secs == 0 {
-                return bad(format!("check `{}` needs a timeout above 0", c.id));
+    /// Parse and validate. Every `ContractFile` the CLI uses comes from here.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        for (what, v) in [
+            ("tenant", &self.tenant),
+            ("project", &self.project),
+            ("thread", &self.thread),
+        ] {
+            if v.trim().is_empty() {
+                return Err(format!("`{what}` must not be empty"));
             }
         }
-        let mut obls = HashSet::new();
-        for o in &self.obligations {
-            if !obls.insert(o.id.as_str()) {
-                return bad(format!("obligation `{}` is defined twice", o.id));
+        let mut checks = HashSet::new();
+        for c in &self.checks {
+            if c.id.trim().is_empty() || c.run.trim().is_empty() {
+                return Err("every check needs an `id` and a `run` command".into());
             }
-            if !ids.contains(o.check.as_str()) {
-                return bad(format!(
+            if !checks.insert(c.id.as_str()) {
+                return Err(format!("check `{}` is defined twice", c.id));
+            }
+            if c.timeout_secs == 0 {
+                return Err(format!("check `{}` needs a timeout above 0", c.id));
+            }
+            if c.expect.as_deref() == Some("") {
+                return Err(format!(
+                    "check `{}`: `expect` must not be empty; leave it out instead",
+                    c.id
+                ));
+            }
+        }
+        let mut obligations = HashSet::new();
+        for o in &self.obligations {
+            if o.id.trim().is_empty() || o.claim.trim().is_empty() {
+                return Err("every obligation needs an `id` and a `claim`".into());
+            }
+            if !obligations.insert(o.id.as_str()) {
+                return Err(format!("obligation `{}` is defined twice", o.id));
+            }
+            if !checks.contains(o.check.as_str()) {
+                return Err(format!(
                     "obligation `{}` uses check `{}`, which is not defined",
                     o.id, o.check
                 ));
             }
-            if o.min_confidence.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
-                return bad(format!(
-                    "obligation `{}`: min_confidence must be 0 to 1",
-                    o.id
-                ));
-            }
         }
         if !self.obligations.iter().any(|o| o.mandatory) {
-            return bad("at least one obligation must be mandatory".into());
+            return Err("at least one obligation must be mandatory".into());
         }
         Ok(())
     }
 
-    pub fn check(&self, id: &str) -> &Check {
+    /// The check an obligation names.
+    pub fn check(&self, id: &str) -> Result<&Check> {
         self.checks
             .iter()
             .find(|c| c.id == id)
-            .expect("validated: every obligation's check exists")
+            .ok_or_else(|| Error::Usage(format!("{FILE}: check `{id}` is not defined")))
     }
 
     pub fn obligations(&self) -> Vec<Obligation> {
@@ -190,7 +220,7 @@ impl ContractFile {
                 evidence_requirement: EvidenceRequirement {
                     producer: o.check.clone(),
                     required_coverage: o.required_coverage.clone(),
-                    min_confidence: o.min_confidence,
+                    min_confidence: None,
                 },
                 acceptance_rule: o.acceptance_rule.clone(),
                 falsifier: o.falsifier.clone(),
@@ -200,32 +230,22 @@ impl ContractFile {
             .collect()
     }
 
-    /// The checks as they are frozen with the contract. Unset and default
-    /// fields are left out, so the frozen form stays minimal.
-    pub fn checks_json(&self) -> Value {
-        self.checks
-            .iter()
-            .map(|c| {
-                let mut v = json!({"id": c.id, "run": c.run});
-                if let Some(e) = &c.expect {
-                    v["expect"] = e.as_str().into();
-                }
-                if c.timeout_secs != default_timeout() {
-                    v["timeout_secs"] = c.timeout_secs.into();
-                }
-                v
-            })
-            .collect()
-    }
-
     /// The body of `POST /v1/contracts`.
     pub fn freeze_body(&self) -> Value {
         json!({
             "tenant": self.tenant, "project": self.project, "thread": self.thread,
-            "version": self.version, "checks": self.checks_json(),
+            "version": self.version, "checks": self.checks,
             "obligations": self.obligations(), "decision_refs": self.decision_refs,
             "content_hashes": {}, "author_model": self.author,
         })
+    }
+
+    /// Whether `stored` froze exactly this file's checks, obligations and
+    /// decision_refs.
+    pub fn matches(&self, stored: &StoredContract) -> bool {
+        stored.contract.checks == json!(self.checks)
+            && stored.obligations == json!(self.obligations())
+            && stored.contract.decision_refs == self.decision_refs
     }
 
     /// `/{tenant}/{project}/{thread}/{version}`, encoded.
@@ -239,18 +259,11 @@ impl ContractFile {
             self.version
         )
     }
-
-    pub fn label(&self) -> String {
-        format!(
-            "{}/{}/{} v{}",
-            self.tenant, self.project, self.thread, self.version
-        )
-    }
 }
 
 /// The file `oss-verdict init` writes.
-pub const TEMPLATE: &str = r#"# oss-verdict contract. Obligations are frozen the first time they are run;
-# to change them afterwards, bump `version`.
+pub const TEMPLATE: &str = r#"# oss-verdict contract. It is frozen the first time it is run against a
+# store that keeps records; to change it afterwards, bump `version`.
 project = "my-project"
 thread = "main"
 version = 1
@@ -267,3 +280,61 @@ claim = "The test suite passes."
 falsifier = "any test fails"
 check = "tests"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_template_is_a_valid_contract() {
+        let c = ContractFile::parse(TEMPLATE).unwrap();
+        assert_eq!(c.obligations().len(), 1);
+    }
+
+    #[test]
+    fn checks_freeze_minimally() {
+        let c = ContractFile::parse(TEMPLATE).unwrap();
+        assert_eq!(
+            json!(c.checks),
+            json!([{"id": "tests", "run": "cargo test", "expect": "test result: ok"}])
+        );
+    }
+
+    #[test]
+    fn invalid_contracts_are_refused() {
+        let base = "project = \"p\"\nthread = \"t\"\nversion = 1\n";
+        let ok = "[[check]]\nid = \"c\"\nrun = \"true\"\n[[obligation]]\nid = \"o\"\nclaim = \"x\"\nfalsifier = \"y\"\ncheck = \"c\"\n";
+        assert!(ContractFile::parse(&format!("{base}{ok}")).is_ok());
+        for (bad, why) in [
+            (
+                format!("{}{ok}", base.replace("\"p\"", "\"\"")),
+                "empty project",
+            ),
+            (
+                format!("{base}{}", ok.replace("\"true\"", "\"\"")),
+                "empty run",
+            ),
+            (
+                format!("{base}{}", ok.replace("check = \"c\"", "check = \"d\"")),
+                "unknown check",
+            ),
+            (
+                format!("{base}{ok}mandatory = false\n"),
+                "nothing mandatory",
+            ),
+            (
+                format!("{base}{ok}min_confidence = 0.5\n"),
+                "min_confidence",
+            ),
+            (
+                format!(
+                    "{base}{}",
+                    ok.replace("run = \"true\"", "run = \"true\"\nexpect = \"\"")
+                ),
+                "empty expect",
+            ),
+        ] {
+            assert!(ContractFile::parse(&bad).is_err(), "{why} was accepted");
+        }
+    }
+}

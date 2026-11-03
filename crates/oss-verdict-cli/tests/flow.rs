@@ -1,55 +1,28 @@
-//! The run flow against the in-process API, without spawning the binary.
+//! The run flow against the in-process API.
 
+mod common;
+
+use common::*;
 use oss_verdict_cli::api::Api;
 use oss_verdict_cli::artifact::{self, Source};
 use oss_verdict_cli::contract::{Project, FILE};
-use oss_verdict_cli::{flow, render};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use oss_verdict_cli::flow::{self, Origin};
+use oss_verdict_cli::{intoto, render, Error};
+use oss_verdict_schema::verdict::{Decision, ObligationState};
+use std::path::Path;
 
-fn temp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "ov-cli-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(d.join(".oss-verdict")).unwrap();
-    d
+async fn evidence_count(api: &Api, contract_id: i64) -> usize {
+    let path = format!("/v1/evidence?tenant=local&contract={contract_id}");
+    let list = api.get(&path, "test").await.unwrap().unwrap();
+    list.as_array().unwrap().len()
 }
 
-/// Two obligations, one optional, sharing one check.
-fn project(dir: &Path, version: u32, claim: &str, check: &str) -> Project {
-    std::fs::write(
-        dir.join(FILE),
-        format!(
-            r#"project = "p"
-thread = "t"
-version = {version}
-
-[[check]]
-id = "c"
-run = "{check}"
-
-[[obligation]]
-id = "o1"
-claim = "{claim}"
-falsifier = "the check fails"
-check = "c"
-
-[[obligation]]
-id = "o2"
-claim = "Optional extra."
-falsifier = "the check fails"
-check = "c"
-mandatory = false
-"#
-        ),
-    )
-    .unwrap();
-    Project::load(dir).unwrap()
+async fn frozen_id(api: &Api, version: u32) -> Option<i64> {
+    let path = format!("/v1/contracts/local/p/t/{version}");
+    api.get(&path, "test")
+        .await
+        .unwrap()
+        .map(|c| c["id"].as_i64().unwrap())
 }
 
 #[tokio::test]
@@ -57,40 +30,33 @@ async fn json_is_the_record_and_markdown_shows_it() {
     let dir = temp("record");
     let p = project(&dir, 1, "It works.", "true");
     let api = Api::memory();
-    let r = flow::run(&api, &p, "env-a", Source::Manifest)
+    let r = flow::run(&api, &p, &opts("env-a", Source::Manifest))
         .await
         .unwrap();
+    assert_eq!(r.decision, Decision::Accept);
 
-    // The report carries the stored verdict exactly as the API serves it.
-    let path = format!(
-        "/v1/verdicts/local/p/t/1/{}",
-        oss_verdict_cli::api::segment(&r.artifact.digest)
+    let path = format!("/v1/verdicts/local/p/t/1/{}", r.artifact.digest);
+    let stored = api.get(&path, "test").await.unwrap().unwrap();
+    assert_eq!(r.record, stored, "the record is what the service stored");
+    assert_eq!(
+        render::output(&r, render::Format::Json),
+        format!("{:#}\n", stored)
     );
-    let stored = api.get(&path).await.unwrap();
-    assert_eq!(stored.status, 200);
-    assert_eq!(r.verdict, stored.body);
-    let shown = flow::show(&api, &p, "env-a", Source::Manifest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(shown.verdict, stored.body);
 
-    // The Markdown shows the decision, the artifact and every obligation with
-    // its state and the evidence weighed.
-    let md = render::markdown(&p.contract, &r);
-    assert!(md.contains("## oss-verdict: ACCEPT"), "{md}");
-    assert!(md.contains(&r.artifact.digest));
-    for row in r.verdict["obligations"].as_array().unwrap() {
-        let id = row["obligation_id"].as_str().unwrap();
-        let state = row["state"].as_str().unwrap();
-        let line = md.lines().find(|l| l.contains(&format!("`{id}`"))).unwrap();
-        assert!(line.contains(state), "{line}");
-        for e in row["evidence_ids"].as_array().unwrap() {
-            assert!(line.contains(&format!("#{e} `c` pass")), "{line}");
-        }
+    let md = render::markdown(&r);
+    assert!(md.starts_with("## oss-verdict: ACCEPT"), "{md}");
+    assert!(md.contains(&r.artifact.digest), "{md}");
+    assert!(md.contains("`env-a`"), "{md}");
+    for j in &r.judged {
+        assert_eq!(j.state, ObligationState::Supported);
+        let id = j.evidence_ids[0];
+        assert!(md.contains(&format!("#{id} `c` pass")), "{md}");
     }
-    assert_eq!(r.verdict["obligations"].as_array().unwrap().len(), 2);
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(md.contains("`o1`: It works. | yes | supported"), "{md}");
+    assert!(
+        md.contains("`o2`: Optional extra. | no | supported"),
+        "{md}"
+    );
 }
 
 #[tokio::test]
@@ -98,123 +64,364 @@ async fn rerun_reuses_the_verdict() {
     let dir = temp("rerun");
     let p = project(&dir, 1, "It works.", "true");
     let api = Api::memory();
-    let first = flow::run(&api, &p, "env-a", Source::Manifest)
-        .await
-        .unwrap();
-    let second = flow::run(&api, &p, "env-a", Source::Manifest)
-        .await
-        .unwrap();
-    assert!(!first.reused && second.reused);
-    assert_eq!(first.verdict["id"], second.verdict["id"]);
-    assert_eq!(first.evidence, second.evidence, "no new evidence rows");
-    assert_eq!(first.evidence.len(), 2);
-    std::fs::remove_dir_all(&dir).unwrap();
+    let o = opts("env-a", Source::Manifest);
+    let first = flow::run(&api, &p, &o).await.unwrap();
+    let count = evidence_count(&api, first.contract.id).await;
+    let again = flow::run(&api, &p, &o).await.unwrap();
+    assert_eq!(again.origin, Origin::AlreadyJudged);
+    assert_eq!(again.record, first.record);
+    assert_eq!(evidence_count(&api, first.contract.id).await, count);
+    assert!(again.notes.is_empty(), "{:?}", again.notes);
+    assert!(render::markdown(&again).contains("already judged"));
 }
 
 #[tokio::test]
 async fn changed_contract_needs_a_new_version() {
     let dir = temp("version");
     let api = Api::memory();
-    let p = project(&dir, 1, "It works.", "true");
-    flow::run(&api, &p, "env-a", Source::Manifest)
+    let o = opts("env-a", Source::Manifest);
+    let base = contract_text(1, "It works.", "true");
+    std::fs::write(dir.join(FILE), &base).unwrap();
+    flow::run(&api, &Project::load(&dir).unwrap(), &o)
         .await
         .unwrap();
 
-    let changed = project(&dir, 1, "It works, differently.", "true");
-    let err = flow::run(&api, &changed, "env-a", Source::Manifest)
+    for (edit, why) in [
+        (base.replace("It works.", "It works well."), "claim"),
+        (base.replace("run = \"true\"", "run = \"true \""), "run"),
+        (
+            base.replace("run = \"true\"", "run = \"true\"\nexpect = \"x\""),
+            "expect",
+        ),
+        (
+            base.replace("run = \"true\"", "run = \"true\"\ntimeout_secs = 5"),
+            "timeout",
+        ),
+        (
+            base.replace("version = 1", "version = 1\ndecision_refs = [\"d\"]"),
+            "decision_refs",
+        ),
+        (
+            base.replace("mandatory = false", "mandatory = true"),
+            "mandatory",
+        ),
+    ] {
+        std::fs::write(dir.join(FILE), &edit).unwrap();
+        let err = flow::run(&api, &Project::load(&dir).unwrap(), &o)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Usage(m) if m.contains("bump `version`")),
+            "{why}: {err}"
+        );
+    }
+    std::fs::write(dir.join(FILE), base.replace("version = 1", "version = 2")).unwrap();
+    flow::run(&api, &Project::load(&dir).unwrap(), &o)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("already frozen") && err.contains("bump `version`"),
-        "{err}"
-    );
-    // The frozen contract still has the original claim.
-    let stored = api.get("/v1/contracts/local/p/t/1").await.unwrap();
-    assert_eq!(stored.body["obligations"][0]["claim"], "It works.");
-
-    let bumped = project(&dir, 2, "It works, differently.", "true");
-    assert!(flow::run(&api, &bumped, "env-a", Source::Manifest)
-        .await
-        .is_ok());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
-        .args(args)
-        .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-#[test]
-fn artifact_digest_is_faithful_and_leaves_git_alone() {
-    let dir = temp("digest");
-    git(&dir, &["init", "-q"]);
-    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
-    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "init"]);
-    std::fs::write(dir.join("staged.txt"), "staged\n").unwrap();
-    git(&dir, &["add", "staged.txt"]);
-
-    let index = || std::fs::read(dir.join(".git/index")).unwrap();
-    let status = || git(&dir, &["status", "--porcelain"]);
-    let (index0, status0) = (index(), status());
-    let d = || artifact::digest(&dir, Source::Auto).unwrap();
-
-    let base = d();
-    assert_eq!(base.kind, "git_tree");
-    assert_eq!(d(), base, "deterministic");
-    assert_eq!(
-        (index(), status()),
-        (index0.clone(), status0.clone()),
-        "git untouched"
-    );
-
-    std::fs::write(dir.join("a.txt"), "two\n").unwrap();
-    let edited = d();
-    assert_ne!(edited, base, "a tracked edit changes the digest");
-    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-    assert_eq!(d(), base, "reverting restores it");
-
-    std::fs::write(dir.join("new.txt"), "x\n").unwrap();
-    let untracked = d();
-    assert_ne!(untracked, base, "an untracked file changes the digest");
-    std::fs::write(dir.join("debug.log"), "noise\n").unwrap();
-    assert_eq!(d(), untracked, "an ignored file does not");
-
-    assert_eq!(index(), index0, "the real index is never written");
-    // Outside git, the manifest is deterministic and sensitive to edits too.
-    let m = || artifact::digest(&dir, Source::Manifest).unwrap();
-    assert_eq!(m(), m());
-    let before = m();
-    std::fs::write(dir.join("new.txt"), "y\n").unwrap();
-    assert_ne!(m(), before);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
-async fn the_same_files_can_be_judged_under_two_contracts() {
-    let dir = temp("two");
+async fn could_not_run_records_nothing_and_is_not_sticky() {
+    let dir = temp("cnr");
+    // The tool lives outside the project, so fixing it leaves the files alone.
+    let tools = temp("cnr-tools");
+    let tool = tools.join("tool.sh");
     let api = Api::memory();
-    let first = project(&dir, 1, "It works.", "true");
-    flow::run(&api, &first, "env-a", Source::Manifest)
+    let o = opts("env-a", Source::Manifest);
+    let p = project(&dir, 1, "It works.", &format!("sh {}", tool.display()));
+    let before = artifact::digest(&dir, Source::Manifest).unwrap();
+
+    let err = flow::run(&api, &p, &o).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Local(_)), "{msg}");
+    assert!(
+        msg.contains("`c`") && msg.contains("Nothing was recorded"),
+        "{msg}"
+    );
+    let id = frozen_id(&api, 1).await.unwrap();
+    assert_eq!(evidence_count(&api, id).await, 0, "evidence was recorded");
+    let path = format!("/v1/verdicts/local/p/t/1/{}", before.digest);
+    assert_eq!(
+        api.get(&path, "test").await.unwrap(),
+        None,
+        "a verdict was issued"
+    );
+
+    // A timeout is the same: nothing is recorded.
+    let slow = temp("cnr-slow");
+    std::fs::write(
+        slow.join(FILE),
+        contract_text(1, "It works.", "sleep 5")
+            .replace("run = \"sleep 5\"", "run = \"sleep 5\"\ntimeout_secs = 1"),
+    )
+    .unwrap();
+    let slow_api = Api::memory();
+    let err = flow::run(&slow_api, &Project::load(&slow).unwrap(), &o)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(evidence_count(&slow_api, 1).await, 0);
+
+    // Fix the cause; the same files now get a verdict.
+    std::fs::write(&tool, "exit 0\n").unwrap();
+    let r = flow::run(&api, &p, &o).await.unwrap();
+    assert_eq!(r.artifact, before);
+    assert_eq!(r.decision, Decision::Accept);
+}
+
+#[tokio::test]
+async fn report_shows_what_was_judged_not_what_was_asked() {
+    // The contract file lives outside the files being judged, so editing it
+    // leaves the artifact alone.
+    let dir = temp("judged");
+    let outside = temp("judged-contract").join("contract.toml");
+    std::fs::write(&outside, contract_text(1, "It works.", "true")).unwrap();
+    let p = Project::load_from(&dir, &outside).unwrap();
+    let api = Api::memory();
+    flow::run(&api, &p, &opts("env-a", Source::Manifest))
         .await
         .unwrap();
-    let mut second = project(&dir, 1, "It works.", "true");
-    second.contract.thread = "other".into();
-    let r = flow::run(&api, &second, "env-a", Source::Manifest)
+
+    // Another environment, same files: the verdict is shown with the
+    // environment it was judged in, and nothing claims env-b.
+    let r = flow::run(&api, &p, &opts("env-b", Source::Manifest))
         .await
         .unwrap();
-    assert_eq!(r.decision(), "accept");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(r.origin, Origin::AlreadyJudged);
+    assert_eq!(r.environments().into_iter().collect::<Vec<_>>(), ["env-a"]);
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("env-b") && n.contains("not checked")),
+        "{:?}",
+        r.notes
+    );
+    let md = render::markdown(&r);
+    assert!(md.contains("| Environment | `env-a` |"), "{md}");
+    assert!(!md.contains("env-b"), "{md}");
+    assert!(!intoto::statement(&r).to_string().contains("env-b"));
+
+    // Edit the local claim and flags without a version bump: `show` still
+    // prints what was judged, and says the file differs.
+    let edited = contract_text(1, "Edited claim.", "true").replace("mandatory = false", "");
+    std::fs::write(&outside, edited).unwrap();
+    let local = Project::load_from(&dir, &outside).unwrap();
+    let shown = flow::show(&api, &local, Source::Manifest)
+        .await
+        .unwrap()
+        .unwrap();
+    let md = render::markdown(&shown);
+    assert!(
+        md.contains("It works.") && !md.contains("Edited claim."),
+        "{md}"
+    );
+    assert!(md.contains("`o2`: Optional extra. | no |"), "{md}");
+    assert!(
+        shown
+            .notes
+            .iter()
+            .any(|n| n.contains("differs from the frozen v1")),
+        "{:?}",
+        shown.notes
+    );
+}
+
+/// Digest the repo, asserting the real index is byte-for-byte untouched.
+fn digest(dir: &Path) -> String {
+    let before = index_bytes(dir);
+    let a = artifact::digest(dir, Source::Auto).unwrap();
+    assert_eq!(index_bytes(dir), before, "the git index changed");
+    assert_eq!(a.kind_name(), "git_tree");
+    a.digest
+}
+
+#[tokio::test]
+async fn digest_sees_every_edit() {
+    let dir = temp("edits");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    for (f, body) in [
+        ("a.txt", "a\n"),
+        ("sub/b.txt", "b\n"),
+        ("with space.txt", "s\n"),
+        ("secret.log", "tracked\n"),
+    ] {
+        std::fs::write(dir.join(f), body).unwrap();
+    }
+    git_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    git(&dir, &["add", ".gitignore"]);
+    git(&dir, &["commit", "-q", "-m", "ignore logs"]);
+
+    let clean = digest(&dir);
+    assert_eq!(digest(&dir), clean, "not deterministic");
+    let tree = match artifact::digest(&dir, Source::Auto).unwrap().kind {
+        artifact::Kind::GitTree { tree, .. } => tree,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(tree, git(&dir, &["rev-parse", "HEAD^{tree}"]));
+
+    // Each edit changes the digest; undoing it restores the clean digest.
+    type Change = Box<dyn Fn(&Path)>;
+    let edits: Vec<(&str, Change, Change)> = vec![
+        (
+            "content",
+            Box::new(|d| std::fs::write(d.join("a.txt"), "changed\n").unwrap()),
+            Box::new(|d| std::fs::write(d.join("a.txt"), "a\n").unwrap()),
+        ),
+        (
+            "deletion in a subdirectory",
+            Box::new(|d| std::fs::remove_file(d.join("sub/b.txt")).unwrap()),
+            Box::new(|d| std::fs::write(d.join("sub/b.txt"), "b\n").unwrap()),
+        ),
+        (
+            "mode",
+            Box::new(|d| chmod(&d.join("a.txt"), 0o755)),
+            Box::new(|d| chmod(&d.join("a.txt"), 0o644)),
+        ),
+        (
+            "name with a space",
+            Box::new(|d| std::fs::write(d.join("with space.txt"), "t\n").unwrap()),
+            Box::new(|d| std::fs::write(d.join("with space.txt"), "s\n").unwrap()),
+        ),
+        (
+            "tracked file that matches .gitignore",
+            Box::new(|d| std::fs::write(d.join("secret.log"), "edited\n").unwrap()),
+            Box::new(|d| std::fs::write(d.join("secret.log"), "tracked\n").unwrap()),
+        ),
+        (
+            "untracked file",
+            Box::new(|d| std::fs::write(d.join("new.txt"), "n\n").unwrap()),
+            Box::new(|d| std::fs::remove_file(d.join("new.txt")).unwrap()),
+        ),
+        (
+            "assume-unchanged file",
+            Box::new(|d| {
+                git(d, &["update-index", "--assume-unchanged", "a.txt"]);
+                std::fs::write(d.join("a.txt"), "hidden edit\n").unwrap();
+            }),
+            Box::new(|d| {
+                std::fs::write(d.join("a.txt"), "a\n").unwrap();
+                git(d, &["update-index", "--no-assume-unchanged", "a.txt"]);
+            }),
+        ),
+        (
+            "skip-worktree file",
+            Box::new(|d| {
+                git(d, &["update-index", "--skip-worktree", "a.txt"]);
+                std::fs::write(d.join("a.txt"), "hidden edit\n").unwrap();
+            }),
+            Box::new(|d| {
+                std::fs::write(d.join("a.txt"), "a\n").unwrap();
+                git(d, &["update-index", "--no-skip-worktree", "a.txt"]);
+            }),
+        ),
+    ];
+    for (what, edit, undo) in &edits {
+        edit(&dir);
+        assert_ne!(digest(&dir), clean, "{what} did not change the digest");
+        undo(&dir);
+        assert_eq!(digest(&dir), clean, "undoing {what} did not restore it");
+    }
+
+    // An ignored untracked file is not part of the artifact.
+    std::fs::write(dir.join("build.log"), "noise\n").unwrap();
+    assert_eq!(digest(&dir), clean, "an ignored file changed the digest");
+}
+
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn manifest_is_plain_and_names_what_changed() {
+    let dir = temp("manifest");
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    let a = artifact::digest(&dir, Source::Manifest).unwrap();
+    // Entries named .git are skipped at any depth.
+    std::fs::create_dir_all(dir.join("vendor/.git")).unwrap();
+    std::fs::write(dir.join("vendor/.git/HEAD"), "x\n").unwrap();
+    assert_eq!(
+        artifact::digest(&dir, Source::Manifest).unwrap().digest,
+        a.digest
+    );
+    // A symlink counts by its target.
+    std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+    let linked = artifact::digest(&dir, Source::Manifest).unwrap();
+    assert_eq!(artifact::changed(&a, &linked), ["link"]);
+    // Anything that is not a file, directory or symlink is refused, rather
+    // than read (a FIFO would block forever).
+    let fifo = dir.join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let err = artifact::digest(&dir, Source::Manifest).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("only files, directories and symlinks"),
+        "{err}"
+    );
+    std::fs::remove_file(&fifo).unwrap();
+
+    // A check that writes into the project is caught, and the file is named.
+    let p = project(&dir, 1, "It works.", "echo x > out.txt");
+    let err = flow::run(&Api::memory(), &p, &opts("env-a", Source::Manifest))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("changed the files") && msg.contains("out.txt"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn git_failure_is_an_error_not_a_manifest() {
+    let dir = temp("git-fail");
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&dir);
+    let run = |extra: &[(&str, &Path)]| {
+        let mut c = bin();
+        c.args(["run", "--ephemeral", "--quiet", "--dir"]).arg(&dir);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        ran(c)
+    };
+    // Sanity: the repo works and is judged as a git tree.
+    let ok = run(&[]).await;
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(ok.stdout.contains("(git tree)"), "{}", ok.stdout);
+
+    // A broken git config.
+    let bad = temp("git-bad-config").join("gitconfig");
+    std::fs::write(&bad, "[core\n").unwrap();
+    let r = run(&[("GIT_CONFIG_GLOBAL", &bad)]).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("git") && r.stderr.contains("failed"),
+        "{}",
+        r.stderr
+    );
+
+    // git missing in a work tree.
+    let only_sh = path_with_only_sh();
+    let r = run(&[("PATH", &only_sh)]).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("git is not installed"), "{}", r.stderr);
+
+    // Outside a work tree, no git is needed: the files are a manifest.
+    let plain = temp("git-none");
+    std::fs::write(plain.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    let mut c = bin();
+    c.args(["run", "--ephemeral", "--quiet", "--dir"])
+        .arg(&plain)
+        .env("PATH", &only_sh);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("(manifest)"), "{}", r.stdout);
 }
