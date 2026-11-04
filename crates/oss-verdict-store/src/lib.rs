@@ -69,8 +69,10 @@ pub struct StoredContract {
 }
 
 impl StoredContract {
-    /// Ids of the obligations whose `decision_ref` is exactly `decision_ref`,
-    /// in frozen order. The one definition of "cites" every store follows.
+    /// Ids of the obligations whose `decision_ref` is a string exactly equal
+    /// to `decision_ref`, in frozen order; obligations without a string `id`
+    /// are skipped. This is what "cites" means: the SQL stores implement the
+    /// same test, and the conformance suite holds them to it.
     pub fn obligations_citing(&self, decision_ref: &str) -> Vec<String> {
         self.obligations
             .as_array()
@@ -201,6 +203,16 @@ pub struct StoredEvidence {
     #[serde(flatten)]
     pub evidence: NewEvidence,
     pub collected_at: DateTime<Utc>,
+}
+
+/// Lookup filter for `verdicts_for_decision`. Pages go newest first: pass the
+/// smallest id of one page as `before` to get the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionFilter {
+    pub tenant_id: String,
+    pub decision_ref: String,
+    pub before: Option<i64>,
+    pub limit: u32,
 }
 
 /// Lookup filter for `query_evidence`.
@@ -339,14 +351,13 @@ pub trait Store: Send + Sync + 'static {
         environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError>;
-    /// Verdicts in `tenant_id` whose contract has an obligation citing
-    /// `decision_ref` (see [`StoredContract::obligations_citing`]), newest
-    /// first, at most `limit`.
+    /// Verdicts matching `f`: in its organization, whose contract has an
+    /// obligation citing its decision (see
+    /// [`StoredContract::obligations_citing`]), with ids below `before` when
+    /// set, newest first, at most `limit`.
     async fn verdicts_for_decision(
         &self,
-        tenant_id: &str,
-        decision_ref: &str,
-        limit: u32,
+        f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError>;
 
     async fn idem_claim(

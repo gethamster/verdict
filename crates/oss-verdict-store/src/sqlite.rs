@@ -4,9 +4,9 @@
 //! the precision Postgres keeps.
 
 use crate::{
-    ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
-    NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
-    StoredVerdict, VerdictObligationRow,
+    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
+    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredVerdict, VerdictObligationRow,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -628,22 +628,23 @@ impl Store for SqliteStore {
 
     async fn verdicts_for_decision(
         &self,
-        tenant_id: &str,
-        decision_ref: &str,
-        limit: u32,
+        f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError> {
         let rows = sqlx::query(&format!(
             "SELECT {VERDICT_COLUMNS}
              FROM verdicts v
              JOIN eval_contracts c ON c.tenant_id = v.tenant_id AND c.id = v.contract_id
-             WHERE v.tenant_id = ?1
+             WHERE v.tenant_id = ?1 AND (?3 IS NULL OR v.id < ?3)
                AND EXISTS (SELECT 1 FROM json_each(c.obligations) o
-                           WHERE json_extract(o.value, '$.decision_ref') = ?2)
-             ORDER BY v.id DESC LIMIT ?3"
+                           WHERE json_type(o.value, '$.decision_ref') = 'text'
+                             AND json_extract(o.value, '$.decision_ref') = ?2
+                             AND json_type(o.value, '$.id') = 'text')
+             ORDER BY v.id DESC LIMIT ?4"
         ))
-        .bind(tenant_id)
-        .bind(decision_ref)
-        .bind(limit as i64)
+        .bind(&f.tenant_id)
+        .bind(&f.decision_ref)
+        .bind(f.before)
+        .bind(i64::from(f.limit))
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;

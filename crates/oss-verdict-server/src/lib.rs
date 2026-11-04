@@ -48,6 +48,30 @@ pub fn app(store: Arc<dyn Store>) -> Router {
             get(verdicts::get),
         )
         .merge(writes)
+        .layer(middleware::from_fn(refuse_nul))
         .layer(middleware::from_fn(request_id::layer))
         .with_state(state)
+}
+
+/// Postgres cannot store or compare a NUL character in text, so a request
+/// whose path or query encodes one is a 400 on every store alike, never a
+/// store error. A raw NUL cannot appear in a URI; `%00` is the only way to
+/// send one.
+async fn refuse_nul(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let encoded_nul = |s: &str| s.as_bytes().windows(3).any(|w| w == b"%00");
+    let uri = req.uri();
+    if encoded_nul(uri.path()) || uri.query().is_some_and(encoded_nul) {
+        let rid = req
+            .extensions()
+            .get::<request_id::RequestId>()
+            .map(|r| r.0.clone())
+            .unwrap_or_default();
+        return error::ApiError::bad_request("text cannot contain NUL characters", &rid)
+            .into_response();
+    }
+    next.run(req).await
 }

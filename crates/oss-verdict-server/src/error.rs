@@ -60,7 +60,9 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", msg, rid)
     }
     /// A request body that is not the expected JSON, as this service's own
-    /// 400, naming what was wrong (for example an invalid obligation kind).
+    /// 400 with the parser's message (for example an invalid obligation
+    /// kind). Every body problem is a 400 here, including a missing
+    /// `Content-Type: application/json`, which axum alone would answer 415.
     pub fn body<T>(
         body: Result<axum::Json<T>, axum::extract::rejection::JsonRejection>,
         rid: &str,

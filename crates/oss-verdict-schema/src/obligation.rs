@@ -22,7 +22,7 @@ pub fn is_valid_name(s: &str) -> bool {
 /// A kind or origin name that is not a valid name.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error(
-    "{field} `{name}` is not a valid name: use lowercase letters, digits and _ - . : /, \
+    "{field} `{name}` is not a valid name: use lowercase ASCII letters, digits and _ - . : /, \
      starting with a letter, at most {MAX_NAME_LEN} characters"
 )]
 pub struct NameError {
@@ -31,9 +31,11 @@ pub struct NameError {
 }
 
 /// An open set of names: the known ones as variants, and any valid name a
-/// project defines as `Custom`. Serialized as the bare name, so a known
-/// variant has exactly the bytes it had when the set was closed, and a name
-/// that matches a known one always parses to the known variant.
+/// project defines as `Custom`. Serialized as the bare name, so known names
+/// are plain strings and frozen digests never change, and a name that
+/// matches a known one always parses to the known variant. `Custom` should be
+/// built with `parse`; the freeze check refuses one that does not read back as
+/// itself.
 macro_rules! open_names {
     ($(#[$doc:meta])* $ty:ident, $field:literal { $($variant:ident => $name:literal,)+ }) => {
         $(#[$doc])*
@@ -161,25 +163,65 @@ pub struct Obligation {
 pub enum ObligationError {
     #[error("duplicate obligation id: {0}")]
     DuplicateId(String),
-    #[error("obligation {0} has an empty decision_ref; give the decision it enforces or leave the field out")]
-    EmptyDecisionRef(String),
+    #[error("obligation `{id}`: decision_ref {problem}; give the decision it enforces, or leave the field out")]
+    BadDecisionRef { id: String, problem: &'static str },
+    #[error(
+        "obligation `{id}`: {field} `{name}` does not read back as itself; build it with `parse`"
+    )]
+    NotCanonical {
+        id: String,
+        field: &'static str,
+        name: String,
+    },
 }
 
-/// Reject a set of obligations that shares an `id`, since evidence and verdicts
-/// address an obligation by its id, or that names an empty `decision_ref`,
-/// which no lookup could match. Called on freeze and folded into the contract
-/// digest so a malformed set is never silently accepted.
+/// The longest `decision_ref`, in characters.
+pub const MAX_DECISION_REF_LEN: usize = 512;
+
+/// Why `d` cannot be a `decision_ref`, or `None` when it can. A lookup matches
+/// a `decision_ref` exactly, so one that could never be typed back (padding,
+/// control characters) is refused rather than frozen unfindable.
+pub fn decision_ref_problem(d: &str) -> Option<&'static str> {
+    if d.is_empty() {
+        Some("must not be empty")
+    } else if d.trim() != d {
+        Some("must not start or end with whitespace")
+    } else if d.chars().any(char::is_control) {
+        Some("must not contain control characters")
+    } else if d.chars().count() > MAX_DECISION_REF_LEN {
+        Some("must be at most 512 characters")
+    } else {
+        None
+    }
+}
+
+/// Reject a set of obligations that shares an `id` (evidence and verdicts
+/// address an obligation by its id), that names a `decision_ref` no lookup
+/// could match, or whose kind or origin would not read back as itself. Called
+/// on freeze and folded into the contract digest, so a malformed set is never
+/// silently accepted.
 pub fn validate_obligations(obligations: &[Obligation]) -> Result<(), ObligationError> {
     let mut seen = std::collections::BTreeSet::new();
     for o in obligations {
         if !seen.insert(o.id.as_str()) {
             return Err(ObligationError::DuplicateId(o.id.clone()));
         }
-        if o.decision_ref
-            .as_deref()
-            .is_some_and(|d| d.trim().is_empty())
-        {
-            return Err(ObligationError::EmptyDecisionRef(o.id.clone()));
+        if let Some(problem) = o.decision_ref.as_deref().and_then(decision_ref_problem) {
+            return Err(ObligationError::BadDecisionRef {
+                id: o.id.clone(),
+                problem,
+            });
+        }
+        let not_canonical = |field, name: &str| ObligationError::NotCanonical {
+            id: o.id.clone(),
+            field,
+            name: name.to_owned(),
+        };
+        if ObligationKind::parse(o.kind.as_str()).as_ref() != Ok(&o.kind) {
+            return Err(not_canonical("kind", o.kind.as_str()));
+        }
+        if ObligationOrigin::parse(o.origin.as_str()).as_ref() != Ok(&o.origin) {
+            return Err(not_canonical("origin", o.origin.as_str()));
         }
     }
     Ok(())
@@ -327,7 +369,8 @@ mod tests {
         ] {
             let k = serde_json::from_value::<ObligationKind>(bad.into()).unwrap_err();
             assert!(
-                k.to_string().contains("kind `") && k.to_string().contains("lowercase letters"),
+                k.to_string().contains("kind `")
+                    && k.to_string().contains("lowercase ASCII letters"),
                 "{bad:?}: {k}"
             );
             let o = serde_json::from_value::<ObligationOrigin>(bad.into()).unwrap_err();
@@ -357,19 +400,18 @@ mod tests {
 
     #[test]
     fn decision_ref_absent_keeps_the_old_bytes_and_present_is_frozen() {
-        use crate::digest::{contract_digest, contract_digest_bytes};
-        // Without it, the obligation has no such key, and the digest equals
-        // the digest of bytes written before the field existed.
+        use crate::digest::contract_digest;
+        // Without it, the obligation has no such key, and the contract has
+        // the digest the code computed before the field existed (pinned from
+        // that code, not recomputed here).
         let without = obl("o1");
         let j = serde_json::to_value(&without).unwrap();
         assert!(j.get("decision_ref").is_none(), "absent must not serialize");
-        let old_bytes = serde_json::to_vec(&serde_json::json!({
-            "tenant": "t", "project": "p", "thread": "x", "version": 1,
-            "checks": [], "obligations": [j], "decision_refs": [], "content_hashes": {}
-        }))
-        .unwrap();
         let base = contract_digest(&contract_with(without.clone())).unwrap();
-        assert_eq!(base, contract_digest_bytes(&old_bytes).unwrap());
+        assert_eq!(
+            base,
+            "sha256:ed9710760043e8510403c5c173c0b1daa25419e73c936d888a1ba29f5ad2c529"
+        );
 
         // With it, the value is part of the digest: setting it or changing it
         // changes the digest, and it round-trips.
@@ -387,17 +429,89 @@ mod tests {
     }
 
     #[test]
-    fn empty_decision_ref_is_refused() {
-        for empty in ["", "  "] {
+    fn padded_or_control_decision_ref_is_refused() {
+        let long = "d".repeat(MAX_DECISION_REF_LEN + 1);
+        for (bad, problem) in [
+            ("", "must not be empty"),
+            ("  ", "must not start or end with whitespace"),
+            (" D-1", "must not start or end with whitespace"),
+            ("D-1\n", "must not start or end with whitespace"),
+            ("D\u{0}1", "must not contain control characters"),
+            ("D\t1", "must not contain control characters"),
+            (long.as_str(), "must be at most 512 characters"),
+        ] {
             let o = Obligation {
-                decision_ref: Some(empty.into()),
+                decision_ref: Some(bad.into()),
                 ..obl("o1")
             };
+            let err = validate_obligations(&[o.clone()]).unwrap_err();
             assert_eq!(
-                validate_obligations(&[o.clone()]),
-                Err(ObligationError::EmptyDecisionRef("o1".into()))
+                err,
+                ObligationError::BadDecisionRef {
+                    id: "o1".into(),
+                    problem
+                },
+                "{bad:?}"
+            );
+            assert!(
+                err.to_string().contains("obligation `o1`: decision_ref"),
+                "{err}"
             );
             assert!(crate::digest::contract_digest(&contract_with(o)).is_err());
         }
+        let longest = "d".repeat(MAX_DECISION_REF_LEN);
+        for good in [
+            "D-1",
+            "docs/adr/0007 redact logs.md",
+            "https://x.example/i/1?a=b#c",
+            longest.as_str(),
+        ] {
+            assert_eq!(decision_ref_problem(good), None, "{good}");
+        }
+    }
+
+    #[test]
+    fn directly_built_names_are_checked_at_freeze() {
+        for (kind, origin, field) in [
+            (
+                ObligationKind::Custom("outcome".into()),
+                ObligationOrigin::PolicyDefault,
+                "kind",
+            ),
+            (
+                ObligationKind::Custom("Data Loss".into()),
+                ObligationOrigin::PolicyDefault,
+                "kind",
+            ),
+            (
+                ObligationKind::Outcome,
+                ObligationOrigin::Custom("policy_default".into()),
+                "origin",
+            ),
+            (
+                ObligationKind::Outcome,
+                ObligationOrigin::Custom("".into()),
+                "origin",
+            ),
+        ] {
+            let o = Obligation {
+                kind,
+                origin,
+                ..obl("o1")
+            };
+            let err = validate_obligations(&[o.clone()]).unwrap_err();
+            assert!(
+                matches!(&err, ObligationError::NotCanonical { field: f, .. } if *f == field),
+                "{err}"
+            );
+            assert!(crate::digest::contract_digest(&contract_with(o)).is_err());
+        }
+        // Built with parse, the same names pass.
+        let o = Obligation {
+            kind: ObligationKind::parse("data-loss").unwrap(),
+            origin: ObligationOrigin::parse("signal").unwrap(),
+            ..obl("o1")
+        };
+        assert_eq!(validate_obligations(&[o]), Ok(()));
     }
 }

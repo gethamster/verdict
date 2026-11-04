@@ -4,9 +4,9 @@
 use crate::canon::{EventFact, SpanFact};
 use crate::fact::{Checkpoint, EventConflict, FactStore, SpanConflict, UpsertOutcome};
 use crate::{
-    ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
-    NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
-    StoredVerdict, VerdictObligationRow,
+    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
+    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredVerdict, VerdictObligationRow,
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
@@ -538,22 +538,24 @@ impl Store for PgStore {
 
     async fn verdicts_for_decision(
         &self,
-        tenant_id: &str,
-        decision_ref: &str,
-        limit: u32,
+        f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError> {
         let rows = sqlx::query(&format!(
             "SELECT {VERDICT_COLUMNS}
              FROM oss_verdict.verdicts v
              JOIN oss_verdict.eval_contracts c
                ON c.tenant_id = v.tenant_id AND c.id = v.contract_id
-             WHERE v.tenant_id = $1
-               AND c.obligations @> jsonb_build_array(jsonb_build_object('decision_ref', $2::text))
-             ORDER BY v.id DESC LIMIT $3"
+             WHERE v.tenant_id = $1 AND ($3::bigint IS NULL OR v.id < $3)
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(c.obligations) o
+                           WHERE jsonb_typeof(o -> 'decision_ref') = 'string'
+                             AND o ->> 'decision_ref' = $2
+                             AND jsonb_typeof(o -> 'id') = 'string')
+             ORDER BY v.id DESC LIMIT $4"
         ))
-        .bind(tenant_id)
-        .bind(decision_ref)
-        .bind(i64::from(limit))
+        .bind(&f.tenant_id)
+        .bind(&f.decision_ref)
+        .bind(f.before)
+        .bind(i64::from(f.limit))
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;

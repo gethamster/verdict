@@ -103,7 +103,7 @@ async fn bad_kind_or_origin_is_a_400() {
         let msg = err["error"]["message"].as_str().unwrap();
         assert!(
             msg.contains(&format!("{field} `{bad}` is not a valid name"))
-                && msg.contains("lowercase letters"),
+                && msg.contains("lowercase ASCII letters"),
             "{field}={bad:?}: {msg}"
         );
     }

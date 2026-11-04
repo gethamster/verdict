@@ -1,6 +1,6 @@
 //! `/v1/verdicts` — issue a Verdict (evaluator role), read one back, and list
-//! the verdicts that weighed a decision. A
-//! verdict judges one artifact in one environment, and is read back by both. The
+//! the verdicts that weighed a decision. A verdict judges one artifact in one
+//! environment, and is read back by both. The
 //! server computes each obligation's state from the admissible Evidence via the
 //! frozen schema rules, sets the decision via the gate, and persists the header
 //! and per-obligation rows in one transaction.
@@ -10,13 +10,14 @@ use axum::{
     extract::{Path, Query, State},
     Extension, Json,
 };
-use oss_verdict_schema::obligation::Obligation;
+use oss_verdict_schema::obligation::{decision_ref_problem, Obligation};
 use oss_verdict_schema::verdict::{
     compose, environment_id_problem, obligation_state, Decision, EvidenceView, ObligationOutcome,
     Observation, EVALUATOR_VERSION,
 };
 use oss_verdict_store::{
-    ContractKey, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict, VerdictObligationRow,
+    ContractKey, DecisionFilter, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict,
+    VerdictObligationRow,
 };
 use serde::{Deserialize, Serialize};
 
@@ -230,17 +231,20 @@ pub async fn get(
     }
 }
 
-/// Query for `GET /v1/verdicts`. Taken as plain strings so every problem is
-/// reported as this service's own 400.
+/// Query for `GET /v1/verdicts`. Taken as plain strings so every problem,
+/// including an unknown parameter, is reported as this service's own 400.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionQuery {
     pub tenant: Option<String>,
     pub decision_ref: Option<String>,
+    pub before: Option<String>,
     pub limit: Option<String>,
 }
 
-/// Default and largest page for a decision lookup.
+/// Page size when `limit` is not given.
 const DEFAULT_LIMIT: u32 = 100;
+/// Largest page; later pages are reached with `before`.
 const MAX_LIMIT: u32 = 1000;
 
 /// One verdict that weighed a decision: the record exactly as stored, and
@@ -251,8 +255,16 @@ pub struct DecisionVerdict {
     pub verdict: StoredVerdict,
 }
 
-/// `GET /v1/verdicts?tenant=T&decision_ref=D[&limit=N]`: the verdicts in
-/// organization T whose contract has an obligation citing D, newest first.
+/// A positive whole number written as plain digits, or `None`.
+fn digits<T: std::str::FromStr>(s: &str) -> Option<T> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// `GET /v1/verdicts?tenant=T&decision_ref=D[&limit=N][&before=ID]`: the
+/// verdicts in organization T whose contract has an obligation citing D,
+/// newest first. To page, pass the smallest id of a page as `before`.
 pub async fn by_decision(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -260,17 +272,20 @@ pub async fn by_decision(
 ) -> Result<Json<Vec<DecisionVerdict>>, ApiError> {
     let bad = |m: &str| ApiError::bad_request(m, &rid.0);
     let Query(q) = query.map_err(|e| bad(&e.body_text()))?;
-    let required = |v: Option<String>, name: &str| {
-        v.filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| bad(&format!("`{name}` is required")))
-    };
-    let tenant = required(q.tenant, "tenant")?;
-    let decision_ref = required(q.decision_ref, "decision_ref")?;
-    let limit = match q.limit {
+    let tenant = q
+        .tenant
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| bad("`tenant` is required"))?;
+    let decision_ref = q
+        .decision_ref
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| bad("`decision_ref` is required"))?;
+    if let Some(problem) = decision_ref_problem(&decision_ref) {
+        return Err(bad(&format!("`decision_ref` {problem}")));
+    }
+    let limit = match q.limit.as_deref() {
         None => DEFAULT_LIMIT,
-        Some(l) => l
-            .parse::<u32>()
-            .ok()
+        Some(l) => digits::<u32>(l)
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .ok_or_else(|| {
                 bad(&format!(
@@ -278,9 +293,22 @@ pub async fn by_decision(
                 ))
             })?,
     };
+    let before = match q.before.as_deref() {
+        None => None,
+        Some(b) => Some(
+            digits::<i64>(b)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad("`before` must be a verdict id (a positive whole number)"))?,
+        ),
+    };
     let verdicts = st
         .store
-        .verdicts_for_decision(&tenant, &decision_ref, limit)
+        .verdicts_for_decision(&DecisionFilter {
+            tenant_id: tenant.clone(),
+            decision_ref: decision_ref.clone(),
+            before,
+            limit,
+        })
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
     // Each contract is read once, however many of its verdicts are listed.
@@ -296,12 +324,21 @@ pub async fn by_decision(
                     .get_contract_by_id(&tenant, id)
                     .await
                     .map_err(|e| ApiError::from_store(e, &rid.0))?
-                    .ok_or_else(|| ApiError::corrupt("verdict", "its contract is missing", &rid.0))?
-                    .obligations_citing(&decision_ref);
+                    .map(|c| c.obligations_citing(&decision_ref))
+                    .unwrap_or_default();
                 cited.insert(id, ids.clone());
                 ids
             }
         };
+        // The store listed it as citing the decision; if its contract is
+        // gone or cites nothing, the store and this check disagree.
+        if obligation_ids.is_empty() {
+            let detail = format!(
+                "verdict {} in {tenant}: contract {id} is missing or cites no obligation for the decision",
+                verdict.id
+            );
+            return Err(ApiError::corrupt("decision lookup", detail, &rid.0));
+        }
         out.push(DecisionVerdict {
             obligation_ids,
             verdict,
