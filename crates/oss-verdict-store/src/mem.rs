@@ -314,6 +314,35 @@ impl Store for MemStore {
             .cloned())
     }
 
+    async fn verdicts_for_decision(
+        &self,
+        tenant_id: &str,
+        decision_ref: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredVerdict>, StoreError> {
+        self.up()?;
+        let citing: std::collections::HashSet<i64> = self
+            .contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|c| c.contract.key.tenant == tenant_id)
+            .filter(|c| !c.obligations_citing(decision_ref).is_empty())
+            .map(|c| c.id)
+            .collect();
+        // Ids are assigned in insertion order, so reversed is newest first.
+        Ok(self
+            .verdicts
+            .lock()
+            .expect("lock")
+            .iter()
+            .rev()
+            .filter(|v| v.verdict.tenant_id == tenant_id && citing.contains(&v.verdict.contract_id))
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
         self.up()?;
         let mut m = self.idem.lock().expect("lock");

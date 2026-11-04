@@ -22,7 +22,7 @@ fn new(v: u32) -> NewContract {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-#[ignore = "needs Postgres via DATABASE_URL; also failing by design until PgStore::insert_contract is implemented"]
+#[ignore = "needs Postgres via DATABASE_URL"]
 async fn insert_only_and_new_version_is_new_row(pool: sqlx::PgPool) {
     let s = PgStore::from_pool(pool.clone());
     let a = s.insert_contract(new(1)).await.unwrap();

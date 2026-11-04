@@ -349,6 +349,79 @@ async fn verdicts(s: &S) {
     }
 }
 
+async fn decisions(s: &S) {
+    let freeze = |org: &'static str, version: u32, obligations: serde_json::Value| {
+        let s = s.clone();
+        async move {
+            s.insert_contract_with_obligations(contract(org, version), obligations)
+                .await
+                .unwrap()
+        }
+    };
+    let issue = |org: &'static str, contract_id: i64, env: &'static str| {
+        let s = s.clone();
+        async move {
+            s.insert_verdict(verdict(org, contract_id, env, vec![]))
+                .await
+                .unwrap()
+        }
+    };
+    let find = |org: &'static str, d: &'static str, limit: u32| {
+        let s = s.clone();
+        async move { s.verdicts_for_decision(org, d, limit).await.unwrap() }
+    };
+
+    let c1 = freeze(
+        "d-org",
+        1,
+        serde_json::json!([{"id": "o1", "decision_ref": "D-1"}, {"id": "o2"}]),
+    )
+    .await;
+    let c2 = freeze(
+        "d-org",
+        2,
+        serde_json::json!([{"id": "o1", "decision_ref": "D-2"}, {"id": "o3", "decision_ref": "D-1"}]),
+    )
+    .await;
+    // Only an obligation's own decision_ref counts, matched exactly: not a
+    // longer ref, and not the contract-level decision_refs.
+    let mut near = contract("d-org", 3);
+    near.decision_refs = vec!["D-1".into()];
+    let c3 = s
+        .insert_contract_with_obligations(
+            near,
+            serde_json::json!([{"id": "o1", "decision_ref": "D-10"}]),
+        )
+        .await
+        .unwrap();
+    let foreign = freeze(
+        "d-other",
+        1,
+        serde_json::json!([{"id": "o1", "decision_ref": "D-1"}]),
+    )
+    .await;
+
+    let v1 = issue("d-org", c1.id, "env-a").await;
+    let v2 = issue("d-org", c2.id, "env-a").await;
+    let v3 = issue("d-org", c3.id, "env-a").await;
+    let v4 = issue("d-org", c1.id, "env-b").await;
+    let vf = issue("d-other", foreign.id, "env-a").await;
+
+    assert_eq!(
+        find("d-org", "D-1", 10).await,
+        vec![v4.clone(), v2.clone(), v1],
+        "newest first, exactly as stored, this organization only"
+    );
+    assert_eq!(find("d-org", "D-1", 2).await, vec![v4, v2.clone()], "limit");
+    assert_eq!(find("d-org", "D-2", 10).await, vec![v2]);
+    assert_eq!(find("d-org", "D-10", 10).await, vec![v3]);
+    assert_eq!(find("d-org", "D-9", 10).await, vec![], "unknown decision");
+    assert_eq!(find("d-other", "D-1", 10).await, vec![vf]);
+    assert_eq!(c1.obligations_citing("D-1"), ["o1"]);
+    assert_eq!(c2.obligations_citing("D-1"), ["o3"]);
+    assert!(c3.obligations_citing("D-1").is_empty());
+}
+
 async fn idempotency(s: &S) {
     assert_eq!(
         s.idem_claim("scope", "k", "h1").await.unwrap(),
@@ -384,6 +457,7 @@ async fn suite(s: S) {
     attempts(&s).await;
     evidence_rules(&s).await;
     verdicts(&s).await;
+    decisions(&s).await;
     idempotency(&s).await;
 }
 

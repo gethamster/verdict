@@ -694,3 +694,48 @@ async fn temp_files_cannot_be_planted() {
         "left files behind"
     );
 }
+
+#[tokio::test]
+async fn decision_ref_is_part_of_the_frozen_contract() {
+    let dir = temp("decision-ref");
+    let api = Api::memory();
+    let cite = |d: &str| {
+        contract_text(1, "It works.", "true").replace(
+            "id = \"o1\"",
+            &format!("id = \"o1\"\ndecision_ref = \"{d}\""),
+        )
+    };
+    let load = |dir: &Path| Project::load(dir, "local");
+
+    // It is frozen with the obligation and stored with it.
+    std::fs::write(dir.join(FILE), cite("D-7")).unwrap();
+    let stored = flow::freeze(&api, &load(&dir).unwrap()).await.unwrap();
+    let obligations = serde_json::to_value(&stored.obligations).unwrap();
+    assert_eq!(obligations[0]["id"], "o1");
+    assert_eq!(obligations[0]["decision_ref"], "D-7");
+    assert!(
+        obligations[1].get("decision_ref").is_none(),
+        "an obligation without one stores no key: {obligations}"
+    );
+
+    // Changing it, or dropping it, without a version bump is refused.
+    for edit in [cite("D-8"), contract_text(1, "It works.", "true")] {
+        std::fs::write(dir.join(FILE), edit).unwrap();
+        let err = flow::freeze(&api, &load(&dir).unwrap()).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Usage(m) if m.contains("bump `version`")),
+            "{err}"
+        );
+    }
+
+    // An empty one is a usage error naming the obligation.
+    for empty in ["", " "] {
+        std::fs::write(dir.join(FILE), cite(empty)).unwrap();
+        let err = load(&dir).unwrap_err();
+        assert!(
+            matches!(&err, Error::Usage(m) if m.contains("`o1`") && m.contains("decision_ref")),
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), 3);
+    }
+}

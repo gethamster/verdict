@@ -175,10 +175,12 @@ async fn in_toto_predicate_is_documented_both_ways() {
     // An accept, and a fail with a note, so every field appears.
     let accept = statement(&judged(&Api::memory(), &dir, "true", Source::Auto).await);
     let other = temp("documented-fail");
-    let text = contract_text(1, "It works.", "echo nope").replace(
-        "run = \"echo nope\"",
-        "run = \"echo nope\"\nexpect = \"yes\"",
-    );
+    let text = contract_text(1, "It works.", "echo nope")
+        .replace(
+            "run = \"echo nope\"",
+            "run = \"echo nope\"\nexpect = \"yes\"",
+        )
+        .replace("id = \"o1\"", "id = \"o1\"\ndecision_ref = \"D-1\"");
     std::fs::write(other.join(FILE), text).unwrap();
     let p = Project::load(&other, "local").unwrap();
     let fail = flow::run(&Api::memory(), &p, &opts("env-a", Source::Manifest))

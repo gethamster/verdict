@@ -16,9 +16,10 @@ A contract is frozen before work starts. It names the tenant, project, thread an
 
 - a `claim`, a `kind` (outcome, preservation, integration, lifecycle, efficiency, provenance, authorization or reversibility) and a `mandatory` flag;
 - an `evidence_requirement`: the `producer` whose evidence counts, the coverage it needs, and an optional `min_confidence`;
-- an `acceptance_rule` and a `falsifier`.
+- an `acceptance_rule` and a `falsifier`;
+- optionally, a `decision_ref`: the decision this obligation enforces, in whatever scheme the project uses (a decision-log id, an ADR path, an issue URL).
 
-The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed. Obligation ids must be unique.
+The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed, and an obligation without a `decision_ref` serializes as it did before the field existed. Obligation ids must be unique, and a `decision_ref`, when present, must not be empty.
 
 ## Evidence
 
@@ -43,6 +44,10 @@ The decision looks only at mandatory obligations and never averages:
 - else: `accept`, with the accepted scope (artifact and environment) recorded.
 
 A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. Verdicts issued before environments were recorded are kept but are not read back; running the same files again judges them in a named environment.
+
+### Verdicts by decision
+
+`GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first (`limit`, 1 to 1000, default 100). Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list.
 
 ## Trace deduplication
 

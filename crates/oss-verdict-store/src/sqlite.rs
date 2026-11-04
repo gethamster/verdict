@@ -269,6 +269,74 @@ async fn insert_evidence_row<'c>(
     evidence_from_row(&row)
 }
 
+const VERDICT_COLUMNS: &str = "v.id, v.contract_id, v.contract_version, v.artifact_digest, \
+     v.environment_id, v.evaluator_version, v.decision, v.accepted_scope, v.limitations, \
+     v.next_action, v.runner_id, v.tenant_id, v.principal_issuer, v.principal_subject, v.issued_at";
+
+impl SqliteStore {
+    /// Verdicts from header rows selected with `VERDICT_COLUMNS`, in the same
+    /// order, each with its per-obligation rows (loaded in one query).
+    async fn verdicts_from_rows(
+        &self,
+        rows: Vec<SqliteRow>,
+    ) -> Result<Vec<StoredVerdict>, StoreError> {
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let ids = rows
+            .iter()
+            .map(|h| h.try_get::<i64, _>("id").map_err(decode))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_verdict: std::collections::HashMap<i64, Vec<VerdictObligationRow>> =
+            std::collections::HashMap::new();
+        for r in sqlx::query(
+            "SELECT verdict_id, obligation_id, state, evidence_ids, reason
+             FROM verdict_obligations
+             WHERE verdict_id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        )
+        .bind(json(&ids))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        {
+            by_verdict
+                .entry(r.try_get("verdict_id").map_err(decode)?)
+                .or_default()
+                .push(VerdictObligationRow {
+                    obligation_id: r.try_get("obligation_id").map_err(decode)?,
+                    state: r.try_get("state").map_err(decode)?,
+                    evidence_ids: get(&r, "evidence_ids")?,
+                    reason: r.try_get("reason").map_err(decode)?,
+                });
+        }
+        rows.iter()
+            .zip(ids)
+            .map(|(h, id)| {
+                Ok(StoredVerdict {
+                    id,
+                    verdict: NewVerdict {
+                        contract_id: h.try_get("contract_id").map_err(decode)?,
+                        contract_version: h.try_get("contract_version").map_err(decode)?,
+                        artifact_digest: h.try_get("artifact_digest").map_err(decode)?,
+                        environment_id: h.try_get("environment_id").map_err(decode)?,
+                        evaluator_version: h.try_get("evaluator_version").map_err(decode)?,
+                        decision: h.try_get("decision").map_err(decode)?,
+                        accepted_scope: get_opt(h, "accepted_scope")?,
+                        limitations: get(h, "limitations")?,
+                        next_action: h.try_get("next_action").map_err(decode)?,
+                        runner_id: h.try_get("runner_id").map_err(decode)?,
+                        tenant_id: h.try_get("tenant_id").map_err(decode)?,
+                        principal_issuer: h.try_get("principal_issuer").map_err(decode)?,
+                        principal_subject: h.try_get("principal_subject").map_err(decode)?,
+                        obligations: by_verdict.remove(&id).unwrap_or_default(),
+                    },
+                    issued_at: time(h, "issued_at")?,
+                })
+            })
+            .collect()
+    }
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn ping(&self) -> Result<(), StoreError> {
@@ -539,15 +607,12 @@ impl Store for SqliteStore {
         environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError> {
-        let Some(h) = sqlx::query(
-            "SELECT v.id, v.contract_id, v.contract_version, v.artifact_digest, v.environment_id,
-                    v.evaluator_version, v.decision, v.accepted_scope, v.limitations,
-                    v.next_action, v.runner_id, v.tenant_id, v.principal_issuer,
-                    v.principal_subject, v.issued_at
+        let rows = sqlx::query(&format!(
+            "SELECT {VERDICT_COLUMNS}
              FROM verdicts v JOIN eval_contracts c ON c.id = v.contract_id
              WHERE c.tenant_id=? AND c.project_id=? AND c.thread_id=? AND c.version=?
-               AND v.artifact_digest=? AND v.environment_id=? AND v.evaluator_version=?",
-        )
+               AND v.artifact_digest=? AND v.environment_id=? AND v.evaluator_version=?"
+        ))
         .bind(&key.tenant)
         .bind(&key.project)
         .bind(&key.thread)
@@ -555,51 +620,34 @@ impl Store for SqliteStore {
         .bind(artifact_digest)
         .bind(environment_id)
         .bind(evaluator_version)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(unavailable)?
-        else {
-            return Ok(None);
-        };
-        let id: i64 = h.try_get("id").map_err(decode)?;
-        let obligations = sqlx::query(
-            "SELECT obligation_id, state, evidence_ids, reason
-             FROM verdict_obligations WHERE verdict_id=? ORDER BY id",
-        )
-        .bind(id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
-        .iter()
-        .map(|r| {
-            Ok(VerdictObligationRow {
-                obligation_id: r.try_get("obligation_id").map_err(decode)?,
-                state: r.try_get("state").map_err(decode)?,
-                evidence_ids: get(r, "evidence_ids")?,
-                reason: r.try_get("reason").map_err(decode)?,
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-        Ok(Some(StoredVerdict {
-            id,
-            verdict: NewVerdict {
-                contract_id: h.try_get("contract_id").map_err(decode)?,
-                contract_version: h.try_get("contract_version").map_err(decode)?,
-                artifact_digest: h.try_get("artifact_digest").map_err(decode)?,
-                environment_id: h.try_get("environment_id").map_err(decode)?,
-                evaluator_version: h.try_get("evaluator_version").map_err(decode)?,
-                decision: h.try_get("decision").map_err(decode)?,
-                accepted_scope: get_opt(&h, "accepted_scope")?,
-                limitations: get(&h, "limitations")?,
-                next_action: h.try_get("next_action").map_err(decode)?,
-                runner_id: h.try_get("runner_id").map_err(decode)?,
-                tenant_id: h.try_get("tenant_id").map_err(decode)?,
-                principal_issuer: h.try_get("principal_issuer").map_err(decode)?,
-                principal_subject: h.try_get("principal_subject").map_err(decode)?,
-                obligations,
-            },
-            issued_at: time(&h, "issued_at")?,
-        }))
+        .map_err(unavailable)?;
+        Ok(self.verdicts_from_rows(rows).await?.pop())
+    }
+
+    async fn verdicts_for_decision(
+        &self,
+        tenant_id: &str,
+        decision_ref: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredVerdict>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {VERDICT_COLUMNS}
+             FROM verdicts v
+             JOIN eval_contracts c ON c.tenant_id = v.tenant_id AND c.id = v.contract_id
+             WHERE v.tenant_id = ?1
+               AND EXISTS (SELECT 1 FROM json_each(c.obligations) o
+                           WHERE json_extract(o.value, '$.decision_ref') = ?2)
+             ORDER BY v.id DESC LIMIT ?3"
+        ))
+        .bind(tenant_id)
+        .bind(decision_ref)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        self.verdicts_from_rows(rows).await
     }
 
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {

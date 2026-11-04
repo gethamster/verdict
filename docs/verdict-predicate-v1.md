@@ -95,6 +95,7 @@ The frozen contract record:
   - `evidence_requirement`: what counts, with:
     - `producer` and `required_coverage`: the check that produces its evidence, and how much is enough.
   - `acceptance_rule`, `falsifier`, `limitations` and `origin`: how it is judged and where it came from.
+  - `decision_ref`: the decision it enforces, when set.
 - `decision_refs`: decisions it cites.
 - `content_hashes`: hashes of files it depends on.
 - `author_model`: who wrote it.
