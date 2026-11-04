@@ -18,7 +18,7 @@
 
 ```toml
 project = "my-project"
-thread = "main"
+thread = "main"                  # the line of versions; leave it as init wrote it
 version = 1                      # bump, then freeze again, to change anything below
 
 [[check]]
@@ -86,7 +86,8 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 | A running [`oss-verdict-server`](server.md) | `--server URL` |
 
 - Nothing is written into the project, and a store inside the judged files is refused.
-- `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`.
+- `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
+- In `sqlite://~/…`, `~` is your home directory.
 - `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
 - Errors name what failed and how to fix it, never a password.
@@ -101,6 +102,8 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 |---|---|---|
 | 0 | accept | Done. |
 | 1 | reject | Fix the work and run again. |
-| 2 | undecided: more evidence needed, no verdict yet (`show`), or another run settled it first | Read the output; run again to read a settled verdict. |
+| 2 | undecided. From `run`: another run of these files issued the verdict first. From `show`: these files have no verdict yet | Run again to read the settled verdict, or `oss-verdict run` for a first one. |
 | 3 | error, including invalid arguments; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
+
+A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted. Unknown and inconclusive states come from evidence posted through the [service's API](server.md).

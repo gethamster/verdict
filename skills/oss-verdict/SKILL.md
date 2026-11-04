@@ -22,7 +22,7 @@ States are never averaged, and optional obligations never block. These rules are
 5. `oss-verdict run`, before saying the work is done. Read the exit code:
    - `0` accept: done.
    - `1` reject: fix the work, then run again. Never change the contract to get an accept.
-   - `2` undecided: more evidence or a person is needed (the output says which obligation); another run of these files issued the verdict first (run again to read it); or, from `show`, these files have no verdict yet.
+   - `2` undecided: from `run`, another run of these files issued the verdict first (run again to read it); from `show`, these files have no verdict yet. Evidence posted through the service's API can also leave an obligation unknown or inconclusive; the output says which.
    - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
    - `4` unavailable: the store or service could not be reached; retry.
 6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record.
@@ -33,19 +33,19 @@ States are never averaged, and optional obligations never block. These rules are
 
 ## Writing obligations
 
-Add these under the `project`, `thread` and `version` lines that `init` wrote:
+`init` already wrote a `tests` check and an obligation that the tests pass. Add an obligation for each thing the task must make true, with a check that tests exactly that: a new `[[check]]` with its own `id`, or an existing one by its `id`.
 
 ```toml
 [[check]]
-id = "tests"
-run = "cargo test"
-expect = "test result: ok"      # text a pass must print (matched as plain text)
+id = "log-redaction"
+run = "cargo test redact"
+expect = "test logging::tests::redacts_secrets ... ok"   # text a pass must print (matched as plain text)
 
 [[obligation]]
 id = "no-secret-in-logs"
 claim = "No secret is written to any log line."
 falsifier = "a configured secret appears in captured log output"
-check = "tests"                 # the id of a [[check]]; obligations may share one
+check = "log-redaction"         # the id of a [[check]]; obligations may share one
 kind = "security"               # optional; see below
 origin = "review_finding"       # optional; see below
 decision_ref = "docs/adr/0007-redact-logs.md"   # optional; the decision this enforces
@@ -86,11 +86,13 @@ When a review, a bug report, a signal from production or your own later work fin
 1. Write the obligation that would have caught it: a claim, a falsifier that describes the miss, and a check that fails on the current files.
 2. Give it a kind for the category of the miss (your own if none fits) and an origin for where it was found, for example `review_finding`, `bug_report` or `signal`.
 3. Add it to the contract, bump `version`, get it approved and `oss-verdict freeze`. Run once to see it reject, then fix the work and run until it accepts.
-4. If the property must hold for all future work, keep it in the project's standing contract too.
+4. If the property must hold for all future work, keep its obligation in later versions of the contract.
 
 ## Changing a contract
 
 A frozen contract never changes. To change any obligation or check, bump `version` in the file, get the change approved, and freeze again. Editing a contract to turn a reject into an accept defeats the point; say what failed instead.
+
+**The next task** uses the same file. Add its obligations, keep the earlier ones that still hold so they catch regressions, bump `version`, get them approved and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
 
 ## Where records are kept
 

@@ -24,8 +24,8 @@ Start here:
 const EXIT_CODES: &str = "\
 Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
 
-/// Check that agent work stays done: freeze what "done" means before the work,
-/// run the checks that prove it, and get a verdict for the exact files.
+/// Freeze what "done" means before the work, run the checks that prove it
+/// after, and get a verdict for the exact files.
 #[derive(Parser)]
 #[command(
     name = "oss-verdict",
@@ -45,10 +45,11 @@ enum Command {
     Demo,
     /// Write a starter contract that runs this project's tests
     ///
-    /// Writes .oss-verdict/contract.toml with one check: `cargo test`,
+    /// Writes .oss-verdict/contract.toml with a check that runs `cargo test`,
     /// `go test ./...`, `pytest` or `npm test`, by the project's manifest. For
-    /// any other project the check fails until you set it. Never overwrites a
-    /// contract.
+    /// Rust and Go, whose test runners pass with no tests, a second check
+    /// requires at least one test. For any other project the check fails until
+    /// you set it. Never overwrites a contract.
     Init {
         /// The project directory
         #[arg(value_name = "DIR", default_value = ".")]

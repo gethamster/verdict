@@ -1,6 +1,6 @@
 Write a starter contract that runs this project's tests
 
-Writes .oss-verdict/contract.toml with one check: `cargo test`, `go test ./...`, `pytest` or `npm test`, by the project's manifest. For any other project the check fails until you set it. Never overwrites a contract.
+Writes .oss-verdict/contract.toml with a check that runs `cargo test`, `go test ./...`, `pytest` or `npm test`, by the project's manifest. For Rust and Go, whose test runners pass with no tests, a second check requires at least one test. For any other project the check fails until you set it. Never overwrites a contract.
 
 Usage: oss-verdict init [DIR]
 

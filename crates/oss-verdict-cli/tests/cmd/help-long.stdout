@@ -1,4 +1,4 @@
-Check that agent work stays done: freeze what "done" means before the work, run the checks that prove it, and get a verdict for the exact files
+Freeze what "done" means before the work, run the checks that prove it after, and get a verdict for the exact files
 
 Start here:
   oss-verdict demo      See it work on a sample project

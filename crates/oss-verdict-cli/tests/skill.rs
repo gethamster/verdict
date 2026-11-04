@@ -178,3 +178,45 @@ fn skill_says_kinds_are_open_and_how_to_add_what_was_missed() {
         );
     }
 }
+
+#[test]
+fn skill_example_freezes_after_init() {
+    // The skill says to add its example to the contract `init` wrote.
+    let example = SKILL
+        .split("## Writing obligations")
+        .nth(1)
+        .and_then(|s| s.split_once("```toml\n"))
+        .and_then(|(_, s)| s.split_once("```"))
+        .map(|(block, _)| block)
+        .expect("a toml example under Writing obligations");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oss-verdict"))
+            .args(args)
+            .arg(dir.path())
+            .env_remove("OSS_VERDICT_TENANT")
+            .output()
+            .unwrap()
+    };
+    let init = run(&["init"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let file = dir.path().join(".oss-verdict/contract.toml");
+    let written = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{written}\n{example}")).unwrap();
+    let freeze = run(&["freeze", "--store", "memory"]);
+    assert_eq!(
+        freeze.status.code(),
+        Some(EXIT_ACCEPT),
+        "init's contract plus the skill's example must freeze: {}",
+        String::from_utf8_lossy(&freeze.stderr)
+    );
+}

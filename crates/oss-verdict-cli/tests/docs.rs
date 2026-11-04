@@ -299,8 +299,9 @@ fn reference_is_documented() {
     assert!(missing.is_empty(), "not documented in docs/: {missing:?}");
 }
 
-/// Runs the documented Stop hook in `project` with Claude Code's Stop input.
-fn stop_hook(hook: &Path, project: &Path, home: &Path, active: bool) -> (i32, String) {
+/// Runs the documented Stop hook in `project` with Claude Code's Stop input,
+/// whose `stop_hook_active` field is written as `active`.
+fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, String) {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let link = bin_dir.join("oss-verdict");
@@ -309,7 +310,7 @@ fn stop_hook(hook: &Path, project: &Path, home: &Path, active: bool) -> (i32, St
     }
     let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
     let input = format!(
-        r#"{{"session_id":"s","transcript_path":"/dev/null","cwd":"{}","hook_event_name":"Stop","stop_hook_active":{active}}}"#,
+        r#"{{"session_id":"s","transcript_path":"/dev/null","cwd":"{}","hook_event_name":"Stop",{active}}}"#,
         project.display()
     );
     let mut child = Command::new(hook)
@@ -336,6 +337,8 @@ fn stop_hook(hook: &Path, project: &Path, home: &Path, active: bool) -> (i32, St
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
 }
+
+const NOT_YET: &str = r#""stop_hook_active":false"#;
 
 #[test]
 fn claude_code_stop_hook_works() {
@@ -383,19 +386,33 @@ check = "answer"
         String::from_utf8_lossy(&freeze.stderr)
     );
 
-    let (code, err) = stop_hook(&hook, p, home.path(), false);
+    let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
     assert_eq!(code, 0, "an accept lets Claude stop: {err}");
 
     std::fs::write(p.join("answer.txt"), "no\n").unwrap();
-    let (code, err) = stop_hook(&hook, p, home.path(), false);
+    let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
     assert_eq!(code, 2, "a reject blocks: {err}");
     assert!(err.contains("REJECT"), "the verdict is on stderr: {err}");
     assert!(err.contains("says-yes"), "naming the obligation: {err}");
 
-    let (code, err) = stop_hook(&hook, p, home.path(), true);
-    assert_eq!(code, 0, "after one block, Claude may stop: {err}");
+    // After one block Claude may stop, however the JSON is spaced.
+    for again in [r#""stop_hook_active":true"#, r#""stop_hook_active" : true"#] {
+        let (code, err) = stop_hook(&hook, p, home.path(), again);
+        assert_eq!(code, 0, "after one block, Claude may stop ({again}): {err}");
+    }
+
+    // An error is a notice, never a block: here, a contract edited without
+    // a new version.
+    std::fs::write(
+        p.join(".oss-verdict/contract.toml"),
+        read(&p.join(".oss-verdict/contract.toml")).replace("says yes.", "says yes!"),
+    )
+    .unwrap();
+    let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
+    assert_eq!(code, 1, "an error is a non-blocking notice: {err}");
+    assert!(err.contains("version"), "naming the reason: {err}");
 
     let bare = tempfile::tempdir().unwrap();
-    let (code, err) = stop_hook(&hook, bare.path(), home.path(), false);
+    let (code, err) = stop_hook(&hook, bare.path(), home.path(), NOT_YET);
     assert_eq!(code, 0, "a project without a contract never blocks: {err}");
 }
