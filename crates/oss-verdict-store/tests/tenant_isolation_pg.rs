@@ -259,21 +259,38 @@ async fn database_refuses_malformed_evidence_and_scope(pool: sqlx::PgPool) {
     bad.observation = serde_json::json!({"result": "FAIL"});
     assert!(s.insert_evidence(bad).await.is_err(), "result");
 
-    // accepted_scope is set exactly when the decision is accept.
-    for (decision, scope) in [("accept", None), ("reject", Some(serde_json::json!({})))] {
-        let r = sqlx::query(
-            "INSERT INTO oss_verdict.verdicts (contract_id, contract_version, artifact_digest,
-                 evaluator_version, decision, accepted_scope, runner_id, tenant_id,
-                 principal_issuer, principal_subject)
-             VALUES ($1, 1, 'sha256:a', 'e', $2, $3, 'r', 'org_a', 'i', 's')",
-        )
-        .bind(c.id)
-        .bind(decision)
-        .bind(scope)
-        .execute(&pool)
-        .await;
-        assert!(r.is_err(), "{decision} with mismatched scope");
+    // accepted_scope is set exactly when the decision is accept. Each row is
+    // otherwise valid, so the scope rule is what refuses it.
+    let insert = |env: &'static str, decision: &'static str, scope: Option<serde_json::Value>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO oss_verdict.verdicts (contract_id, contract_version, artifact_digest,
+                     environment_id, evaluator_version, decision, accepted_scope, runner_id,
+                     tenant_id, principal_issuer, principal_subject)
+                 VALUES ($1, 1, 'sha256:a', $2, 'e', $3, $4, 'r', 'org_a', 'i', 's')",
+            )
+            .bind(c.id)
+            .bind(env)
+            .bind(decision)
+            .bind(scope)
+            .execute(&pool)
+            .await
+        }
+    };
+    for (env, decision, scope) in [
+        ("env_1", "accept", None),
+        ("env_2", "reject", Some(serde_json::json!({}))),
+    ] {
+        let err = insert(env, decision, scope).await.unwrap_err().to_string();
+        assert!(
+            err.contains("verdicts_scope_iff_accept"),
+            "{decision} with mismatched scope: {err}"
+        );
     }
+    insert("env_3", "reject", None)
+        .await
+        .expect("a reject without a scope is valid");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

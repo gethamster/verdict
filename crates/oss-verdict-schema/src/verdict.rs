@@ -15,6 +15,22 @@ use serde::{Deserialize, Serialize};
 /// rules produced it.
 pub const EVALUATOR_VERSION: &str = "oss-verdict-evaluator-1";
 
+/// Why `id` cannot name the environment a verdict is judged in, if it cannot.
+/// An environment id is part of a verdict's identity and of the URL that reads
+/// it back, so it must be non-blank, not `.` or `..` (which URL parsers drop),
+/// and free of control characters.
+pub fn environment_id_problem(id: &str) -> Option<&'static str> {
+    if id.trim().is_empty() {
+        Some("must name the environment the evidence was collected in")
+    } else if id == "." || id == ".." {
+        Some("cannot be `.` or `..`")
+    } else if id.chars().any(char::is_control) {
+        Some("cannot contain control characters")
+    } else {
+        None
+    }
+}
+
 /// The recorded result of a single check or procedure — the Observation axis
 ///, distinct from the obligation state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -205,7 +205,7 @@ async fn run(command: Command) -> Result<i32> {
                 false => at.service()?,
             };
             let opts = Options {
-                env: flow::env_or_default(env),
+                env: flow::env_or_default(env)?,
                 source: Source::Auto,
                 echo: !quiet,
                 freeze: ephemeral,
@@ -217,11 +217,14 @@ async fn run(command: Command) -> Result<i32> {
             command: VerdictCommand::Show { at, env, format },
         } => {
             let p = at.project()?;
-            let env = flow::env_or_default(env);
+            let env = flow::env_or_default(env)?;
             match flow::show(&at.service()?, &p, Source::Auto, &env).await? {
                 Some(report) => print(&report, format),
                 None => {
-                    eprintln!("oss-verdict: no verdict for these files yet; run `oss-verdict run`");
+                    eprintln!(
+                        "oss-verdict: no verdict for these files in {env} yet. Run `oss-verdict \
+                         run`, or pass --env to show another environment's verdict."
+                    );
                     Ok(EXIT_UNDECIDED)
                 }
             }

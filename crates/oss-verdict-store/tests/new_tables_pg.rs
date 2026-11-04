@@ -1,8 +1,7 @@
 //! Store methods round-trip on the obligation, attempt, artifact, evidence and
-//! verdict tables, and a verdict identity (which includes its environment) is
-//! unique. Insert-only behaviour is
-//! covered by contract/tests/c10_verdict_immutability.rs. Needs Postgres via
-//! DATABASE_URL.
+//! verdict tables, and a verdict's identity, which includes its environment, is
+//! unique. Insert-only behaviour is covered by
+//! contract/tests/c10_verdict_immutability.rs. Needs Postgres via DATABASE_URL.
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewArtifact, NewAttempt, NewContract, NewEvidence, NewVerdict,

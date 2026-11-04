@@ -350,12 +350,14 @@ async fn verdicts_are_per_environment() {
     // One verdict per environment; one that names none is refused.
     let (s, _) = issue("env_4", "v4-again").await;
     assert_eq!(s, 409, "a second verdict in env_4");
-    let (s, b) = issue(" ", "v-blank").await;
-    assert_eq!(s, 400, "a blank environment");
-    assert!(b["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("environment_id"));
+    for (env, key) in [(" ", "v-blank"), ("..", "v-dots"), (".", "v-dot")] {
+        let (s, b) = issue(env, key).await;
+        assert_eq!(s, 400, "environment {env:?}");
+        assert!(b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("environment_id"));
+    }
 }
 
 /// Attach one evidence body (after `edit`) and issue the verdict.

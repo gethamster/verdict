@@ -385,7 +385,24 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     assert_eq!(a.code, 0, "{}", a.stderr);
     let none = show("env-b").await;
     assert_eq!(none.code, 2, "{}", none.stderr);
-    assert!(none.stderr.contains("no verdict"), "{}", none.stderr);
+    assert!(
+        none.stderr.contains("no verdict for these files in env-b")
+            && none.stderr.contains("--env"),
+        "{}",
+        none.stderr
+    );
+    // An environment a URL cannot carry is refused before anything runs.
+    let dots = cli(
+        &[&["run", "--quiet", "--env", ".."][..], &at].concat(),
+        Some(&dir),
+    )
+    .await;
+    assert_eq!(dots.code, 3, "{}", dots.stderr);
+    assert!(
+        dots.stderr.contains("cannot be `.` or `..`"),
+        "{}",
+        dots.stderr
+    );
     let b = cli(
         &[&["run", "--quiet", "--env", "env-b"][..], &at].concat(),
         Some(&dir),
