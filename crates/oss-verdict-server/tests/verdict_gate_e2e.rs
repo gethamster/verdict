@@ -506,3 +506,27 @@ async fn one_key_in_two_organizations_does_not_collide() {
         assert_eq!(s, 202, "{tenant}");
     }
 }
+
+#[tokio::test]
+async fn text_no_store_can_hold_is_refused() {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    // A NUL character anywhere in the body, which Postgres cannot store.
+    let mut nul = freeze_body();
+    nul["obligations"][0]["claim"] = "outcome\u{0}holds".into();
+    let (s, b) = send(&app, "POST", "/v1/contracts", Some("nul"), Some(nul)).await;
+    assert_eq!(s, 400);
+    assert!(b["error"]["message"].as_str().unwrap().contains("NUL"));
+    // A version outside what every store can hold.
+    for (i, version) in [0u64, 2_147_483_648, 3_000_000_000].into_iter().enumerate() {
+        let mut big = freeze_body();
+        big["version"] = version.into();
+        let key = format!("v{i}");
+        let (s, b) = send(&app, "POST", "/v1/contracts", Some(&key), Some(big)).await;
+        assert_eq!(s, 400, "version {version}");
+        assert!(b["error"]["message"].as_str().unwrap().contains("version"));
+    }
+    let mut v = verdict_body();
+    v["version"] = 3_000_000_000u64.into();
+    let (s, _) = send(&app, "POST", "/v1/verdicts", Some("vv"), Some(v)).await;
+    assert_eq!(s, 400, "a verdict for an out-of-range version");
+}

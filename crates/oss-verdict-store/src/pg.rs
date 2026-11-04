@@ -185,10 +185,6 @@ impl Store for PgStore {
             .map_err(unavailable)
     }
 
-    async fn migrate(&self) -> Result<(), StoreError> {
-        PgStore::migrate(self).await
-    }
-
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {
         let row = sqlx::query("SELECT max(version) AS v FROM _sqlx_migrations WHERE success")
             .fetch_one(&self.pool)

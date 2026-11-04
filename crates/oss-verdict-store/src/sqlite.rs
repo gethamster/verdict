@@ -23,7 +23,7 @@ use std::time::Duration;
 pub static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations-sqlite");
 
 /// How long a write waits for another writer before giving up.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -33,13 +33,7 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Open (creating if missing) the database file at `path`. Writes are
     /// durable when they return, and concurrent writers wait their turn.
-    pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        Self::connect(path).await.map_err(unavailable)
-    }
-
-    /// [`SqliteStore::open`], keeping the driver's error so a caller can say
-    /// why the file could not be used.
-    pub async fn connect(path: &Path) -> Result<Self, sqlx::Error> {
+    pub async fn open(path: &Path) -> Result<Self, sqlx::Error> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -77,14 +71,7 @@ impl SqliteStore {
     /// Apply pending migrations. Two processes opening a new file at once can
     /// race to apply the same migration; the loser retries and finds it
     /// applied.
-    pub async fn migrate(&self) -> Result<(), StoreError> {
-        self.migrate_raw()
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))
-    }
-
-    /// [`SqliteStore::migrate`], keeping the migrator's error.
-    pub async fn migrate_raw(&self) -> Result<(), sqlx::migrate::MigrateError> {
+    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
         let mut attempt = 0;
         loop {
             match SQLITE_MIGRATOR.run(&self.pool).await {
@@ -292,8 +279,10 @@ impl Store for SqliteStore {
             .map_err(unavailable)
     }
 
-    async fn migrate(&self) -> Result<(), StoreError> {
-        SqliteStore::migrate(self).await
+    async fn close(&self) {
+        // Closing the last connection checkpoints the write-ahead log into
+        // the database file, so the file alone holds every record.
+        self.pool.close().await;
     }
 
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {

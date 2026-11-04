@@ -1,5 +1,5 @@
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
-use oss_verdict_cli::artifact::Source;
+use oss_verdict_cli::artifact::{self, Source};
 use oss_verdict_cli::contract::Project;
 use oss_verdict_cli::flow::{self, Options, Report};
 use oss_verdict_cli::place::Place;
@@ -144,6 +144,7 @@ struct At {
     #[arg(
         long,
         env = "OSS_VERDICT_TENANT",
+        hide_env_values = true,
         default_value = "local",
         hide_short_help = true,
         help_heading = "Advanced"
@@ -169,6 +170,13 @@ impl At {
 
     fn place(&self) -> Result<Place> {
         Place::choose(self.store.clone(), self.server.clone())
+    }
+
+    /// Open the records for `p`, refusing a store among the judged files.
+    async fn connect(&self, p: &Project) -> Result<oss_verdict_cli::api::Api> {
+        let place = self.place()?;
+        place.check_outside(&artifact::root(&p.dir))?;
+        place.connect().await
     }
 }
 
@@ -238,9 +246,10 @@ async fn run(command: Command) -> Result<i32> {
         }
         Command::Freeze { at } => {
             let p = at.project()?;
-            let api = at.place()?.connect().await?;
-            let stored = flow::freeze(&api, &p).await?;
-            println!("{} {}", p.label(), stored.contract.digest);
+            let api = at.connect(&p).await?;
+            let stored = flow::freeze(&api, &p).await;
+            api.close().await;
+            println!("{} {}", p.label(), stored?.contract.digest);
             Ok(0)
         }
         Command::Run {
@@ -251,23 +260,25 @@ async fn run(command: Command) -> Result<i32> {
         } => {
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
-            let place = at.place()?;
-            let api = place.connect().await?;
+            let api = at.connect(&p).await?;
             let opts = Options {
                 env,
                 source: Source::Auto,
                 echo: !quiet,
                 // Only a store that keeps nothing may freeze for the run.
-                freeze: place.keeps_nothing(),
+                freeze: at.place()?.keeps_nothing(),
             };
-            let report = flow::run(&api, &p, &opts).await?;
-            print(&report, format)
+            let report = flow::run(&api, &p, &opts).await;
+            api.close().await;
+            print(&report?, format)
         }
         Command::Show { at, format, env } => {
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
-            let api = at.place()?.connect().await?;
-            match flow::show(&api, &p, Source::Auto, &env).await? {
+            let api = at.connect(&p).await?;
+            let shown = flow::show(&api, &p, Source::Auto, &env).await;
+            api.close().await;
+            match shown? {
                 Some(report) => print(&report, format),
                 None => {
                     eprintln!(

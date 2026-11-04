@@ -1292,6 +1292,7 @@ dependencies = [
  "toml",
  "tower",
  "trycmd",
+ "url",
 ]
 
 [[package]]
@@ -1370,6 +1371,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

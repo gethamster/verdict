@@ -3,9 +3,11 @@
 //! share one database. Postgres needs DATABASE_URL.
 
 use oss_verdict_store::pg::MIGRATOR;
+use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewVerdict, PgStore, SqliteStore, Store, StoreError, VerdictObligationRow,
+    NewEvidence, NewVerdict, OpenError, PgStore, SqliteStore, Store, StoreError, StoreUrl,
+    VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -320,6 +322,31 @@ async fn verdicts(s: &S) {
             .await,
         "a verdict on another organization's contract",
     );
+
+    // Malformed verdicts are refused whole: nothing is left in their
+    // environment, not even a header without its obligation rows.
+    type Edit = fn(&mut NewVerdict);
+    let bad: [(&str, Edit); 4] = [
+        ("an unknown state", |v| {
+            v.obligations[0].state = "fine".into()
+        }),
+        ("an unknown decision", |v| v.decision = "maybe".into()),
+        ("an accept without a scope", |v| v.accepted_scope = None),
+        ("a reject with a scope", |v| v.decision = "reject".into()),
+    ];
+    for (i, (what, edit)) in bad.into_iter().enumerate() {
+        let env = format!("bad-{i}");
+        let mut v = verdict("v-org", c.id, &env, vec![]);
+        edit(&mut v);
+        conflict(s.insert_verdict(v).await, what);
+        assert_eq!(
+            s.get_verdict(&key("v-org", 1), "sha256:a", &env, "e1")
+                .await
+                .unwrap(),
+            None,
+            "{what} left a record behind"
+        );
+    }
 }
 
 async fn idempotency(s: &S) {
@@ -377,8 +404,65 @@ async fn sqlite_file() -> (tempfile::TempDir, SqliteStore) {
 #[tokio::test]
 async fn sqlite() {
     let (_dir, s) = sqlite_file().await;
-    assert_eq!(s.migration_version().await.unwrap(), Some(1));
     suite(Arc::new(s)).await;
+}
+
+/// Both databases number their schema the same, so a version names one
+/// schema whichever backend holds it.
+#[tokio::test]
+async fn sqlite_and_postgres_share_schema_versions() {
+    let last = |m: &sqlx::migrate::Migrator| m.iter().map(|m| m.version).max();
+    assert_eq!(last(&SQLITE_MIGRATOR), last(&MIGRATOR));
+    let (_dir, s) = sqlite_file().await;
+    assert_eq!(s.migration_version().await.unwrap(), last(&MIGRATOR));
+}
+
+/// A store set up by a newer oss-verdict is refused, not written to.
+#[tokio::test]
+async fn a_newer_schema_is_refused() {
+    let (dir, s) = sqlite_file().await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (9999, 'from the future', 1, x'00', 0)",
+    )
+    .execute(s.pool())
+    .await
+    .unwrap();
+    s.close().await;
+    let path = dir.path().join("verdicts.db");
+    let url = StoreUrl::parse(&format!("sqlite://{}", path.display())).unwrap();
+    match url.open(true).await {
+        Err(OpenError::Refused { reason, .. }) => {
+            assert!(reason.contains("newer oss-verdict"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// A new file held by another process (an exclusive transaction while the
+/// file is set up) is waited for, not reported as unusable.
+#[tokio::test]
+async fn opening_waits_for_a_busy_file() {
+    use sqlx::{Connection, Executor};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("verdicts.db");
+    let mut holder = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    holder.execute("BEGIN EXCLUSIVE").await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        holder.execute("COMMIT").await.unwrap();
+        holder.close().await.unwrap();
+    });
+    let url = StoreUrl::parse(&format!("sqlite://{}", path.display())).unwrap();
+    let opened = url.open(true).await.map(|_| ()).map_err(|e| e.to_string());
+    release.await.unwrap();
+    assert_eq!(opened, Ok(()), "a busy file was not waited for");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

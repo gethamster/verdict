@@ -37,7 +37,7 @@ Advanced:
       --tenant <TENANT>
           The organization the contract belongs to
           
-          [env: OSS_VERDICT_TENANT=]
+          [env: OSS_VERDICT_TENANT]
           [default: local]
 
       --contract <FILE>

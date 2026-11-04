@@ -1,11 +1,11 @@
 # AGENTS.md: oss-verdict
 
-oss-verdict records agent work, checks it against a frozen eval contract, and measures whether it stays done. It reads OpenTelemetry data (GenAI conventions plus `supabuild.*` attributes) and keeps its own state in Postgres. Start with [README.md](README.md) and [docs/how-it-works.md](docs/how-it-works.md).
+oss-verdict records agent work, checks it against a frozen eval contract, and measures whether it stays done. It reads OpenTelemetry data (GenAI conventions plus `supabuild.*` attributes) and keeps its own records in a store you choose: a local SQLite file by default, or Postgres. Start with [README.md](README.md) and [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Stack conventions
 - Rust 2021 in a Cargo workspace; `rust-toolchain.toml` pins the toolchain.
 - axum 0.8 serves HTTP. Errors use the envelope `{"error":{"code","message","request_id"}}`. Logs go through `tracing`.
-- Postgres via sqlx 0.8 holds the service's own tables, in schema `oss_verdict`. Migrations are numbered `crates/oss-verdict-store/migrations/NNNN_name.sql` and append-only: never edit a merged migration.
+- sqlx 0.8 holds the service's own tables: in Postgres in schema `oss_verdict` (`crates/oss-verdict-store/migrations/`), in SQLite in one file (`migrations-sqlite/`). Both folders share version numbers, and migrations are append-only: never edit a merged migration.
 - ClickHouse holds raw OTel only (`otel_traces`, `otel_logs`, written by the OTel Collector ClickHouse exporter). The service only reads it, through `OtelReader`.
 - Writes take `Idempotency-Key`: 202 on the first write, 200 on replay, 409 on a changed body, 503 when the store is down. Response bodies are never stored.
 - All service tables are insert-only.
@@ -33,7 +33,7 @@ scripts/test-rename.sh                                 # rename script on a temp
 - No vector database.
 - The eval contract is written before the work and frozen outside the implementer's write path, so the implementer cannot grade itself.
 - Tracing UIs such as Langfuse may be optional viewers, never dependencies.
-- Postgres for the service's own tables; ClickHouse for raw OTel only.
+- SQLite or Postgres for the service's own records; ClickHouse for raw OTel only.
 
 ## Agent skills
 See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`.

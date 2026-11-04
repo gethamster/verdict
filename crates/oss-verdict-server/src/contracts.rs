@@ -24,11 +24,20 @@ pub struct FreezeResponse {
     pub contract: StoredContract,
 }
 
+/// The largest contract version every store can hold (a Postgres INTEGER).
+pub const MAX_VERSION: u32 = i32::MAX as u32;
+
 pub async fn freeze(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
     Json(req): Json<FreezeRequest>,
 ) -> Result<Json<FreezeResponse>, ApiError> {
+    if !(1..=MAX_VERSION).contains(&req.input.version) {
+        return Err(ApiError::bad_request(
+            format!("version must be from 1 to {MAX_VERSION}"),
+            &rid.0,
+        ));
+    }
     // The digest also validates the obligation set (e.g. duplicate ids), so a
     // malformed contract is a 400, never silently frozen.
     let digest = contract_digest(&req.input)

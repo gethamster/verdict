@@ -20,6 +20,9 @@ pub enum OpenError {
     /// Nothing answered in time. Retrying may work.
     #[error("nothing answers at {0}")]
     Unreachable(String),
+    /// Another process holds the store. Retrying may work.
+    #[error("{0} is busy: another process holds it")]
+    Busy(String),
     /// It answered, but cannot be used as given: fix the URL, the path or
     /// the database.
     #[error("{at}: {reason}")]
@@ -44,7 +47,10 @@ impl StoreUrl {
         }
         if let Some(path) = s.strip_prefix("sqlite://") {
             if path.is_empty() {
-                return Err("`sqlite://` needs a file path, such as sqlite://verdicts.db".into());
+                return Err("`sqlite://` needs a file path".into());
+            }
+            if path.starts_with(":memory:") {
+                return Err("an in-memory SQLite keeps nothing; use `memory`".into());
             }
             return Ok(Self::Sqlite(PathBuf::from(path)));
         }
@@ -59,7 +65,7 @@ impl StoreUrl {
         match self {
             Self::Memory => "memory".into(),
             Self::Sqlite(p) => format!("sqlite://{}", p.display()),
-            Self::Postgres(url) => redact(url),
+            Self::Postgres(url) => redact_url(url),
         }
     }
 
@@ -84,20 +90,20 @@ impl StoreUrl {
         match self {
             Self::Memory => Ok(Arc::new(MemStore::new())),
             Self::Sqlite(path) => {
-                let s = SqliteStore::connect(path).await.map_err(|e| {
+                let s = SqliteStore::open(path).await.map_err(|e| {
                     let busy = e
                         .as_database_error()
                         .and_then(|db| db.code())
                         .and_then(|c| c.parse::<i64>().ok())
                         .is_some_and(|c| matches!(c & 0xff, 5 | 6));
                     if busy || matches!(e, sqlx::Error::PoolTimedOut) {
-                        OpenError::Unreachable(format!("{at} (another process holds it)"))
+                        OpenError::Busy(at.clone())
                     } else {
                         refused(&format!("the file cannot be used ({})", reason(&e)))
                     }
                 })?;
                 if migrate {
-                    s.migrate_raw().await.map_err(schema)?;
+                    s.migrate().await.map_err(schema)?;
                 }
                 Ok(Arc::new(s))
             }
@@ -146,23 +152,28 @@ fn reason(e: &sqlx::Error) -> String {
     }
 }
 
-/// Drop the password from `scheme://user:password@host/...`.
-fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.into();
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return url.into();
-    };
-    let user = userinfo.split(':').next().unwrap_or_default();
-    // Query parameters can carry a password too.
-    let tail = match tail.split_once('?') {
-        Some((path, _)) => format!("{path}?…"),
-        None => tail.to_owned(),
-    };
-    format!("{scheme}://{user}@{host}{tail}")
+/// A URL safe to print: no password, query or fragment, which can all carry
+/// secrets. A URL that does not parse shows only its scheme.
+pub fn redact_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => match url.split_once("://") {
+            Some((scheme, _))
+                if !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+            {
+                format!("{scheme}://…")
+            }
+            _ => "the given URL".into(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -183,18 +194,35 @@ mod tests {
         for pg in ["postgres://u:p@h/db", "postgresql://h/db"] {
             assert!(matches!(StoreUrl::parse(pg), Ok(StoreUrl::Postgres(_))));
         }
-        for bad in ["", "sqlite://", "mysql://h/db", "/tmp/v.db", "sqlite:v.db"] {
+        for bad in [
+            "",
+            "sqlite://",
+            "sqlite://:memory:",
+            "mysql://h/db",
+            "/tmp/v.db",
+            "sqlite:v.db",
+        ] {
             assert!(StoreUrl::parse(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
     fn printing_never_shows_a_password() {
-        let shown = StoreUrl::parse("postgres://app:s3cret@db.local:5432/app?password=s3cret")
-            .unwrap()
-            .redacted();
-        assert_eq!(shown, "postgres://app@db.local:5432/app?…");
-        assert!(!shown.contains("s3cret"));
-        assert_eq!(redact("postgres://db.local/app"), "postgres://db.local/app");
+        for (url, shown) in [
+            (
+                "postgres://app:s3cret@db.local:5432/app?password=s3cret",
+                "postgres://app@db.local:5432/app",
+            ),
+            ("postgres://app:sec/ret@db.local/app", "postgres://…"),
+            (
+                "postgresql:///app?host=/tmp&password=s3cret",
+                "postgresql:///app",
+            ),
+            ("http://user:s3cret@host:8080/", "http://user@host:8080/"),
+            ("postgres://db.local/app#s3cret", "postgres://db.local/app"),
+            ("not a url s3cret", "the given URL"),
+        ] {
+            assert_eq!(redact_url(url), shown, "{url}");
+        }
     }
 }

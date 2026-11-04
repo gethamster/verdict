@@ -247,6 +247,25 @@ impl Store for MemStore {
                 "a verdict must name the environment it was judged in".into(),
             ));
         }
+        // The rules the databases enforce with CHECK constraints.
+        let decisions = [
+            "accept",
+            "reject",
+            "gather_evidence",
+            "needs_clarification",
+            "blocked",
+        ];
+        let states = ["supported", "contradicted", "unknown", "inconclusive"];
+        if !decisions.contains(&v.decision.as_str())
+            || v.obligations
+                .iter()
+                .any(|o| !states.contains(&o.state.as_str()))
+            || (v.decision == "accept") != v.accepted_scope.is_some()
+        {
+            return Err(StoreError::Conflict(
+                "a verdict needs a known decision and states, and a scope exactly on accept".into(),
+            ));
+        }
         let mut all = self.verdicts.lock().expect("lock");
         if all.iter().any(|s| {
             s.verdict.contract_id == v.contract_id

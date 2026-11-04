@@ -64,7 +64,7 @@ async fn server_opens_any_store() {
     .unwrap();
     assert_eq!(health["store"], "up");
     assert_eq!(
-        health["migration_version"], 1,
+        health["migration_version"], 10,
         "migrations were applied on start"
     );
 
@@ -95,13 +95,24 @@ async fn server_opens_any_store() {
         .unwrap();
     assert_eq!(got.status(), 200, "the contract did not survive a restart");
 
-    // A store that keeps nothing, or an unknown one, is refused.
-    for bad in ["memory", "mysql://h/db"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_oss-verdict-server"))
+    // A store that keeps nothing, or an unknown one, is refused at once, in
+    // words, without printing the URL's password.
+    for bad in ["memory", "mysql://app:s3cret@h/db"] {
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict-server"))
             .env("DATABASE_URL", bad)
             .env("OSS_VERDICT_ADDR", format!("127.0.0.1:{}", free_port()))
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap_or_else(|_| panic!("the server started on {bad}"))
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{bad} was accepted");
+        assert!(err.contains("a store that keeps records"), "{bad}: {err}");
+        assert!(!err.contains("s3cret"), "{bad}: {err}");
     }
 }

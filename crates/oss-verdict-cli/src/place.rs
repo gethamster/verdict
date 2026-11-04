@@ -11,8 +11,8 @@
 
 use crate::api::Api;
 use crate::{Error, Result};
-use oss_verdict_store::{OpenError, StoreUrl};
-use std::path::PathBuf;
+use oss_verdict_store::{redact_url, OpenError, StoreUrl};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -33,29 +33,65 @@ impl Place {
             (Some(_), Some(_)) => Err(Error::Usage(
                 "use either --store or --server, not both".into(),
             )),
-            (Some(store), None) => Self::store(&store),
-            (None, Some(server)) => Ok(Self::Server(server)),
+            (Some(store), None) => Self::store(&store, "--store"),
+            (None, Some(server)) => Self::server(&server, "--server"),
             (None, None) => match (env("OSS_VERDICT_STORE"), env("OSS_VERDICT_SERVER")) {
                 (Some(_), Some(_)) => Err(Error::Usage(
                     "$OSS_VERDICT_STORE and $OSS_VERDICT_SERVER are both set; unset one".into(),
                 )),
-                (Some(store), None) => Self::store(&store),
-                (None, Some(server)) => Ok(Self::Server(server)),
+                (Some(store), None) => Self::store(&store, "$OSS_VERDICT_STORE"),
+                (None, Some(server)) => Self::server(&server, "$OSS_VERDICT_SERVER"),
                 (None, None) => Ok(Self::Local(StoreUrl::Sqlite(default_store_path()?))),
             },
         }
     }
 
-    fn store(url: &str) -> Result<Self> {
-        StoreUrl::parse(url)
-            .map(Self::Local)
-            .map_err(|e| Error::Usage(format!("--store: {e}")))
+    fn store(url: &str, from: &str) -> Result<Self> {
+        match StoreUrl::parse(&expand_home(url)) {
+            Ok(url) => Ok(Self::Local(url)),
+            Err(e) => Err(Error::Usage(format!("{from}: {e}"))),
+        }
+    }
+
+    /// A service is an http(s) URL with a host; anything else is a mistake to
+    /// fix, not a service to retry.
+    fn server(url: &str, from: &str) -> Result<Self> {
+        let ok = url::Url::parse(url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+        if !ok {
+            return Err(Error::Usage(format!(
+                "{from} takes the service's http(s)://HOST[:PORT], not {}; to keep records in \
+                 a database, use --store",
+                redact_url(url)
+            )));
+        }
+        Ok(Self::Server(url.to_owned()))
     }
 
     /// Whether nothing outlives this process, so a run may freeze its own
     /// contract.
     pub fn keeps_nothing(&self) -> bool {
         *self == Self::Local(StoreUrl::Memory)
+    }
+
+    /// Refuse a store whose file would sit among the files being judged: it
+    /// would change them on every write.
+    pub fn check_outside(&self, judged: &Path) -> Result<()> {
+        let Self::Local(StoreUrl::Sqlite(path)) = self else {
+            return Ok(());
+        };
+        let (Some(file), Ok(root)) = (absolute(path), judged.canonicalize()) else {
+            return Ok(());
+        };
+        if file.starts_with(&root) {
+            return Err(Error::Usage(format!(
+                "the store {} is inside the files being judged ({}), so every write would \
+                 change them. Keep it outside: leave --store unset, or {FIX}.",
+                file.display(),
+                root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Connect: open the local store (creating a SQLite file and its folder
@@ -72,15 +108,18 @@ impl Place {
                     Error::Usage(format!(
                         "cannot keep records in {}: {}. Fix it, or {FIX}.",
                         dir.display(),
-                        e.kind()
+                        in_words(&e)
                     ))
                 })?;
             }
         }
         match url.open(true).await {
-            Ok(store) => Ok(Api::local(store)),
+            Ok(store) => Ok(Api::local(store, &url.redacted())),
             Err(OpenError::Unreachable(at)) => Err(Error::StoreUnreachable(format!(
                 "nothing answers at {at}. Start it, or {FIX}."
+            ))),
+            Err(OpenError::Busy(at)) => Err(Error::StoreUnreachable(format!(
+                "{at} is busy: another process holds it. Retry, or {FIX}."
             ))),
             Err(OpenError::Refused { at, reason }) => Err(Error::Usage(format!(
                 "cannot use the store {at}: {reason}. Fix it, or {FIX}."
@@ -102,7 +141,7 @@ pub fn default_store_path() -> Result<PathBuf> {
     };
     let missing = |what: &str| {
         Error::Usage(format!(
-            "cannot find {what} to keep records in; {FIX} (for example sqlite://verdicts.db)"
+            "cannot find {what} to keep records in; {FIX}, with a path outside the project"
         ))
     };
     let base = if cfg!(windows) {
@@ -122,8 +161,41 @@ pub fn default_store_path() -> Result<PathBuf> {
     Ok(base.join("oss-verdict").join("verdicts.db"))
 }
 
+/// `sqlite://~/x` means a path under the home directory, as in a shell.
+fn expand_home(url: &str) -> String {
+    match (url.strip_prefix("sqlite://~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if !home.is_empty() => format!("sqlite://{home}/{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// `path` made absolute, resolving links in the part of it that exists.
+fn absolute(path: &Path) -> Option<PathBuf> {
+    let full = std::env::current_dir().ok()?.join(path);
+    let mut existing = full.as_path();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+    let mut out = existing.canonicalize().ok()?;
+    out.extend(rest.into_iter().rev());
+    Some(out)
+}
+
+/// An I/O failure in words.
+fn in_words(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        AlreadyExists | NotADirectory => "a file is in the way of the folder".into(),
+        PermissionDenied => "permission denied".into(),
+        ReadOnlyFilesystem => "the file system is read-only".into(),
+        kind => kind.to_string(),
+    }
+}
+
 /// Create `dir` and its parents. Folders this creates are private to the user.
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

@@ -233,6 +233,29 @@ async fn errors_name_the_fix() {
         &["sqlite://PATH", "postgres://", "memory"],
         "unknown store",
     );
+    let r = run(&[], &[("OSS_VERDICT_STORE", "mysql://h/db")]).await;
+    one_line_fix(
+        &r,
+        3,
+        &["$OSS_VERDICT_STORE", "sqlite://PATH"],
+        "unknown store from the environment",
+    );
+
+    // A --server that is not an http(s) URL is a mistake to fix (3), never a
+    // service to retry (4), and its password is never shown.
+    for bad in [
+        "not-a-url",
+        "postgres://app:s3cret@127.0.0.1:5432/app",
+        "http://",
+    ] {
+        let r = run(&["--server", bad], &[]).await;
+        one_line_fix(&r, 3, &["--server", "http(s)://HOST", "--store"], bad);
+        assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
+    }
+    let with_password = closed.replace("http://", "http://app:s3cret@");
+    let r = run(&["--server", &with_password], &[]).await;
+    one_line_fix(&r, 4, &["--server"], "a service URL with a password");
+    assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
     let r = run(&[], &[]).await;
     one_line_fix(
         &r,
@@ -892,4 +915,72 @@ async fn readme_quickstart_runs_verbatim() {
         "the quickstart did not end with ACCEPT:\n{}",
         r.stdout
     );
+}
+
+#[tokio::test]
+async fn freeze_waits_for_an_identical_request_in_flight() {
+    // The first three tries find the same request still in flight elsewhere
+    // (another process freezing the same contract); then it lands.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TRIES: AtomicUsize = AtomicUsize::new(0);
+    let app = mem_app().layer(from_fn(|req: Request, next: Next| async move {
+        if req.method() == Method::POST
+            && req.uri().path() == "/v1/contracts"
+            && TRIES.fetch_add(1, Ordering::SeqCst) < 3
+        {
+            return conflict("idempotency_in_progress");
+        }
+        next.run(req).await
+    }));
+    let url = serve(app).await;
+    let dir = project_dir("in-flight", "true");
+    let r = cli(&["freeze", "--server", &url], Some(&dir)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(TRIES.load(Ordering::SeqCst) >= 4, "it never waited");
+}
+
+#[tokio::test]
+async fn files_the_checks_change_are_named_with_the_fix() {
+    for (tag, run, says) in [
+        (
+            "creates",
+            "touch made.txt",
+            &["made.txt (created)", "Commit the new files"][..],
+        ),
+        (
+            "deletes",
+            "rm kept.txt",
+            &["kept.txt (deleted)", "Keep check output out"][..],
+        ),
+    ] {
+        let dir = project_dir(tag, run);
+        std::fs::write(dir.join("kept.txt"), "x").unwrap();
+        git_repo(&dir);
+        let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+        one_line_fix(&r, 3, says, tag);
+        assert!(r.stderr.contains("Nothing was recorded"), "{}", r.stderr);
+    }
+}
+
+#[tokio::test]
+async fn a_store_among_the_judged_files_is_refused() {
+    // In the project itself, and at the top of the git work tree when the
+    // project is a folder inside it.
+    let top = temp("inside");
+    let sub = top.join("sub");
+    std::fs::create_dir_all(sub.join(".oss-verdict")).unwrap();
+    std::fs::write(sub.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&top);
+    for store in [
+        format!("sqlite://{}", sub.join("verdicts.db").display()),
+        format!("sqlite://{}", top.join("v/verdicts.db").display()),
+    ] {
+        let r = cli(&["freeze", "--store", &store], Some(&sub)).await;
+        one_line_fix(&r, 3, &["inside the files being judged", "--store"], &store);
+        assert_eq!(
+            git(&top, &["status", "--porcelain", "--ignored"]),
+            "",
+            "{store}"
+        );
+    }
 }

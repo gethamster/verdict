@@ -1,6 +1,7 @@
 -- oss-verdict's tables for SQLite: the same records, keys and rules as the
--- Postgres migrations, in one file because SQLite support starts here. Every
--- later schema change is a new numbered file here and in ../migrations.
+-- Postgres migrations 0001-0010, in one file numbered 0010 so both backends
+-- report the same schema version. Every later change is a new file with the
+-- same number here and in ../migrations.
 --
 -- SQLite has no JSON or array types: JSON values are TEXT checked with
 -- json_valid, and lists are JSON arrays. Timestamps are RFC 3339 TEXT written

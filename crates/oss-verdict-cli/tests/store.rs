@@ -218,3 +218,61 @@ async fn concurrent_runs_share_one_file() {
     }
     assert_ne!(id(&c), id(&d));
 }
+
+#[tokio::test]
+async fn the_store_file_is_complete_on_its_own() {
+    // After the commands finish, the database file alone holds every record:
+    // a copy without its -wal and -shm files still shows the verdict.
+    let (home, dir, kept) = (
+        temp("whole-home"),
+        project("whole", "0"),
+        temp("whole-file"),
+    );
+    let store = format!("sqlite://{}", kept.join("verdicts.db").display());
+    for args in [vec!["freeze"], vec!["run", "--quiet"]] {
+        let r = ov(&[&args[..], &["--store", &store]].concat(), &dir, &home).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let copy = temp("whole-copy");
+    std::fs::copy(kept.join("verdicts.db"), copy.join("verdicts.db")).unwrap();
+    let copied = format!("sqlite://{}", copy.join("verdicts.db").display());
+    let show = ov(&["show", "--store", &copied], &dir, &home).await;
+    assert_eq!(
+        show.code, 0,
+        "the file alone lacks the verdict: {}",
+        show.stderr
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_data_folder_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, dir) = (temp("private-home"), project("private", "0"));
+    let r = ov(&["freeze"], &dir, &home).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let folder = default_db(&home).parent().unwrap().to_owned();
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "{}", folder.display());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdg_data_home_is_honored_when_absolute() {
+    let (home, dir, xdg) = (temp("xdg-home"), project("xdg", "0"), temp("xdg-data"));
+    let freeze = |xdg_value: String| {
+        let mut c = bin();
+        c.args(["freeze"])
+            .arg(&*dir)
+            .env("HOME", &*home)
+            .env("XDG_DATA_HOME", xdg_value);
+        ran(c)
+    };
+    let r = freeze(xdg.display().to_string()).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(xdg.join("oss-verdict/verdicts.db").is_file());
+    // A relative XDG_DATA_HOME is ignored, as the spec says.
+    let r = freeze("relative/data".into()).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(home.join(".local/share/oss-verdict/verdicts.db").is_file());
+}

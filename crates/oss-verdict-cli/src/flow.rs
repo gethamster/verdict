@@ -144,9 +144,11 @@ async fn frozen(api: &Api, p: &Project, opts: &Options) -> Result<(StoredContrac
     }
     let (stored, raw) = get_contract(api, p).await?.ok_or_else(|| {
         Error::Usage(format!(
-            "{} is not frozen. Freeze it before the work with `oss-verdict freeze`, so the \
-             files are judged against a contract written beforehand.",
-            p.label()
+            "{} is not frozen in {}. Freeze it before the work with `oss-verdict freeze` (with \
+             the same --store or --server), so the files are judged against a contract \
+             written beforehand.",
+            p.label(),
+            api.label()
         ))
     })?;
     if !p.matches(&stored)? {

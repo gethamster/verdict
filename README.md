@@ -45,7 +45,7 @@ oss-verdict show      # the verdict again, any time
 ```
 <!-- /quickstart -->
 
-**Where records are kept.** By default in one SQLite file in your user data folder (`~/Library/Application Support/oss-verdict` on macOS, `~/.local/share/oss-verdict` on Linux); nothing is written into the project. `--store` (or `$OSS_VERDICT_STORE`) picks another: `sqlite://PATH`, `postgres://…` (tables in the `oss_verdict` schema, so a project's existing database can host them) or `memory` (keep nothing). `--server` (or `$OSS_VERDICT_SERVER`) uses a running `oss-verdict-server` instead. `$DATABASE_URL` is never read. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
+**Where records are kept.** By default in one SQLite file, `verdicts.db`, in your user data folder (`~/Library/Application Support/oss-verdict` on macOS, `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux); nothing is written into the project, and a store inside the judged files is refused. `--store` (or `$OSS_VERDICT_STORE`) picks another: `sqlite://PATH`, `postgres://…` (tables in the `oss_verdict` schema, so a project's existing database can host them) or `memory` (keep nothing). `--server` (or `$OSS_VERDICT_SERVER`) uses a running `oss-verdict-server` instead. `$DATABASE_URL` is never read. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 
 `run` never freezes a contract, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it.
 

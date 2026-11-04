@@ -120,9 +120,10 @@ pub fn index_bytes(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join(".git/index")).unwrap()
 }
 
-/// A home directory that cannot exist, so a test that does not choose a
-/// store fails loudly instead of writing to the real one.
-pub const NO_HOME: &str = "/nonexistent/oss-verdict-test-home";
+/// A home directory that cannot exist for any user, root included (its parent
+/// is a device file), so a test that does not choose a store fails loudly
+/// instead of writing to a real one.
+pub const NO_HOME: &str = "/dev/null/oss-verdict-test-home";
 
 /// The CLI binary, with no store, service, home or git location inherited.
 pub fn bin() -> tokio::process::Command {

@@ -248,6 +248,17 @@ fn wrap(body: &Value) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
+/// The folder whose files make up the artifact: the top of the git work tree
+/// holding `dir`, or `dir` itself.
+pub fn root(dir: &Path) -> PathBuf {
+    if in_work_tree(dir) {
+        if let Ok(top) = git_out(dir, &["rev-parse", "--show-toplevel"], None) {
+            return PathBuf::from(top);
+        }
+    }
+    dir.to_owned()
+}
+
 /// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has `.git`.
 fn in_work_tree(dir: &Path) -> bool {
     std::env::var_os("GIT_DIR").is_some()

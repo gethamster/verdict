@@ -21,11 +21,15 @@ use tower::ServiceExt;
 pub struct Api(Transport);
 
 /// How long a write waits for an identical request in flight elsewhere.
-const IN_FLIGHT_WAIT: Duration = Duration::from_secs(10);
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
 enum Transport {
-    /// The service's router over an in-memory store, called in this process.
-    Memory(axum::Router),
+    /// The service's router over a store opened in this process.
+    Memory {
+        app: axum::Router,
+        store: Arc<dyn oss_verdict_store::Store>,
+        label: String,
+    },
     /// A running service.
     Remote { http: reqwest::Client, base: String },
 }
@@ -58,13 +62,32 @@ impl Written {
 impl Api {
     /// In memory: nothing is kept after the process exits.
     pub fn memory() -> Self {
-        Self::local(Arc::new(MemStore::new()))
+        Self::local(Arc::new(MemStore::new()), "memory")
     }
 
     /// The service's own router over `store`, called in this process: the
     /// same rules as a running service, with no network in between.
-    pub fn local(store: Arc<dyn oss_verdict_store::Store>) -> Self {
-        Self(Transport::Memory(oss_verdict_server::app(store)))
+    pub fn local(store: Arc<dyn oss_verdict_store::Store>, label: &str) -> Self {
+        Self(Transport::Memory {
+            app: oss_verdict_server::app(store.clone()),
+            store,
+            label: label.to_owned(),
+        })
+    }
+
+    /// Where the records are, safe to print.
+    pub fn label(&self) -> String {
+        match &self.0 {
+            Transport::Memory { label, .. } => label.clone(),
+            Transport::Remote { base, .. } => oss_verdict_store::redact_url(base),
+        }
+    }
+
+    /// Release a local store, so its file is complete on its own.
+    pub async fn close(&self) {
+        if let Transport::Memory { store, .. } = &self.0 {
+            store.close().await;
+        }
     }
 
     /// A running service at `base`. Requests time out, and redirects are
@@ -130,7 +153,7 @@ impl Api {
     async fn send(&self, method: Method, path: &str, body: Option<String>) -> Result<Reply> {
         let key = body.as_deref().map(|b| idempotency_key(path, b));
         match &self.0 {
-            Transport::Memory(app) => {
+            Transport::Memory { app, .. } => {
                 let mut req = Request::builder().method(method).uri(path);
                 if let Some(k) = &key {
                     req = req
@@ -167,10 +190,11 @@ impl Api {
                         .body(b);
                 }
                 let unavailable = |e: reqwest::Error| {
+                    let shown = oss_verdict_store::redact_url(base);
                     if e.is_connect() {
-                        Error::NoService(base.clone())
+                        Error::NoService(shown)
                     } else {
-                        Error::Unavailable(format!("{base}: {}", cause(&e)))
+                        Error::Unavailable(format!("{shown}: {}", cause(&e)))
                     }
                 };
                 let res = req.send().await.map_err(unavailable)?;
@@ -224,6 +248,9 @@ impl Reply {
 
     fn fail(&self, what: &'static str) -> Error {
         // The service, or a proxy in front of it, cannot serve right now.
+        if self.status == 503 && self.code().as_deref() == Some("store_unavailable") {
+            return Error::Unavailable(format!("{what}: the store is busy or down; retry shortly"));
+        }
         if matches!(self.status, 502..=504) {
             return Error::Unavailable(format!(
                 "{what}: HTTP {} ({}); retry shortly",
