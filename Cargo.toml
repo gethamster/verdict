@@ -32,3 +32,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 proptest = "1"
+oss-verdict-cli = { path = "crates/oss-verdict-cli" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
