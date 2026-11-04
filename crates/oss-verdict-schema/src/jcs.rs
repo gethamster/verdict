@@ -78,57 +78,11 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
-/// Serialize a value per RFC 8785.
+/// The RFC 8785 canonical form of `v`: object keys sorted by UTF-16 code
+/// units, numbers printed as ECMAScript prints IEEE-754 doubles, no
+/// whitespace. Delegates to `serde_json_canonicalizer`.
 pub fn canonicalize(v: &Value) -> Result<String, JcsError> {
-    let mut out = String::new();
-    write(v, &mut out)?;
-    Ok(out)
-}
-
-fn write(v: &Value, out: &mut String) -> Result<(), JcsError> {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            // JCS numbers are IEEE-754 doubles printed as ECMAScript does.
-            let f = n.as_f64().ok_or(JcsError::NonFinite)?;
-            if !f.is_finite() {
-                return Err(JcsError::NonFinite);
-            }
-            if f == 0.0 {
-                out.push('0');
-            } else {
-                out.push_str(ryu_js::Buffer::new().format_finite(f));
-            }
-        }
-        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string serializes")),
-        Value::Array(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write(x, out)?;
-            }
-            out.push(']');
-        }
-        Value::Object(m) => {
-            // Sort by UTF-16 code units (RFC 8785 §3.2.3).
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).expect("string serializes"));
-                out.push(':');
-                write(&m[*k], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
+    serde_json_canonicalizer::to_string(v).map_err(|_| JcsError::NonFinite)
 }
 
 #[cfg(test)]
