@@ -1,14 +1,20 @@
 # How it works
 
 ```
-agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)
-                                                      |
-                                    read-only reader  v
-oss-verdict server <--> Postgres (contracts, attempts, artifacts, evidence,
-                                  verdicts, deduplicated trace facts)
+freeze ──▶ contract (obligations + checks, digest fixed)
+             │
+the work ──▶ files ──▶ artifact digest
+             │
+run ───────▶ attempt ──▶ evidence (one per obligation) ──▶ verdict
+                                                    accept · reject · gather_evidence
 ```
 
-ClickHouse holds raw OTel data and oss-verdict only reads it. Everything oss-verdict decides lives in its own Postgres schema, `oss_verdict`, where every table is insert-only.
+1. A **contract** is frozen before the work. It lists **obligations**: claims the finished work must make true, each with a falsifier and a check.
+2. After the work, an **attempt** records one try. The files are identified by an **artifact** digest.
+3. Each check's result is attached as **evidence** about one obligation and that artifact.
+4. The **verdict** gives every obligation a state and makes one decision from the mandatory ones.
+
+Every record is insert-only, in whichever [store](cli.md#where-records-are-kept) you choose: SQLite by default, Postgres, or memory. The rules below are the same on every store.
 
 ## Contracts and obligations
 
@@ -52,7 +58,31 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 
 `GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first: `limit` (1 to 1000, default 100) per page, and `before=<id>`, the smallest id of the previous page, for the next one. Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list; an unknown parameter is a 400.
 
-## Trace deduplication
+## Outcomes (coming)
+
+Accepted work can still come back as a revert, a reopened ticket or a follow-up fix. Each return is a **boomerang**: corrective work on an accepted delivery, because something it was obliged to do was missed.
+
+- **Boomerang Rate:** accepted items with at least one boomerang, divided by accepted items, over the latest 50 items whose observation window has closed. Items still inside their window show as pending.
+- **Durable delivery rate:** 1 − Boomerang Rate.
+
+## Compared with trace and eval tools
+
+Trace tools show what happened in a run, and eval tools score an output. oss-verdict ties each verdict to one artifact, allows `unknown` as an answer, and will count later boomerangs against the delivery.
+
+## Traces
+
+oss-verdict reads standard OpenTelemetry spans and uses the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/) for model and tool calls ([the attributes it reads](attributes.md)). If you already send GenAI spans to a tracing tool, an OTel Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
+
+```
+agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)
+                                                      |
+                                    read-only reader  v
+oss-verdict server <--> Postgres (deduplicated trace facts)
+```
+
+ClickHouse holds the raw OTel data, and oss-verdict only reads it.
+
+### Deduplication
 
 The OTel Collector delivers at least once, so ClickHouse can hold the same span more than once. oss-verdict turns that into one fact per span:
 

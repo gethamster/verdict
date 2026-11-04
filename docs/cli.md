@@ -1,0 +1,106 @@
+# The `oss-verdict` command
+
+| Command | Does |
+|---|---|
+| `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
+| `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
+| `oss-verdict freeze` | Freezes the contract, before the work. |
+| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
+| `oss-verdict show` | Prints the verdict for the current files again. |
+| `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
+| `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
+
+`-h` shows the common options; `--help` also shows the advanced ones.
+
+## The contract file
+
+`.oss-verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
+
+```toml
+project = "my-project"
+thread = "main"
+version = 1                      # bump, then freeze again, to change anything below
+
+[[check]]
+id = "tests"
+run = "cargo test"
+expect = "test result: ok"       # text a pass must print, matched as plain text
+# timeout_secs = 600             # the default
+
+[[obligation]]
+id = "tests-pass"
+claim = "The test suite passes."
+falsifier = "any test fails"
+check = "tests"                  # the id of a [[check]]; obligations may share one
+# mandatory = true               # the default; optional obligations never block a verdict
+```
+
+- **At the top:** `author` (who wrote the obligations, default `unspecified`) and `decision_refs` are optional.
+- **On an obligation**, all optional:
+  - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision).
+  - `kind` and `origin`: a known name or your own, such as `security` or `review_finding` ([the rules](how-it-works.md#contracts-and-obligations)).
+  - `acceptance_rule`, `applicability`, `scope`, `limitations` and `required_coverage` ([field reference](verdict-predicate-v1.md#contract)).
+- At least one obligation must be mandatory. Unknown fields are refused.
+- Defaults never change, so the same file always freezes to the same contract.
+- `init` picks the project's test command (`cargo test`, `go test ./...`, `pytest` or `npm test`). `cargo test` and `go test` pass when a project has no tests, so for Rust and Go it adds a second check, listing the tests without running them, that requires at least one test. For any other project it writes a check that fails until you set it.
+
+## Freezing
+
+`freeze` stores the contract and its digest. From then on it never changes: to change any check or obligation, bump `version` and freeze again. `run` never freezes, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it. A contract file edited without a version bump is refused.
+
+## Checks
+
+- A check runs as `sh -c <run>` in the project directory, in a session of its own.
+- **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
+- A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
+- **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
+- Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
+- When a check's shell exits, its process group is killed.
+- Checks must not write into the files they judge. If they do, the run stops with exit 3 and names what changed: commit lock files and git-ignore build output.
+
+## The artifact
+
+The verdict judges the project's files, identified by a digest:
+
+- **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
+- A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
+- Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
+- **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
+
+[How to recompute either digest](verdict-predicate-v1.md#artifact-digest).
+
+## Environments
+
+A verdict is for one contract, one set of files and one environment. Once files have a verdict in this environment, `run` shows it and runs nothing, even after a flaky failure: change the files or bump `version` to be judged again. In another environment the same files are judged again and get their own verdict.
+
+The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`). If two runs race and the verdict did not weigh this run's own evidence, the run exits 2 and says why.
+
+## Where records are kept
+
+| Store | How to choose it |
+|---|---|
+| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux |
+| Another SQLite file | `--store sqlite://PATH` |
+| A Postgres database | `--store postgres://…`. Tables live in the `oss_verdict` schema, so a project's existing database can host them |
+| Nothing kept | `--store memory` |
+| A running [`oss-verdict-server`](server.md) | `--server URL` |
+
+- Nothing is written into the project, and a store inside the judged files is refused.
+- `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`.
+- `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
+- The command never reads `$DATABASE_URL`, which usually belongs to your application.
+- Errors name what failed and how to fix it, never a password.
+
+## Output and exit codes
+
+`--format markdown` (the default) is for people, terminals and GitHub. `--format json` prints the stored record. `--format in-toto` prints an [in-toto Statement v1](verdict-predicate-v1.md) about the judged files, ready to be signed.
+
+`run` and `show` exit with:
+
+| Code | Means | What to do |
+|---|---|---|
+| 0 | accept | Done. |
+| 1 | reject | Fix the work and run again. |
+| 2 | undecided: more evidence needed, no verdict yet (`show`), or another run settled it first | Read the output; run again to read a settled verdict. |
+| 3 | error, including invalid arguments; nothing was recorded | Fix the cause and run again. |
+| 4 | the store or service is unavailable | Retry. |
