@@ -1,4 +1,5 @@
-//! `/v1/verdicts` — issue a Verdict (evaluator role) and read one back. A
+//! `/v1/verdicts` — issue a Verdict (evaluator role), read one back, and list
+//! the verdicts that weighed a decision. A
 //! verdict judges one artifact in one environment, and is read back by both. The
 //! server computes each obligation's state from the admissible Evidence via the
 //! frozen schema rules, sets the decision via the gate, and persists the header
@@ -6,7 +7,7 @@
 
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Extension, Json,
 };
 use oss_verdict_schema::obligation::Obligation;
@@ -226,4 +227,84 @@ pub async fn get(
         Some(v) => Ok(Json(v)),
         None => Err(ApiError::not_found("verdict not found", &rid.0)),
     }
+}
+
+/// Query for `GET /v1/verdicts`. Taken as plain strings so every problem is
+/// reported as this service's own 400.
+#[derive(Debug, Deserialize)]
+pub struct DecisionQuery {
+    pub tenant: Option<String>,
+    pub decision_ref: Option<String>,
+    pub limit: Option<String>,
+}
+
+/// Default and largest page for a decision lookup.
+const DEFAULT_LIMIT: u32 = 100;
+const MAX_LIMIT: u32 = 1000;
+
+/// One verdict that weighed a decision: the record exactly as stored, and
+/// the ids of its contract's obligations that cite the decision.
+#[derive(Debug, Serialize)]
+pub struct DecisionVerdict {
+    pub obligation_ids: Vec<String>,
+    pub verdict: StoredVerdict,
+}
+
+/// `GET /v1/verdicts?tenant=T&decision_ref=D[&limit=N]`: the verdicts in
+/// organization T whose contract has an obligation citing D, newest first.
+pub async fn by_decision(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    query: Result<Query<DecisionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Vec<DecisionVerdict>>, ApiError> {
+    let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    let Query(q) = query.map_err(|e| bad(&e.body_text()))?;
+    let required = |v: Option<String>, name: &str| {
+        v.filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| bad(&format!("`{name}` is required")))
+    };
+    let tenant = required(q.tenant, "tenant")?;
+    let decision_ref = required(q.decision_ref, "decision_ref")?;
+    let limit = match q.limit {
+        None => DEFAULT_LIMIT,
+        Some(l) => l
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=MAX_LIMIT).contains(n))
+            .ok_or_else(|| {
+                bad(&format!(
+                    "`limit` must be a whole number from 1 to {MAX_LIMIT}"
+                ))
+            })?,
+    };
+    let verdicts = st
+        .store
+        .verdicts_for_decision(&tenant, &decision_ref, limit)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    // Each contract is read once, however many of its verdicts are listed.
+    let mut cited: std::collections::HashMap<i64, Vec<String>> = Default::default();
+    let mut out = Vec::with_capacity(verdicts.len());
+    for verdict in verdicts {
+        let id = verdict.verdict.contract_id;
+        let obligation_ids = match cited.get(&id) {
+            Some(ids) => ids.clone(),
+            None => {
+                let ids = st
+                    .store
+                    .get_contract_by_id(&tenant, id)
+                    .await
+                    .map_err(|e| ApiError::from_store(e, &rid.0))?
+                    .ok_or_else(|| ApiError::corrupt("verdict", "its contract is missing", &rid.0))?
+                    .obligations_citing(&decision_ref);
+                cited.insert(id, ids.clone());
+                ids
+            }
+        };
+        out.push(DecisionVerdict {
+            obligation_ids,
+            verdict,
+        });
+    }
+    Ok(Json(out))
 }

@@ -93,6 +93,10 @@ pub struct ObligationSpec {
     /// How much evidence counts as enough, in words.
     #[serde(default = "default_coverage")]
     pub required_coverage: String,
+    /// The decision this obligation enforces (a decision-log id, an ADR path,
+    /// an issue URL). Verdicts can be looked up by it.
+    #[serde(default)]
+    pub decision_ref: Option<String>,
 }
 
 fn default_author() -> String {
@@ -182,6 +186,15 @@ impl ContractFile {
                     o.id, o.check
                 ));
             }
+            if o.decision_ref
+                .as_deref()
+                .is_some_and(|d| d.trim().is_empty())
+            {
+                return Err(format!(
+                    "obligation `{}`: `decision_ref` must not be empty; leave it out instead",
+                    o.id
+                ));
+            }
         }
         if !self.obligations.iter().any(|o| o.mandatory) {
             return Err("at least one obligation must be mandatory".into());
@@ -208,6 +221,7 @@ impl ContractFile {
                 falsifier: o.falsifier.clone(),
                 limitations: o.limitations.clone(),
                 origin: o.origin,
+                decision_ref: o.decision_ref.clone(),
             })
             .collect()
     }

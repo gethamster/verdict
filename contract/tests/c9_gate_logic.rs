@@ -47,6 +47,7 @@ fn obl() -> Obligation {
         falsifier: "f".into(),
         limitations: "l".into(),
         origin: ObligationOrigin::ExplicitUserRequirement,
+        decision_ref: None,
     }
 }
 

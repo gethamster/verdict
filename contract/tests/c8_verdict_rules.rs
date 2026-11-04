@@ -24,6 +24,7 @@ fn obl(min_confidence: Option<f64>) -> Obligation {
         falsifier: "f".into(),
         limitations: "l".into(),
         origin: ObligationOrigin::ExplicitUserRequirement,
+        decision_ref: None,
     }
 }
 

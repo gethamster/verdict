@@ -68,6 +68,20 @@ pub struct StoredContract {
     pub frozen_at: DateTime<Utc>,
 }
 
+impl StoredContract {
+    /// Ids of the obligations whose `decision_ref` is exactly `decision_ref`,
+    /// in frozen order. The one definition of "cites" every store follows.
+    pub fn obligations_citing(&self, decision_ref: &str) -> Vec<String> {
+        self.obligations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["decision_ref"].as_str() == Some(decision_ref))
+            .filter_map(|o| o["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
 /// Register an Attempt. `id` is caller-supplied. `tenant_id` is
 /// the organization; `principal_*` are stored verbatim and not verified.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +339,15 @@ pub trait Store: Send + Sync + 'static {
         environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError>;
+    /// Verdicts in `tenant_id` whose contract has an obligation citing
+    /// `decision_ref` (see [`StoredContract::obligations_citing`]), newest
+    /// first, at most `limit`.
+    async fn verdicts_for_decision(
+        &self,
+        tenant_id: &str,
+        decision_ref: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredVerdict>, StoreError>;
 
     async fn idem_claim(
         &self,

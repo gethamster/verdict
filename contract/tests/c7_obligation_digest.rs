@@ -25,6 +25,7 @@ fn obl(id: &str, claim: &str) -> Obligation {
         falsifier: "a documented disagreement appears as consensus".into(),
         limitations: "does_not_establish_source_truth".into(),
         origin: ObligationOrigin::ExplicitUserRequirement,
+        decision_ref: None,
     }
 }
 

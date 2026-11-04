@@ -42,6 +42,7 @@ pub fn app(store: Arc<dyn Store>) -> Router {
         )
         .route("/v1/attempts/{tenant}/{id}", get(attempts::get))
         .route("/v1/evidence", get(evidence::list))
+        .route("/v1/verdicts", get(verdicts::by_decision))
         .route(
             "/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}",
             get(verdicts::get),
