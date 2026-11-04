@@ -78,7 +78,7 @@ Optional fields: `author` (who wrote the obligations, default `unspecified`) and
 
 **The artifact** is the project's files. In a git work tree it is the whole work tree, as the tree git would write with every change staged: tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`. A project directory the repository ignores, or a nested repository with uncommitted changes, is refused. Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none. Elsewhere the artifact is a manifest of every file's hash.
 
-**One verdict per contract and files.** Once files have a verdict, `run` shows it and runs nothing. If that verdict was judged in another environment, or did not weigh this run's own evidence (two runs racing), the run exits 2 and says why. To judge each environment, give it its own `thread`.
+**One verdict per contract, files and environment.** Once files have a verdict in this environment, `run` shows it and runs nothing; in another environment (`--env`, default `$OSS_VERDICT_ENV` or the OS and architecture) the same files are judged again and get their own verdict. If two runs race and the verdict did not weigh this run's own evidence, the run exits 2 and says why.
 
 **Output and exit codes.** `--format markdown` (the default), `json` (the stored record) or `in-toto` (an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed). `run` and `verdict show` exit 0 on accept, 1 on reject, 2 when undecided (more evidence needed, no verdict yet, or not settled by this run), 3 on an error (including invalid arguments), and 4 when the service is unavailable (retry).
 
@@ -107,7 +107,7 @@ The API:
 | `POST` | `/v1/evidence` | Attach evidence to an obligation |
 | `GET` | `/v1/evidence?tenant=&contract=` | List evidence |
 | `POST` | `/v1/verdicts` | Issue a verdict for an artifact |
-| `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}` | Read a verdict |
+| `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read a verdict |
 
 Every write takes an `Idempotency-Key` header: the first write returns 202, a replay returns 200 and a changed body returns 409. Records are insert-only.
 

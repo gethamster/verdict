@@ -206,12 +206,16 @@ pub struct VerdictObligationRow {
 }
 
 /// Issue a Verdict. Unique per `(contract_id, contract_version,
-/// artifact_digest, evaluator_version)`.
+/// artifact_digest, evaluator_version, environment_id)`: a verdict judges one
+/// artifact in one environment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewVerdict {
     pub contract_id: i64,
     pub contract_version: i32,
     pub artifact_digest: String,
+    /// The environment the verdict was judged in; only evidence collected
+    /// there was weighed.
+    pub environment_id: String,
     pub evaluator_version: String,
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,12 +308,13 @@ pub trait Store: Send + Sync + 'static {
 
     /// Issue a Verdict with its per-obligation rows in one transaction.
     /// Insert-only; a repeated `(contract_id, contract_version, artifact_digest,
-    /// evaluator_version)` is a `Conflict`.
+    /// evaluator_version, environment_id)` is a `Conflict`.
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError>;
     async fn get_verdict(
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError>;
 

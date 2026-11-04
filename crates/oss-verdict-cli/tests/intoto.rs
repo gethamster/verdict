@@ -96,7 +96,7 @@ async fn in_toto_predicate_is_the_records() {
     let s = statement(&r);
     let pr = &s["predicate"];
     let digest = r.artifact.digest();
-    let verdict = get(&api, &format!("/v1/verdicts/local/p/t/1/{digest}"))
+    let verdict = get(&api, &format!("/v1/verdicts/local/p/t/1/{digest}/env-a"))
         .await
         .unwrap();
     let contract = get(&api, "/v1/contracts/local/p/t/1").await.unwrap();

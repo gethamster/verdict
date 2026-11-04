@@ -33,7 +33,7 @@ async fn json_is_the_record_and_markdown_shows_it() {
         (Decision::Accept, true, 0)
     );
 
-    let path = format!("/v1/verdicts/local/p/t/1/{}", r.artifact.digest());
+    let path = format!("/v1/verdicts/local/p/t/1/{}/env-a", r.artifact.digest());
     let stored = get(&api, &path).await.unwrap();
     assert_eq!(r.record, stored, "the record is what the service stored");
     assert_eq!(
@@ -198,7 +198,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
         .as_i64()
         .unwrap();
     assert_eq!(evidence_count(&api, id).await, 0, "evidence was recorded");
-    let path = format!("/v1/verdicts/local/p/t/1/{}", before.digest());
+    let path = format!("/v1/verdicts/local/p/t/1/{}/env-a", before.digest());
     assert_eq!(get(&api, &path).await, None, "a verdict was issued");
 
     // A timeout is the same: nothing is recorded, and no verdict.
@@ -216,7 +216,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
     assert!(err.to_string().contains("timed out"), "{err}");
     assert_eq!(evidence_count(&slow_api, 1).await, 0);
     let slow_digest = artifact::digest(&slow, Source::Manifest).unwrap();
-    let path = format!("/v1/verdicts/local/p/t/1/{}", slow_digest.digest());
+    let path = format!("/v1/verdicts/local/p/t/1/{}/env-a", slow_digest.digest());
     assert_eq!(get(&slow_api, &path).await, None);
 
     // Fix the cause; the same files now get a verdict.
@@ -247,6 +247,70 @@ async fn foreign_evidence(api: &Api, contract_id: i64, digest: &str) {
 }
 
 #[tokio::test]
+async fn each_environment_gets_its_own_verdict() {
+    // The check passes only on a machine that has `ready`, which lives outside
+    // the files being judged, and counts its runs in `runs`.
+    let machine = temp("env-machine");
+    let (ready, runs) = (machine.join("ready"), machine.join("runs"));
+    let dir = temp("env-files");
+    let check = format!(
+        "echo x >> {} && test -f {}",
+        runs.display(),
+        ready.display()
+    );
+    let p = project(&dir, 1, "It works.", &check);
+    let api = Api::memory();
+    let ran = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    std::fs::write(&ready, "").unwrap();
+    let a = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+        .await
+        .unwrap();
+    assert_eq!((a.decision, a.exit_code(), ran()), (Decision::Accept, 0, 1));
+    assert_eq!(a.verdict.verdict.environment_id, "env-a");
+
+    // The same files on a machine where they fail: env-a's accept neither
+    // answers for env-b nor hides its reject.
+    std::fs::remove_file(&ready).unwrap();
+    let b = flow::run(&api, &p, &kept("env-b", Source::Manifest))
+        .await
+        .unwrap();
+    assert_eq!(ran(), 2, "env-b reused env-a's verdict instead of running");
+    assert_eq!(b.artifact.digest(), a.artifact.digest());
+    assert_eq!(
+        (b.decision, b.settled, b.exit_code()),
+        (Decision::Reject, true, 1)
+    );
+    assert_eq!(b.verdict.verdict.environment_id, "env-b");
+    assert_ne!(b.verdict.id, a.verdict.id);
+    assert!(render::markdown(&b).contains("| Environment | `env-b` |"));
+
+    // Each environment reads back its own verdict, and running again in
+    // either one reruns nothing.
+    for (env, judged) in [("env-a", &a), ("env-b", &b)] {
+        let shown = flow::show(&api, &p, Source::Manifest, env)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.record, judged.record, "{env}");
+        let again = flow::run(&api, &p, &kept(env, Source::Manifest))
+            .await
+            .unwrap();
+        assert_eq!(again.verdict.id, judged.verdict.id, "{env}");
+    }
+    assert_eq!(ran(), 2);
+    assert!(flow::show(&api, &p, Source::Manifest, "env-c")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn report_shows_what_was_judged_not_what_was_asked() {
     // The contract file lives outside the files being judged, so editing it
     // leaves the artifact alone.
@@ -256,26 +320,21 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
     std::fs::write(&outside, contract_text(1, "It works.", "true")).unwrap();
     let p = Project::load_from(&dir, &outside, "local").unwrap();
     let api = Api::memory();
-    let first = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+    flow::run(&api, &p, &opts("env-a", Source::Manifest))
         .await
         .unwrap();
-    foreign_evidence(&api, first.contract.id, first.artifact.digest()).await;
 
-    // Another environment, same files: the verdict is shown with the
-    // environment it was judged in, the env-b evidence it did not weigh
-    // appears nowhere, and the run does not settle it.
-    let r = flow::run(&api, &p, &opts("env-b", Source::Manifest))
+    // Evidence another producer recorded in env-b for the same files is not
+    // what env-a's verdict weighed, so it appears nowhere in env-a's report.
+    let shown = flow::show(&api, &p, Source::Manifest, "env-a")
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(r.environments().into_iter().collect::<Vec<_>>(), ["env-a"]);
-    assert!(!r.settled && r.exit_code() == 2, "{:?}", r.notes);
-    assert!(
-        r.notes
-            .iter()
-            .any(|n| n.contains("env-b") && n.contains("does not settle")),
-        "{:?}",
-        r.notes
-    );
+    foreign_evidence(&api, shown.contract.id, shown.artifact.digest()).await;
+    let r = flow::show(&api, &p, Source::Manifest, "env-a")
+        .await
+        .unwrap()
+        .unwrap();
     let md = render::markdown(&r);
     assert!(md.contains("| Environment | `env-a` |"), "{md}");
     assert!(!md.contains("env-b"), "{md}");
@@ -286,7 +345,7 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
     let edited = contract_text(1, "Edited claim.", "true").replace("mandatory = false", "");
     std::fs::write(&outside, edited).unwrap();
     let local = Project::load_from(&dir, &outside, "local").unwrap();
-    let shown = flow::show(&api, &local, Source::Manifest)
+    let shown = flow::show(&api, &local, Source::Manifest, "env-a")
         .await
         .unwrap()
         .unwrap();

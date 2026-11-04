@@ -1,4 +1,4 @@
-//! Plan §6.1: /health 200 with store up, 503 envelope with store down.
+//! /health returns 200 with the store up, and the 503 error envelope with it down.
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
 use oss_verdict_store::MemStore;

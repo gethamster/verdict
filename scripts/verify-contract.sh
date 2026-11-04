@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify contract/ against contract/MANIFEST.sha256 (D-022).
+# Verify contract/ against contract/MANIFEST.sha256.
 #   scripts/verify-contract.sh           # verify (CI)
 #   scripts/verify-contract.sh --update  # regenerate; maintainer only, after approving a contract change
 set -euo pipefail

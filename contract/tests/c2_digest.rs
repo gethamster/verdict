@@ -1,4 +1,5 @@
-//! Plan §6.2: JCS + SHA-256 digest properties.
+//! The contract digest is SHA-256 over JCS-canonical JSON: stable, order-insensitive
+//! and sensitive to every field.
 use oss_verdict_schema::digest::{contract_digest, contract_digest_bytes, ContractInput};
 use proptest::prelude::*;
 use serde_json::json;

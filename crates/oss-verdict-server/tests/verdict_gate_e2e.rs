@@ -117,11 +117,11 @@ async fn drive(result: &str) -> serde_json::Value {
     .await;
     assert_eq!(s, 202, "verdict");
 
-    // The verdict reads back at its artifact binding.
+    // The verdict reads back at its artifact and environment.
     let (gs, gv) = send(
         &app,
         "GET",
-        "/v1/verdicts/org_1/p/x/1/sha256:art",
+        "/v1/verdicts/org_1/p/x/1/sha256:art/env_4",
         None,
         None,
     )
@@ -258,6 +258,104 @@ async fn contract_without_mandatory_obligations_is_not_judged() {
         .as_str()
         .unwrap()
         .contains("mandatory"));
+}
+
+#[tokio::test]
+async fn verdicts_are_per_environment() {
+    let (app, id) = setup(freeze_body()).await;
+    // A second attempt collects evidence in another environment.
+    let mut attempt = attempt_body(id);
+    attempt["id"] = "attempt_2".into();
+    attempt["environment_id"] = "env_5".into();
+    let (s, _) = send(&app, "POST", "/v1/attempts", Some("a2"), Some(attempt)).await;
+    assert_eq!(s, 202, "second attempt");
+    // The same files pass in env_4 and fail in env_5.
+    let (s, pass) = send(
+        &app,
+        "POST",
+        "/v1/evidence",
+        Some("e4"),
+        Some(evidence_body(id, "pass")),
+    )
+    .await;
+    assert_eq!(s, 202, "env_4 evidence");
+    let mut fail = evidence_body(id, "fail");
+    fail["attempt_id"] = "attempt_2".into();
+    fail["environment_id"] = "env_5".into();
+    let (s, fail) = send(&app, "POST", "/v1/evidence", Some("e5"), Some(fail)).await;
+    assert_eq!(s, 202, "env_5 evidence");
+
+    let issue = |env: &'static str, key: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut body = verdict_body();
+            body["environment_id"] = env.into();
+            send(&app, "POST", "/v1/verdicts", Some(key), Some(body)).await
+        }
+    };
+    let (s, in4) = issue("env_4", "v4").await;
+    assert_eq!(s, 202, "env_4 verdict");
+    let (s, in5) = issue("env_5", "v5").await;
+    assert_eq!(
+        s, 202,
+        "env_5 verdict: the same files in another environment"
+    );
+
+    // Each verdict weighed only its own environment's evidence.
+    assert_eq!(in4["decision"], "accept");
+    assert_eq!(in4["environment_id"], "env_4");
+    assert_eq!(
+        in4["obligations"][0]["evidence_ids"],
+        serde_json::json!([pass["id"]])
+    );
+    assert_eq!(in5["decision"], "reject");
+    assert_eq!(in5["environment_id"], "env_5");
+    assert_eq!(
+        in5["obligations"][0]["evidence_ids"],
+        serde_json::json!([fail["id"]])
+    );
+
+    // Each reads back at its own environment, and no other.
+    for (env, issued) in [("env_4", &in4), ("env_5", &in5)] {
+        let (s, got) = send(
+            &app,
+            "GET",
+            &format!("/v1/verdicts/org_1/p/x/1/sha256:art/{env}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{env}");
+        assert_eq!(&got, issued, "{env}");
+    }
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/v1/verdicts/org_1/p/x/1/sha256:art/env_6",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 404, "an environment never judged");
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/v1/verdicts/org_1/p/x/1/sha256:art",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 404, "a read that names no environment");
+
+    // One verdict per environment; one that names none is refused.
+    let (s, _) = issue("env_4", "v4-again").await;
+    assert_eq!(s, 409, "a second verdict in env_4");
+    let (s, b) = issue(" ", "v-blank").await;
+    assert_eq!(s, 400, "a blank environment");
+    assert!(b["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("environment_id"));
 }
 
 /// Attach one evidence body (after `edit`) and issue the verdict.

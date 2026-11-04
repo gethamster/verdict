@@ -47,7 +47,7 @@ enum Command {
         /// only.
         #[arg(long, conflicts_with = "server")]
         ephemeral: bool,
-        /// The environment id this run's evidence is collected in. Defaults to
+        /// The environment this run's evidence is collected in. Defaults to
         /// $OSS_VERDICT_ENV, or the OS and architecture (e.g. macos-aarch64).
         #[arg(long)]
         env: Option<String>,
@@ -71,6 +71,10 @@ enum VerdictCommand {
     Show {
         #[command(flatten)]
         at: At,
+        /// The environment whose verdict to show. Defaults to $OSS_VERDICT_ENV,
+        /// or the OS and architecture.
+        #[arg(long)]
+        env: Option<String>,
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
     },
@@ -200,11 +204,8 @@ async fn run(command: Command) -> Result<i32> {
                 true => Api::memory(),
                 false => at.service()?,
             };
-            let env = env
-                .filter(|e| !e.trim().is_empty())
-                .unwrap_or_else(flow::default_env);
             let opts = Options {
-                env,
+                env: flow::env_or_default(env),
                 source: Source::Auto,
                 echo: !quiet,
                 freeze: ephemeral,
@@ -213,10 +214,11 @@ async fn run(command: Command) -> Result<i32> {
             print(&report, format)
         }
         Command::Verdict {
-            command: VerdictCommand::Show { at, format },
+            command: VerdictCommand::Show { at, env, format },
         } => {
             let p = at.project()?;
-            match flow::show(&at.service()?, &p, Source::Auto).await? {
+            let env = flow::env_or_default(env);
+            match flow::show(&at.service()?, &p, Source::Auto, &env).await? {
                 Some(report) => print(&report, format),
                 None => {
                     eprintln!("oss-verdict: no verdict for these files yet; run `oss-verdict run`");

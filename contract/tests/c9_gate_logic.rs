@@ -1,15 +1,14 @@
-//! Plan §4.3 c9: the gate that composes obligation states into a delivery
+//! The gate that composes obligation states into a delivery
 //! decision, over `oss_verdict_schema::verdict::compose` (pure). A mandatory
 //! contradiction rejects; a mandatory unknown/inconclusive gathers; all
 //! mandatory supported accepts; optional obligations never block; a mandatory
 //! failure is never offset by supported ones; and only evidence bound to the
-//! evaluated artifact is admissible (§18.2).
+//! evaluated artifact is admissible.
 //!
 //! The pure gate yields a `Decision`. `accepted_scope` (non-null on accept) and
-//! the stored `(contract_version, artifact_digest, evaluator_version)` binding
-//! are the server/store realization of these same decisions; they are frozen at
-//! the DB layer by c10 and exercised end-to-end in the server crate. See
-//! /workspace/m5/contract-notes.md.
+//! the stored verdict identity are the server and store side of these same
+//! decisions; they are pinned at the database by c10 and exercised end to end in
+//! the server crate.
 use oss_verdict_schema::obligation::{
     EvidenceRequirement, Obligation, ObligationKind, ObligationOrigin,
 };
@@ -125,7 +124,7 @@ fn mandatory_failure_not_offset() {
 fn verdict_binds_one_artifact_and_contract_version() {
     // A Verdict binds one artifact: evidence whose `artifact_digest` (or
     // environment) differs from the evaluated one is not fresh, so it is
-    // inadmissible (§18.2) and cannot drive the obligation. The only evidence for
+    // inadmissible and cannot drive the obligation. The only evidence for
     // a mandatory obligation being bound to a *different* artifact therefore
     // leaves the obligation unknown and the gate gathers — it never accepts on
     // the strength of out-of-scope evidence.

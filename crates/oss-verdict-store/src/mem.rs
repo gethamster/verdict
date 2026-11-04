@@ -242,11 +242,17 @@ impl Store for MemStore {
                 "verdict references a contract outside its organization".into(),
             ));
         }
+        if v.environment_id.is_empty() {
+            return Err(StoreError::Conflict(
+                "a verdict must name the environment it was judged in".into(),
+            ));
+        }
         let mut all = self.verdicts.lock().expect("lock");
         if all.iter().any(|s| {
             s.verdict.contract_id == v.contract_id
                 && s.verdict.contract_version == v.contract_version
                 && s.verdict.artifact_digest == v.artifact_digest
+                && s.verdict.environment_id == v.environment_id
                 && s.verdict.evaluator_version == v.evaluator_version
         }) {
             return Err(StoreError::Conflict("verdict identity exists".into()));
@@ -263,6 +269,7 @@ impl Store for MemStore {
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError> {
         self.up()?;
@@ -282,6 +289,7 @@ impl Store for MemStore {
             .find(|s| {
                 s.verdict.contract_id == contract_id
                     && s.verdict.artifact_digest == artifact_digest
+                    && s.verdict.environment_id == environment_id
                     && s.verdict.evaluator_version == evaluator_version
             })
             .cloned())

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Frozen eval contract for the M1 card (D-022). Implementers must not edit this directory."
+description = "The frozen contract tests for oss-verdict. Changes need the maintainer's approval and a regenerated manifest."
 
 [lib]
 path = "lib.rs"
