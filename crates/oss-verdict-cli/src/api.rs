@@ -286,15 +286,15 @@ fn idempotency_key(path: &str, body: &str) -> String {
 
 /// Percent-encode one URL path or query component.
 pub fn segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~:".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+    // Everything but the unreserved characters, and `:` (as in `sha256:`).
+    const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b':');
+    utf8_percent_encode(s, SEGMENT).to_string()
 }
 
 /// The innermost cause of an HTTP error, without the library's wrapping.
