@@ -1,0 +1,12 @@
+Show the verdict for these files
+
+Usage: oss-verdict show [OPTIONS] [DIR]
+
+Arguments:
+  [DIR]  The project directory [default: .]
+
+Options:
+      --format <FORMAT>  How to print the verdict [default: markdown] [possible values: markdown, json, in-toto]
+  -h, --help             Print help (see more with '--help')
+
+Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).

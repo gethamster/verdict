@@ -302,43 +302,27 @@ pub fn frozen_checks(stored: &StoredContract) -> Result<Vec<Check>> {
     crate::api::parse(&stored.contract.checks, "reading the frozen checks")
 }
 
-/// The file `oss-verdict init` writes.
-pub const TEMPLATE: &str = r#"# oss-verdict contract. Freeze it before the work with `oss-verdict freeze`;
-# to change it afterwards, bump `version` and freeze again.
-project = "my-project"
-thread = "main"
-version = 1
-author = "you"
-
-[[check]]
-id = "tests"
-run = "cargo test"
-expect = "test result: ok"   # must appear in the output for a pass
-
-[[obligation]]
-id = "tests-pass"
-claim = "The test suite passes."
-falsifier = "any test fails"
-check = "tests"
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rust_template() -> String {
+        crate::init::template(crate::init::Kind::Rust, "my-project")
+    }
 
     fn template() -> Project {
         Project {
             dir: PathBuf::from("."),
             tenant: "local".into(),
-            contract: ContractFile::parse(TEMPLATE).unwrap(),
+            contract: ContractFile::parse(&rust_template()).unwrap(),
         }
     }
 
     #[test]
     fn contract_files_are_strict_and_stable() {
-        // The template freezes to this exact digest. If this changes, a
-        // default or the frozen form changed, and every contract written
-        // against an earlier CLI would stop matching its frozen self.
+        // Every default is frozen explicitly, so a later change to a default
+        // cannot change what an existing contract means. (The templates'
+        // digests are pinned in init.rs.)
         let p = template();
         assert_eq!(
             serde_json::to_value(&p.contract.checks).unwrap(),
@@ -348,7 +332,6 @@ mod tests {
             }]),
             "every timeout is frozen explicitly"
         );
-        assert_eq!(p.digest().unwrap(), TEMPLATE_DIGEST);
 
         let base = "project = \"p\"\nthread = \"t\"\nversion = 1\n";
         let ok = "[[check]]\nid = \"c\"\nrun = \"true\"\n[[obligation]]\nid = \"o\"\nclaim = \"x\"\nfalsifier = \"y\"\ncheck = \"c\"\n";
@@ -413,14 +396,11 @@ mod tests {
         for tenant in ["", "..", "a/b"] {
             let dir = crate::private_temp_dir("ov-contract-").unwrap();
             std::fs::create_dir_all(dir.path().join(".oss-verdict")).unwrap();
-            std::fs::write(dir.path().join(FILE), TEMPLATE).unwrap();
+            std::fs::write(dir.path().join(FILE), rust_template()).unwrap();
             assert!(
                 Project::load(dir.path(), tenant).is_err(),
                 "tenant {tenant:?}"
             );
         }
     }
-
-    const TEMPLATE_DIGEST: &str =
-        "sha256:693aa468a312d3d909e8bc154f2567c662a56d0237cf3174f3de46d2ef5819b8";
 }

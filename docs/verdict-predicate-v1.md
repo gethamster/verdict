@@ -1,6 +1,6 @@
 # Verdict predicate, v1
 
-`oss-verdict run --format in-toto` and `oss-verdict verdict show --format in-toto` print a verdict as an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md). The statement says: these files were judged against this frozen contract, and here is the decision with the evidence it weighed.
+`oss-verdict run --format in-toto` and `oss-verdict show --format in-toto` print a verdict as an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md). The statement says: these files were judged against this frozen contract, and here is the decision with the evidence it weighed.
 
 ```json
 {

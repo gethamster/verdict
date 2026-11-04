@@ -51,6 +51,15 @@ pub async fn issue(
     Extension(rid): Extension<RequestId>,
     Json(req): Json<IssueVerdictRequest>,
 ) -> Result<Json<StoredVerdict>, ApiError> {
+    if !(1..=crate::contracts::MAX_VERSION).contains(&req.version) {
+        return Err(ApiError::bad_request(
+            format!(
+                "version must be from 1 to {}",
+                crate::contracts::MAX_VERSION
+            ),
+            &rid.0,
+        ));
+    }
     if let Some(problem) = environment_id_problem(&req.environment_id) {
         return Err(ApiError::bad_request(
             format!("environment_id {problem}"),

@@ -18,20 +18,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-/// The service `run` and `verdict show` use without `--server`:
-/// `$OSS_VERDICT_SERVER`, or the address `oss-verdict-server` listens on.
-pub fn default_server() -> String {
-    std::env::var("OSS_VERDICT_SERVER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8080".into())
-}
-
 pub struct Api(Transport);
 
+/// How long a write waits for an identical request in flight elsewhere.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
+
 enum Transport {
-    /// The service's router over an in-memory store, called in this process.
-    Memory(axum::Router),
+    /// The service's router over a store opened in this process.
+    Memory {
+        app: axum::Router,
+        store: Arc<dyn oss_verdict_store::Store>,
+        label: String,
+    },
     /// A running service.
     Remote { http: reqwest::Client, base: String },
 }
@@ -64,9 +62,32 @@ impl Written {
 impl Api {
     /// In memory: nothing is kept after the process exits.
     pub fn memory() -> Self {
-        Self(Transport::Memory(oss_verdict_server::app(Arc::new(
-            MemStore::new(),
-        ))))
+        Self::local(Arc::new(MemStore::new()), "memory")
+    }
+
+    /// The service's own router over `store`, called in this process: the
+    /// same rules as a running service, with no network in between.
+    pub fn local(store: Arc<dyn oss_verdict_store::Store>, label: &str) -> Self {
+        Self(Transport::Memory {
+            app: oss_verdict_server::app(store.clone()),
+            store,
+            label: label.to_owned(),
+        })
+    }
+
+    /// Where the records are, safe to print.
+    pub fn label(&self) -> String {
+        match &self.0 {
+            Transport::Memory { label, .. } => label.clone(),
+            Transport::Remote { base, .. } => oss_verdict_store::redact_url(base),
+        }
+    }
+
+    /// Release a local store, so its file is complete on its own.
+    pub async fn close(&self) {
+        if let Transport::Memory { store, .. } = &self.0 {
+            store.close().await;
+        }
     }
 
     /// A running service at `base`. Requests time out, and redirects are
@@ -106,21 +127,33 @@ impl Api {
             what,
             detail: format!("encoding the request: {e}"),
         })?;
-        let reply = self.send(Method::POST, path, Some(body)).await?;
-        match (reply.status, reply.code().as_deref()) {
-            (200..=299, _) => reply.json(what).map(Written::Done),
-            (409, Some("conflict")) => Ok(Written::Conflict(reply.message())),
-            (409, Some("idempotency_in_progress")) => Err(Error::Unavailable(format!(
-                "the service is still handling an identical request ({what}); retry shortly"
-            ))),
-            _ => Err(reply.fail(what)),
+        // An identical request in flight elsewhere (another process sending
+        // the same write) finishes in moments: wait for it, then read its
+        // outcome as a replay.
+        let started = std::time::Instant::now();
+        loop {
+            let reply = self.send(Method::POST, path, Some(body.clone())).await?;
+            match (reply.status, reply.code().as_deref()) {
+                (200..=299, _) => return reply.json(what).map(Written::Done),
+                (409, Some("conflict")) => return Ok(Written::Conflict(reply.message())),
+                (409, Some("idempotency_in_progress")) if started.elapsed() < IN_FLIGHT_WAIT => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                (409, Some("idempotency_in_progress")) => {
+                    return Err(Error::Unavailable(format!(
+                        "the service is still handling an identical request ({what}); retry \
+                         shortly"
+                    )))
+                }
+                _ => return Err(reply.fail(what)),
+            }
         }
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<String>) -> Result<Reply> {
         let key = body.as_deref().map(|b| idempotency_key(path, b));
         match &self.0 {
-            Transport::Memory(app) => {
+            Transport::Memory { app, .. } => {
                 let mut req = Request::builder().method(method).uri(path);
                 if let Some(k) = &key {
                     req = req
@@ -157,10 +190,12 @@ impl Api {
                         .body(b);
                 }
                 let unavailable = |e: reqwest::Error| {
-                    Error::Unavailable(format!(
-                        "{base}: {e}. Start a service (see \"Run the service\" in the README) \
-                         and pass --server, or use `run --ephemeral` to keep nothing."
-                    ))
+                    let shown = oss_verdict_store::redact_url(base);
+                    if e.is_connect() {
+                        Error::NoService(shown)
+                    } else {
+                        Error::Unavailable(format!("{shown}: {}", cause(&e)))
+                    }
                 };
                 let res = req.send().await.map_err(unavailable)?;
                 let status = res.status().as_u16();
@@ -213,6 +248,9 @@ impl Reply {
 
     fn fail(&self, what: &'static str) -> Error {
         // The service, or a proxy in front of it, cannot serve right now.
+        if self.status == 503 && self.code().as_deref() == Some("store_unavailable") {
+            return Error::Unavailable(format!("{what}: the store is busy or down; retry shortly"));
+        }
         if matches!(self.status, 502..=504) {
             return Error::Unavailable(format!(
                 "{what}: HTTP {} ({}); retry shortly",
@@ -257,4 +295,16 @@ pub fn segment(s: &str) -> String {
         }
     }
     out
+}
+
+/// The innermost cause of an HTTP error, without the library's wrapping.
+fn cause(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "did not answer in time".into();
+    }
+    let mut inner: &dyn std::error::Error = e;
+    while let Some(next) = inner.source() {
+        inner = next;
+    }
+    inner.to_string()
 }

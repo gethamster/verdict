@@ -1,0 +1,15 @@
+Write a starter contract that runs this project's tests
+
+Writes .oss-verdict/contract.toml with one check: `cargo test`, `go test ./...`, `pytest` or `npm test`, by the project's manifest. For any other project the check fails until you set it. Never overwrites a contract.
+
+Usage: oss-verdict init [DIR]
+
+Arguments:
+  [DIR]
+          The project directory
+          
+          [default: .]
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

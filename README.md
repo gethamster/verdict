@@ -33,23 +33,21 @@ cargo run -q -p oss-verdict-cli -- demo
 
 The demo freezes a one-obligation contract for a sample project, runs its check, and prints an `accept` verdict; then it breaks the sample and prints a `reject`. It needs no database, network or account, and writes nothing outside a temporary directory.
 
-On your own project, install the binary, write a contract and freeze it before the work:
+On your own project, install the binary (`cargo install --path crates/oss-verdict-cli` from a clone), then:
 
+<!-- quickstart -->
 ```sh
-cargo install --path crates/oss-verdict-cli
-oss-verdict init                 # writes .oss-verdict/contract.toml
-oss-verdict run --ephemeral      # try it: freeze, run the checks, print the verdict, keep nothing
+oss-verdict init      # a contract whose check runs your tests
+oss-verdict freeze    # before the work: from here on the contract is fixed
+# ... the work happens ...
+oss-verdict run       # after it: run the checks and print the verdict
+oss-verdict show      # the verdict again, any time
 ```
+<!-- /quickstart -->
 
-To keep verdicts, run the service (below), then:
+**Where records are kept.** By default in one SQLite file, `verdicts.db`, in your user data folder (`~/Library/Application Support/oss-verdict` on macOS, `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux); nothing is written into the project, and a store inside the judged files is refused. `--store` (or `$OSS_VERDICT_STORE`) picks another: `sqlite://PATH`, `postgres://…` (tables in the `oss_verdict` schema, so a project's existing database can host them) or `memory` (keep nothing). `--server` (or `$OSS_VERDICT_SERVER`) uses a running `oss-verdict-server` instead. `$DATABASE_URL` is never read. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 
-```sh
-oss-verdict freeze               # before the work: the contract is fixed from here on
-oss-verdict run                  # after the work: judge the current files
-oss-verdict verdict show         # read the verdict back
-```
-
-`run` never freezes a contract (except with `--ephemeral`, where nothing is kept), so the checks that judge the work are the ones frozen before it. These commands talk to the service at `--server`, `$OSS_VERDICT_SERVER`, or `http://127.0.0.1:8080`. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
+`run` never freezes a contract, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it.
 
 `.oss-verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
 
@@ -74,27 +72,26 @@ check = "tests"
 
 Optional fields: `author` (who wrote the obligations, default `unspecified`) and `decision_refs` at the top; on an obligation, `kind`, `acceptance_rule`, `applicability`, `scope`, `limitations`, `origin` and `required_coverage` (see [the predicate](docs/verdict-predicate-v1.md#contract)). Unknown fields are refused. Defaults never change, so the same file always freezes to the same contract.
 
-**Checks.** A check runs as `sh -c <run>` in the project directory, in a session of its own. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. Shells differ on a script they cannot open (`sh missing.sh` exits 127 in bash but 2 in dash, which is a fail), so run scripts as commands (`./missing.sh`), which every shell reports as 127. A check that cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143) **could not run**. The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again (any check, even one behind an optional obligation, stops the run this way). When a check's shell exits, its process group is killed. Checks must not write into the files they judge; if they do, the run stops and names what changed. Outside git there are no ignore rules, so keep build output out of `--dir` there.
+**Checks.** A check runs as `sh -c <run>` in the project directory, in a session of its own. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. Shells differ on a script they cannot open (`sh missing.sh` exits 127 in bash but 2 in dash, which is a fail), so run scripts as commands (`./missing.sh`), which every shell reports as 127. A check that cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143) **could not run**. The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again (any check, even one behind an optional obligation, stops the run this way). When a check's shell exits, its process group is killed. Checks must not write into the files they judge; if they do, the run stops and names what changed. Outside git there are no ignore rules, so keep build output out of the project directory there.
 
 **The artifact** is the project's files. In a git work tree it is the whole work tree, as the tree git would write with every change staged: tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`. A project directory the repository ignores, or a nested repository with uncommitted changes, is refused. Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none. Elsewhere the artifact is a manifest of every file's hash.
 
 **One verdict per contract, files and environment.** Once files have a verdict in this environment, `run` shows it and runs nothing; in another environment (`--env`, default `$OSS_VERDICT_ENV` or the OS and architecture) the same files are judged again and get their own verdict. If two runs race and the verdict did not weigh this run's own evidence, the run exits 2 and says why.
 
-**Output and exit codes.** `--format markdown` (the default), `json` (the stored record) or `in-toto` (an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed). `run` and `verdict show` exit 0 on accept, 1 on reject, 2 when undecided (more evidence needed, no verdict yet, or not settled by this run), 3 on an error (including invalid arguments), and 4 when the service is unavailable (retry).
+**Output and exit codes.** `--format markdown` (the default), `json` (the stored record) or `in-toto` (an [in-toto Statement v1](docs/verdict-predicate-v1.md) about the judged files, ready to be signed). `run` and `show` exit 0 on accept, 1 on reject, 2 when undecided (more evidence needed, no verdict yet, or not settled by this run), 3 on an error (including invalid arguments), and 4 when the store or service is unavailable (retry). `oss-verdict completions <shell>` prints shell completions.
 
 ## Run the service
 
-Needs Rust and Docker.
+`oss-verdict-server` serves the same API for a team or CI. `DATABASE_URL` names its store, `sqlite://PATH` or `postgres://…`; it applies migrations on start.
 
 ```sh
 git clone https://github.com/gethamster/oss-verdict
 cd oss-verdict
-cargo test
-docker compose -f deploy/local/docker-compose.yml up -d   # Postgres, ClickHouse, OTel Collector
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_verdict \
-  cargo run -p oss-verdict-server                        # applies migrations, serves on :8080
+DATABASE_URL=sqlite://verdicts.db cargo run -p oss-verdict-server   # serves on :8080
 curl localhost:8080/health
 ```
+
+For Postgres, ClickHouse and the OpenTelemetry Collector together, start `docker compose -f deploy/local/docker-compose.yml up -d` and use `DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_verdict`.
 
 The API:
 

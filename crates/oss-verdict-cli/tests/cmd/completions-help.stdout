@@ -1,0 +1,9 @@
+Print a shell completion script
+
+Usage: oss-verdict completions <SHELL>
+
+Arguments:
+  <SHELL>  [possible values: bash, elvish, fish, powershell, zsh]
+
+Options:
+  -h, --help  Print help (see more with '--help')

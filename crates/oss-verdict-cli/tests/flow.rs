@@ -555,7 +555,11 @@ async fn manifest_is_plain_and_names_what_changed() {
     // A symlink counts by its target.
     std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
     let linked = artifact::digest(&dir, Source::Manifest).unwrap();
-    assert_eq!(artifact::changed(&a, &linked), ["link"]);
+    let paths: Vec<String> = artifact::changed(&a, &linked)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(paths, ["link"]);
     // Anything that is not a file, directory or symlink is refused, rather
     // than read (a FIFO would block forever).
     let fifo = dir.join("pipe");
@@ -591,7 +595,7 @@ async fn git_failure_is_an_error_not_a_manifest() {
     git_repo(&dir);
     let run = |dir: &Path, extra: &[(&str, &Path)]| {
         let mut c = bin();
-        c.args(["run", "--ephemeral", "--quiet", "--dir"]).arg(dir);
+        c.args(["run", "--store", "memory", "--quiet"]).arg(dir);
         for (k, v) in extra {
             c.env(k, v);
         }
@@ -674,7 +678,7 @@ async fn temp_files_cannot_be_planted() {
     std::fs::write(repo.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     git_repo(&repo);
     let mut run = bin();
-    run.args(["run", "--ephemeral", "--quiet", "--dir"])
+    run.args(["run", "--store", "memory", "--quiet"])
         .arg(&*repo)
         .env("TMPDIR", &*tmp);
     let r = ran(run).await;

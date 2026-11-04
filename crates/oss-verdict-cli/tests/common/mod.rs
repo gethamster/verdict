@@ -120,20 +120,28 @@ pub fn index_bytes(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join(".git/index")).unwrap()
 }
 
-/// The CLI binary, with no store, service or git location inherited.
+/// A home directory that cannot exist for any user, root included (its parent
+/// is a device file), so a test that does not choose a store fails loudly
+/// instead of writing to a real one.
+pub const NO_HOME: &str = "/dev/null/oss-verdict-test-home";
+
+/// The CLI binary, with no store, service, home or git location inherited.
 pub fn bin() -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict"));
     for var in [
         "DATABASE_URL",
         "OSS_VERDICT_ENV",
         "OSS_VERDICT_SERVER",
+        "OSS_VERDICT_STORE",
         "OSS_VERDICT_TENANT",
+        "XDG_DATA_HOME",
         "GIT_DIR",
         "GIT_INDEX_FILE",
         "GIT_WORK_TREE",
     ] {
         c.env_remove(var);
     }
+    c.env("HOME", NO_HOME);
     c
 }
 

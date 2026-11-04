@@ -18,6 +18,16 @@ use sha2::{Digest, Sha256};
 pub const HEADER: &str = "idempotency-key";
 const MAX_BODY: usize = 1 << 20;
 
+fn has_nul(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
+
 pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let rid = req
         .extensions()
@@ -54,20 +64,23 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
             .into_response()
         }
     };
-    // Scope is "METHOD path" plus the tenant, so two organizations reusing an
-    // Idempotency-Key never collide. Only the tenant field is read here.
-    #[derive(serde::Deserialize)]
-    struct Tenant {
-        tenant: Option<String>,
-        tenant_id: Option<String>,
-    }
-    let tenant = match serde_json::from_slice::<Tenant>(&bytes) {
-        Ok(t) => t.tenant.or(t.tenant_id).unwrap_or_default(),
-        Err(_) => {
+    let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => {
             return ApiError::bad_request("request body must be a JSON object", &rid)
                 .into_response()
         }
     };
+    // Postgres cannot store a NUL character in text, so no store may.
+    if has_nul(&body) {
+        return ApiError::bad_request("text cannot contain NUL characters", &rid).into_response();
+    }
+    // Scope is "METHOD path" plus the tenant, so two organizations reusing an
+    // Idempotency-Key never collide.
+    let tenant = ["tenant", "tenant_id"]
+        .iter()
+        .find_map(|k| body.get(*k).and_then(|t| t.as_str()))
+        .unwrap_or_default();
     let scope = format!("{method} {path} {tenant}");
     let hash = hex::encode(Sha256::digest(&bytes));
 

@@ -72,8 +72,8 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     say(&render::markdown(&bad))?;
 
     say(
-        "Same contract, two artifacts, two verdicts. To try it on your own project: \
-         `oss-verdict init`, edit .oss-verdict/contract.toml, then `oss-verdict run --ephemeral`.",
+        "Same contract, two artifacts, two verdicts. On your own project: `oss-verdict init`, \
+         `oss-verdict freeze` before the work, and `oss-verdict run` after it.",
     )?;
     match (good.decision, bad.decision) {
         (Decision::Accept, Decision::Reject) => Ok(()),
