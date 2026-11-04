@@ -31,7 +31,6 @@ pub fn output(r: &Report, format: Format) -> String {
 pub fn markdown(r: &Report) -> String {
     let v = &r.verdict;
     let key = &r.contract.contract.key;
-    let environments: Vec<String> = r.environments().iter().map(|e| code(e)).collect();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -53,14 +52,7 @@ pub fn markdown(r: &Report) -> String {
         code(r.artifact.digest()),
         r.artifact.kind_name().replace('_', " ")
     );
-    let _ = writeln!(
-        s,
-        "| Environment | {} |",
-        match environments.is_empty() {
-            true => "none weighed".to_owned(),
-            false => environments.join(", "),
-        }
-    );
+    let _ = writeln!(s, "| Environment | {} |", code(&v.verdict.environment_id));
     let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
     let _ = writeln!(s, "| Verdict | #{} |\n", v.id);
     let _ = writeln!(

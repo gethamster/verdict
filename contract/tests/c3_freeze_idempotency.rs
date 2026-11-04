@@ -1,5 +1,6 @@
-//! Plan §6.3: freeze idempotency on the real POST /v1/contracts.
-//! FAILING BY DESIGN until the M1 card implements freeze (handler is 501).
+//! Freezing through the real POST /v1/contracts is idempotent: 202 on the first
+//! write, 200 on a replay, 409 for a changed body under the same key, and 503
+//! with the store down. Uses MemStore.
 use axum::{body::Body, http::Request};
 use oss_verdict_store::MemStore;
 use std::sync::Arc;
@@ -23,7 +24,6 @@ async fn post(app: &axum::Router, key: &str, body: &str) -> u16 {
 }
 
 #[tokio::test]
-#[ignore = "failing by design: POST /v1/contracts returns 501 until the M1 card implements freeze"]
 async fn freeze_202_then_200_then_409_then_503() {
     let store = Arc::new(MemStore::new());
     let app = oss_verdict_server::app(store.clone());

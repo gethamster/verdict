@@ -1,5 +1,6 @@
-//! Plan §6.6–7: fixtures follow the telemetry schema; round-trip via the
-//! local collector into ClickHouse (M2 seam).
+//! The telemetry fixtures follow the attribute schema. The round trip through
+//! the local collector into ClickHouse is not written here yet; it is covered by
+//! oss-verdict-store's `roundtrip_clickhouse` test.
 use oss_verdict_schema::attrs::{self, REQUIRED_ON_EVERY_SPAN};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -109,12 +110,12 @@ fn duplicate_retry_repeats_the_same_idempotency_key() {
 }
 
 #[test]
-#[ignore = "failing by design (M2 seam): needs deploy/local stack; set OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL, then implement send + OtelReader dedup"]
+#[ignore = "not written yet; needs the deploy/local stack (OTLP_HTTP_ENDPOINT, CLICKHOUSE_URL). Covered by oss-verdict-store's roundtrip_clickhouse"]
 fn fixture_round_trip_through_collector_dedups_retry() {
     let _otlp = std::env::var("OTLP_HTTP_ENDPOINT").expect("OTLP_HTTP_ENDPOINT");
     let _ch = std::env::var("CLICKHOUSE_URL").expect("CLICKHOUSE_URL");
     // 1. POST fixtures/thread_happy.json to {OTLP}/v1/traces.
     // 2. Assert rows in otel_traces with expected attributes.
     // 3. POST thread_duplicate_retry.json; read side counts the model call once.
-    panic!("not implemented: OtelReader over ClickHouse lands in M2");
+    panic!("not written yet: see oss-verdict-store's roundtrip_clickhouse test");
 }

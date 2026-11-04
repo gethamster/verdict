@@ -1,5 +1,5 @@
-//! Plan §4.3 c10: the M3 tables persist insert-only and keep producer/evaluator
-//! roles separate at the schema level. Needs Postgres:
+//! The attempt, artifact, evidence and verdict tables are insert-only, and keep
+//! the producer and evaluator roles separate at the schema level. Needs Postgres:
 //! DATABASE_URL=postgres://... cargo test -p oss-verdict-contract -- --ignored
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
@@ -82,6 +82,7 @@ fn verdict(contract_id: i64) -> NewVerdict {
         contract_id,
         contract_version: 1,
         artifact_digest: "sha256:deadbeef".into(),
+        environment_id: "env_4".into(),
         evaluator_version: "oss-verdict-evaluator-1".into(),
         decision: "accept".into(),
         accepted_scope: Some(serde_json::json!({"artifact": "sha256:deadbeef"})),
@@ -149,7 +150,7 @@ async fn evidence_and_attempts_insert_only(pool: sqlx::PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 #[ignore = "needs Postgres via DATABASE_URL"]
 async fn evidence_has_no_decision_column(pool: sqlx::PgPool) {
-    // Role separation (§9.3): the acceptance decision lives only on `verdicts`.
+    // Role separation: the acceptance decision lives only on `verdicts`.
     // A producer writing Evidence cannot record a verdict through that path,
     // because `evidence` has no `decision` column.
     let has_decision: bool = sqlx::query_scalar(
