@@ -15,43 +15,49 @@ States are never averaged, and optional obligations never block. These rules are
 
 ## The loop
 
-1. `oss-verdict init` writes `.oss-verdict/contract.toml` with one check that runs the project's tests.
+1. `oss-verdict init` writes `.oss-verdict/contract.toml` with one check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For any other project it writes a check that fails until you set it.
 2. Write the obligations (below). Show them to the person you work for; they approve them.
 3. `oss-verdict freeze`, before changing any code.
 4. Do the work.
 5. `oss-verdict run`, before saying the work is done. Read the exit code:
    - `0` accept: done.
-   - `1` reject: fix the work and run again. Never change the contract to get an accept.
-   - `2` undecided: more evidence or a person is needed (the output says which obligation), or, from `show`, these files have no verdict yet.
-   - `3` error: a usage error, or a check that could not run (nothing was recorded; fix the cause and run again).
+   - `1` reject: fix the work, then run again. Never change the contract to get an accept.
+   - `2` undecided: more evidence or a person is needed (the output says which obligation); another run of these files issued the verdict first (run again to read it); or, from `show`, these files have no verdict yet.
+   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
    - `4` unavailable: the store or service could not be reached; retry.
 6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record.
+
+**A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
 `oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.
 
 ## Writing obligations
 
+Add these under the `project`, `thread` and `version` lines that `init` wrote:
+
 ```toml
 [[check]]
 id = "tests"
 run = "cargo test"
-expect = "test result: ok"      # text a pass must print, so zero tests run is not a pass
+expect = "test result: ok"      # text a pass must print (matched as plain text)
 
 [[obligation]]
 id = "no-secret-in-logs"
 claim = "No secret is written to any log line."
 falsifier = "a configured secret appears in captured log output"
-check = "tests"
+check = "tests"                 # the id of a [[check]]; obligations may share one
 kind = "security"               # optional; see below
 origin = "review_finding"       # optional; see below
-decision_ref = "D-123"          # optional; the decision this enforces
-# mandatory = true              # the default
+decision_ref = "docs/adr/0007-redact-logs.md"   # optional; the decision this enforces
+limitations = "covers the server's logs, not the CLI's"   # optional
+# mandatory = true              # the default; at least one obligation must be mandatory
 ```
 
 - Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
-- Run a tool as a command (`mytool`), not a script path (`sh mytool.sh`): every shell reports a missing command as 127, which oss-verdict treats as "could not run".
-- Commit lock files and generated files. If the checks change the files being judged, the run stops.
-- Cover the ways work usually goes wrong, and for each one either write an obligation or say in `limitations` why it does not apply:
+- `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name.
+- Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
+- Commit lock files, and git-ignore build output. If a check creates or changes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
+- Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:
   - secrets or credentials in output;
   - unusual inputs: paths, URLs, empty values, values out of range;
   - failures that say whether to retry or to fix something;
@@ -66,12 +72,12 @@ decision_ref = "D-123"          # optional; the decision this enforces
 
 ## Kinds and origins are yours
 
-A kind says what an obligation is about; an origin says where it came from. They organize coverage and make misses searchable, and they never change a verdict.
+A kind says what an obligation is about; an origin says where it came from. They organize coverage and make misses easy to find in the stored contracts, and they never change a verdict.
 
 - Known kinds: `outcome` (the default), `preservation`, `integration`, `lifecycle`, `efficiency`, `provenance`, `authorization`, `reversibility`.
 - Known origins: `explicit_user_requirement` (the default), `policy_default`, `provisional_interpretation`.
-- When none fits, define your own: lowercase letters, digits and `_ - . : /`, starting with a letter, at most 64 characters. For example, kinds `security`, `data-loss`, `acme:perf`; origins `review_finding`, `bug_report`, `signal`, `boomerang`.
-- Once you have named something, reuse the same name in later contracts, so the history stays searchable.
+- When none fits, define your own: lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at most 64 characters. For example, kinds `security`, `data-loss`, `acme:perf`; origins `review_finding`, `bug_report`, `signal`.
+- Once you have named something, reuse the same name in later contracts, so the history stays consistent.
 
 ## When something was missed
 
@@ -90,8 +96,9 @@ A frozen contract never changes. To change any obligation or check, bump `versio
 
 - By default, in a SQLite file in your user data folder. Nothing needs to run.
 - `--store postgres://…` uses a Postgres database (tables in their own schema); `--store memory` keeps nothing.
-- `--server URL` uses a running `oss-verdict-server`, which can list the verdicts that weighed a decision: `GET /v1/verdicts?tenant=T&decision_ref=D`.
-- oss-verdict never reads `$DATABASE_URL`.
+- `--server URL` uses a running `oss-verdict-server`. The server takes its store from `$DATABASE_URL` (for example `sqlite:///path/to/verdicts.db`) and listens on `$OSS_VERDICT_ADDR` (default `0.0.0.0:8080`; set `127.0.0.1:8080` to keep it local).
+- The server lists the verdicts that weighed a decision, newest first: `GET /v1/verdicts?tenant=local&decision_ref=D` (`local` is the default organization; `limit` up to 1000, and `before=<smallest id>` for the next page).
+- The `oss-verdict` command never reads `$DATABASE_URL`, which usually belongs to your application.
 
 ## Installing this skill
 

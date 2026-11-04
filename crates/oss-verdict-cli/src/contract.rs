@@ -59,7 +59,8 @@ pub struct Check {
     pub id: String,
     pub run: String,
     /// Text that must appear in the output for a pass, so a command that
-    /// exits 0 without doing the work (for example running zero tests) fails.
+    /// exits 0 without doing its work fails. It is matched as plain text; to
+    /// fail a run that tested nothing, choose text such a run would not print.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
     /// Always frozen explicitly, so the default can never change a frozen
@@ -94,8 +95,8 @@ pub struct ObligationSpec {
     #[serde(default = "default_coverage")]
     pub required_coverage: String,
     /// The decision this obligation enforces (a decision-log id, an ADR path,
-    /// an issue URL). Verdicts can be looked up by it.
-    #[serde(default)]
+    /// an issue URL). The service can list the verdicts that weighed it
+    /// (`GET /v1/verdicts?decision_ref=`).
     pub decision_ref: Option<String>,
 }
 
@@ -186,19 +187,13 @@ impl ContractFile {
                     o.id, o.check
                 ));
             }
-            if o.decision_ref
-                .as_deref()
-                .is_some_and(|d| d.trim().is_empty())
-            {
-                return Err(format!(
-                    "obligation `{}`: `decision_ref` must not be empty; leave it out instead",
-                    o.id
-                ));
-            }
         }
         if !self.obligations.iter().any(|o| o.mandatory) {
             return Err("at least one obligation must be mandatory".into());
         }
+        // The schema's own rules (decision_ref, names), worded as it words them.
+        oss_verdict_schema::obligation::validate_obligations(&self.obligations())
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 

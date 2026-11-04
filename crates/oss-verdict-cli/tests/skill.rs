@@ -5,7 +5,7 @@
 use oss_verdict_cli::{
     EXIT_ACCEPT, EXIT_ERROR, EXIT_REJECT, EXIT_UNAVAILABLE, EXIT_UNDECIDED, SKILL,
 };
-use oss_verdict_schema::obligation::{ObligationKind, ObligationOrigin};
+use oss_verdict_schema::obligation::{ObligationKind, ObligationOrigin, MAX_NAME_LEN};
 use std::process::Command;
 
 const FILE: &str = concat!(
@@ -66,18 +66,65 @@ fn skill_names_every_command_and_exit_code() {
             "the skill does not name `{c}`"
         );
     }
-    for code in [
-        EXIT_ACCEPT,
-        EXIT_REJECT,
-        EXIT_UNDECIDED,
-        EXIT_ERROR,
-        EXIT_UNAVAILABLE,
+    // Each code on its own line, with its meaning, as `oss-verdict -h` states it.
+    for (code, meaning) in [
+        (EXIT_ACCEPT, "accept"),
+        (EXIT_REJECT, "reject"),
+        (EXIT_UNDECIDED, "undecided"),
+        (EXIT_ERROR, "error"),
+        (EXIT_UNAVAILABLE, "unavailable"),
     ] {
         assert!(
-            SKILL.contains(&format!("   - `{code}` ")),
-            "exit code {code} is not listed"
+            SKILL.contains(&format!("   - `{code}` {meaning}:")),
+            "exit code {code} is not listed as {meaning}"
+        );
+        assert!(
+            oss_verdict(&["-h"]).contains(&format!("{code} {meaning}")),
+            "-h does not call {code} {meaning}"
         );
     }
+}
+
+#[test]
+fn skill_states_what_trips_agents_up() {
+    for fact in [
+        // A verdict does not change by running again.
+        "**A verdict is final for its files in its environment.**",
+        "Running again on unchanged files reprints it and runs nothing",
+        // `expect` is plain text and does not count tests.
+        "`test result: ok` still matches a run with zero tests",
+        // `limitations` lives on an obligation; a top-level one is refused.
+        "in the `limitations` of the closest obligation",
+        // Scripts as commands, and what dash does otherwise.
+        "Run tools and scripts as commands",
+        // Build output is ignored, not committed.
+        "Commit lock files, and git-ignore build output",
+        // Every cause of exit 3.
+        "not frozen, or edited without bumping `version`",
+        "checks that changed the files being judged",
+        // Only the server reads DATABASE_URL.
+        "The `oss-verdict` command never reads `$DATABASE_URL`",
+        "The server takes its store from `$DATABASE_URL`",
+        "at least one obligation must be mandatory",
+    ] {
+        assert!(SKILL.contains(fact), "the skill no longer says: {fact}");
+    }
+    // A top-level `limitations` really is refused, so the advice matters.
+    let dir = std::env::temp_dir().join(format!("oss-verdict-skill-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".oss-verdict")).unwrap();
+    std::fs::write(
+        dir.join(".oss-verdict/contract.toml"),
+        "project = \"p\"\nthread = \"t\"\nversion = 1\nlimitations = \"x\"\n\n[[check]]\nid = \"c\"\nrun = \"true\"\n\n[[obligation]]\nid = \"o\"\nclaim = \"c\"\nfalsifier = \"f\"\ncheck = \"c\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oss-verdict"))
+        .args(["freeze", "--store", "memory"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_ERROR));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("limitations"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -91,6 +138,9 @@ fn skill_says_kinds_are_open_and_how_to_add_what_was_missed() {
     assert!(SKILL.contains("## Kinds and origins are yours"));
     assert!(SKILL.contains("define your own"));
     // The rule the skill states is the rule the schema enforces.
+    assert!(SKILL.contains(&format!(
+        "lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at most {MAX_NAME_LEN} characters"
+    )));
     for example in [
         "security",
         "data-loss",

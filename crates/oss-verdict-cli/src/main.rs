@@ -255,7 +255,8 @@ async fn run(command: Command) -> Result<i32> {
             let api = at.connect(&p).await?;
             let stored = flow::freeze(&api, &p).await;
             api.close().await;
-            println!("{} {}", p.label(), stored?.contract.digest);
+            let line = format!("{} {}\n", p.label(), stored?.contract.digest);
+            emit(line.as_bytes(), "the frozen digest")?;
             Ok(0)
         }
         Command::Run {
@@ -296,15 +297,14 @@ async fn run(command: Command) -> Result<i32> {
             }
         }
         Command::Completions { shell } => {
-            let mut out = std::io::stdout().lock();
-            clap_complete::generate(shell, &mut Cli::command(), "oss-verdict", &mut out);
+            // Generated into memory: the generator panics on a write error.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "oss-verdict", &mut script);
+            emit(&script, "the completion script")?;
             Ok(0)
         }
         Command::Skill => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(oss_verdict_cli::SKILL.as_bytes())
-                .and_then(|()| out.flush())
-                .map_err(|e| Error::Local(format!("writing the skill: {e}")))?;
+            emit(oss_verdict_cli::SKILL.as_bytes(), "the skill")?;
             Ok(0)
         }
     }
@@ -315,9 +315,18 @@ fn print(r: &Report, format: Format) -> Result<i32> {
     for note in &r.notes {
         eprintln!("oss-verdict: note: {note}");
     }
-    let mut out = std::io::stdout().lock();
-    out.write_all(render::output(r, format).as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(|e| Error::Local(format!("writing the verdict: {e}")))?;
+    emit(render::output(r, format).as_bytes(), "the verdict")?;
     Ok(r.exit_code())
+}
+
+/// Write to stdout. A reader that went away (`| head`, `| true`) is not an
+/// error: the command still exits with its own code.
+fn emit(bytes: &[u8], what: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(Error::Local(format!("writing {what}: {e}")))
+        }
+        _ => Ok(()),
+    }
 }
