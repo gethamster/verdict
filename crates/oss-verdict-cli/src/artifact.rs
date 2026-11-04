@@ -159,15 +159,33 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
 }
 
 /// The paths that differ between two digests of the same directory.
-pub fn changed(before: &Artifact, after: &Artifact) -> Vec<String> {
+pub fn changed(before: &Artifact, after: &Artifact) -> Vec<Change> {
+    let unknown = |what: String| {
+        vec![Change {
+            path: what,
+            how: How::Changed,
+        }]
+    };
     match (&before.kind, &after.kind) {
         (Kind::GitTree { tree: a, top, .. }, Kind::GitTree { tree: b, .. }) => git_out(
             top,
-            &["diff-tree", "-r", "--name-only", "--no-renames", a, b],
+            &["diff-tree", "-r", "--name-status", "--no-renames", a, b],
             None,
         )
-        .map(|s| s.lines().map(str::to_owned).collect())
-        .unwrap_or_else(|e| vec![format!("(could not list them: {e})")]),
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(status, path)| Change {
+                    path: path.to_owned(),
+                    how: match status {
+                        "A" => How::Created,
+                        "D" => How::Deleted,
+                        _ => How::Changed,
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_else(|e| unknown(format!("(could not list them: {e})"))),
         (Kind::Manifest { files: a }, Kind::Manifest { files: b }) => {
             let index = |fs: &[Entry]| -> BTreeMap<String, (&'static str, String)> {
                 fs.iter()
@@ -180,9 +198,44 @@ pub fn changed(before: &Artifact, after: &Artifact) -> Vec<String> {
                 .chain(b.keys())
                 .filter(|p| a.get(*p) != b.get(*p))
                 .collect();
-            paths.into_iter().cloned().collect()
+            paths
+                .into_iter()
+                .map(|p| Change {
+                    path: p.clone(),
+                    how: match (a.contains_key(p), b.contains_key(p)) {
+                        (false, _) => How::Created,
+                        (_, false) => How::Deleted,
+                        _ => How::Changed,
+                    },
+                })
+                .collect()
         }
-        _ => vec!["(the artifact kind changed)".into()],
+        _ => unknown("(the artifact kind changed)".into()),
+    }
+}
+
+/// One file that differs between two digests of the same project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub how: How,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Created,
+    Changed,
+    Deleted,
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = match self.how {
+            How::Created => "created",
+            How::Changed => "changed",
+            How::Deleted => "deleted",
+        };
+        write!(f, "{} ({how})", self.path)
     }
 }
 

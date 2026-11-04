@@ -1,10 +1,10 @@
 //! The `oss-verdict` command line, as a library so the flow can be tested
 //! without spawning processes.
 //!
-//! The CLI is a thin client of the service's HTTP API. Records are kept only
-//! by a running service (`--server`); for a run that keeps nothing, the same
-//! API runs in this process over an in-memory store. Either way the service's
-//! own rules decide.
+//! The CLI is a thin client of the service's HTTP API. By default the API
+//! runs in this process over a local store (a SQLite file; see [`place`]);
+//! `--server` uses a running service instead. Either way the service's own
+//! rules decide.
 
 pub mod api;
 pub mod artifact;
@@ -12,7 +12,9 @@ pub mod check;
 pub mod contract;
 pub mod demo;
 pub mod flow;
+pub mod init;
 pub mod intoto;
+pub mod place;
 pub mod render;
 
 use oss_verdict_schema::verdict::Decision;
@@ -27,6 +29,15 @@ pub enum Error {
     /// could not run.
     #[error("{0}")]
     Local(String),
+    /// Nothing answers at the `--server` address.
+    #[error(
+        "no oss-verdict service answers at {0}. Start `oss-verdict-server` there, or drop \
+         --server and unset $OSS_VERDICT_SERVER to keep records locally."
+    )]
+    NoService(String),
+    /// The chosen store does not answer. Retrying may work.
+    #[error("{0}")]
+    StoreUnreachable(String),
     /// The service could not be reached, or is busy with the same request.
     /// Retrying may work.
     #[error("unavailable: {0}")]
@@ -47,7 +58,9 @@ pub enum Error {
 impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Unavailable(_) => EXIT_UNAVAILABLE,
+            Self::Unavailable(_) | Self::NoService(_) | Self::StoreUnreachable(_) => {
+                EXIT_UNAVAILABLE
+            }
             _ => EXIT_ERROR,
         }
     }

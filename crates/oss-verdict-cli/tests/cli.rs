@@ -65,7 +65,7 @@ async fn cli(args: &[&str], dir: Option<&Path>) -> Ran {
     let mut c = bin();
     c.args(args);
     if let Some(d) = dir {
-        c.arg("--dir").arg(d);
+        c.arg(d);
     }
     ran(c).await
 }
@@ -93,7 +93,7 @@ async fn exit_codes_are_total() {
     ] {
         assert_eq!(exit_code(d), code, "{d:?}");
     }
-    let run = ["run", "--ephemeral", "--quiet"];
+    let run = ["run", "--store", "memory", "--quiet"];
     let accept = cli(&run, Some(&project_dir("x-accept", "true"))).await;
     assert_eq!(accept.code, 0, "{}", accept.stderr);
     let reject = cli(&run, Some(&project_dir("x-reject", "false"))).await;
@@ -106,8 +106,8 @@ async fn exit_codes_are_total() {
     let dir = project_dir("x-usage", "true");
     for args in [
         &["run", "--bogus"][..],
-        &["run", "--ephemeral", "--format", "yaml"],
-        &["run", "--ephemeral", "--server", "http://x"],
+        &["run", "--store", "memory", "--format", "yaml"],
+        &["run", "--store", "memory", "--server", "http://x"],
     ] {
         let r = cli(args, Some(&dir)).await;
         assert_eq!(r.code, 3, "{args:?}: {}", r.stderr);
@@ -119,7 +119,7 @@ async fn exit_codes_are_total() {
 
     // No verdict yet: 2. No service: 4.
     let url = serve(mem_app()).await;
-    let r = cli(&["verdict", "show", "--server", &url], Some(&dir)).await;
+    let r = cli(&["show", "--server", &url], Some(&dir)).await;
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.contains("no verdict"), "{}", r.stderr);
     let r = cli(&["run", "--server", &closed_port()], Some(&dir)).await;
@@ -135,29 +135,144 @@ async fn exit_codes_are_total() {
     assert_eq!(child.status.code(), Some(3), "a panic did not exit 3");
 }
 
-#[tokio::test]
-async fn persistence_goes_through_a_service() {
-    let dir = project_dir("service", "true");
-    // Without --server the CLI uses $OSS_VERDICT_SERVER; DATABASE_URL is
-    // never opened, whatever it says.
-    let mut c = bin();
-    c.args(["run", "--quiet", "--dir"])
-        .arg(&*dir)
-        .env("OSS_VERDICT_SERVER", closed_port())
-        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none");
-    let r = ran(c).await;
-    assert_eq!(r.code, 4, "{}", r.stderr);
-    assert!(
-        r.stderr.contains("Run the service") && r.stderr.contains("--ephemeral"),
-        "{}",
+/// A failure ends the command with one line on stderr that names what failed
+/// and the flag or variable that changes it, in our words.
+fn one_line_fix(r: &Ran, code: i32, says: &[&str], what: &str) {
+    assert_eq!(r.code, code, "{what}: {}", r.stderr);
+    assert!(r.stdout.is_empty(), "{what}: {}", r.stdout);
+    assert_eq!(
+        r.stderr.trim_end().lines().count(),
+        1,
+        "{what}: {}",
         r.stderr
     );
-    assert!(
-        !r.stderr.to_lowercase().contains("postgres"),
-        "{}",
-        r.stderr
-    );
+    for s in says {
+        assert!(r.stderr.contains(s), "{what}: no {s:?} in {}", r.stderr);
+    }
+    for library in [
+        "error sending request",
+        "reqwest",
+        "sqlx",
+        "error returned from database",
+        "os error",
+    ] {
+        assert!(
+            !r.stderr.contains(library),
+            "{what}: library text in {}",
+            r.stderr
+        );
+    }
+}
 
+#[tokio::test]
+async fn errors_name_the_fix() {
+    let dir = project_dir("errors", "true");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut c = bin();
+        c.args(["run", "--quiet"]).args(args).arg(&*dir);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        ran(c)
+    };
+
+    // A service that does not answer: 4, and $DATABASE_URL is never tried.
+    let closed = closed_port();
+    let r = run(&["--server", &closed], &[]).await;
+    one_line_fix(
+        &r,
+        4,
+        &[&closed, "--server", "$OSS_VERDICT_SERVER"],
+        "--server",
+    );
+    let r = run(
+        &[],
+        &[
+            ("OSS_VERDICT_SERVER", &closed),
+            ("DATABASE_URL", "postgres://app:s3cret@127.0.0.1:1/app"),
+        ],
+    )
+    .await;
+    one_line_fix(&r, 4, &[&closed], "$OSS_VERDICT_SERVER");
+    assert!(!r.stderr.contains("postgres"), "{}", r.stderr);
+
+    // A Postgres that does not answer: 4, with the password left out.
+    let pg = format!(
+        "postgres://app:s3cret@{}/app",
+        closed.trim_start_matches("http://")
+    );
+    let r = run(&["--store", &pg], &[]).await;
+    one_line_fix(
+        &r,
+        4,
+        &[
+            "nothing answers at postgres://app@",
+            "--store",
+            "$OSS_VERDICT_STORE",
+        ],
+        "pg",
+    );
+    assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
+
+    // A path or URL that is wrong: 3.
+    let r = run(
+        &["--store", "sqlite:///nonexistent/oss-verdict/verdicts.db"],
+        &[],
+    )
+    .await;
+    one_line_fix(
+        &r,
+        3,
+        &["/nonexistent/oss-verdict", "--store", "$OSS_VERDICT_STORE"],
+        "unwritable",
+    );
+    let r = run(&["--store", "mysql://h/db"], &[]).await;
+    one_line_fix(
+        &r,
+        3,
+        &["sqlite://PATH", "postgres://", "memory"],
+        "unknown store",
+    );
+    let r = run(&[], &[]).await;
+    one_line_fix(
+        &r,
+        3,
+        &[common::NO_HOME, "--store"],
+        "no usable home for the default store",
+    );
+    let r = run(
+        &[],
+        &[
+            ("OSS_VERDICT_STORE", "memory"),
+            ("OSS_VERDICT_SERVER", &closed),
+        ],
+    )
+    .await;
+    one_line_fix(
+        &r,
+        3,
+        &["$OSS_VERDICT_STORE", "$OSS_VERDICT_SERVER"],
+        "both set",
+    );
+    let not_sqlite = temp("not-sqlite");
+    let file = not_sqlite.join("verdicts.db");
+    std::fs::write(
+        &file,
+        "this is not a database, and is long enough to be read as a header",
+    )
+    .unwrap();
+    let r = run(&["--store", &format!("sqlite://{}", file.display())], &[]).await;
+    one_line_fix(
+        &r,
+        3,
+        &["--store", "not a SQLite database"],
+        "not a database",
+    );
+}
+
+#[tokio::test]
+async fn through_a_service() {
+    let dir = project_dir("service", "true");
     // Through a running service: freeze, run, show.
     let url = serve(mem_app()).await;
     let at = ["--server", url.as_str()];
@@ -170,7 +285,7 @@ async fn persistence_goes_through_a_service() {
     );
     let run = cli(&[&["run", "--quiet"][..], &at].concat(), Some(&dir)).await;
     assert_eq!(run.code, 0, "{}", run.stderr);
-    let show = cli(&[&["verdict", "show"][..], &at].concat(), Some(&dir)).await;
+    let show = cli(&[&["show"][..], &at].concat(), Some(&dir)).await;
     assert_eq!(show.code, 0, "{}", show.stderr);
 }
 
@@ -281,7 +396,7 @@ async fn malformed_server_replies_are_errors() {
         (
             "a bare 404",
             bare_404.clone(),
-            &["verdict", "show"],
+            &["show"],
             "is this an oss-verdict",
         ),
         (
@@ -371,7 +486,7 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     let url = serve(mem_app()).await;
     let at = ["--server", url.as_str()];
     let show = |env: &'static str| {
-        let args = [&["verdict", "show", "--env", env][..], &at].concat();
+        let args = [&["show", "--env", env][..], &at].concat();
         let dir: &Path = &dir;
         let dir = dir.to_owned();
         async move { cli(&args, Some(&dir)).await }
@@ -434,7 +549,7 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     );
     let run = |slow: bool| {
         let mut c = bin();
-        c.args(["run", "--quiet", "--env", "e", "--server", &url, "--dir"])
+        c.args(["run", "--quiet", "--env", "e", "--server", &url])
             .arg(&*race);
         if slow {
             c.env("SLOW_FAIL", "1");
@@ -477,7 +592,7 @@ async fn signals_stop_checks_and_exit_3() {
         )
         .unwrap();
         let mut c = bin();
-        c.args(["run", "--ephemeral", "--quiet", "--dir"])
+        c.args(["run", "--store", "memory", "--quiet"])
             .arg(&*dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -514,7 +629,7 @@ async fn signals_stop_checks_and_exit_3() {
     );
     let mut c = tokio::process::Command::new("sh");
     c.arg("-c")
-        .arg("trap '' HUP INT; exec \"$0\" run --ephemeral --quiet --dir \"$1\"")
+        .arg("trap '' HUP INT; exec \"$0\" run --store memory --quiet \"$1\"")
         .arg(env!("CARGO_BIN_EXE_oss-verdict"))
         .arg(&*dir);
     let r = ran(c).await;
@@ -567,7 +682,7 @@ async fn server_path_matches_in_process() {
     assert_eq!(record, stored, "--format json is not the stored record");
 
     let show = |format: &'static str| {
-        let args = [&["verdict", "show", "--format", format][..], &server].concat();
+        let args = [&["show", "--format", format][..], &server].concat();
         let dir: &Path = &dir;
         let dir = dir.to_owned();
         async move { cli(&args, Some(&dir)).await }
@@ -576,13 +691,13 @@ async fn server_path_matches_in_process() {
     assert_eq!((shown.code, &shown.stdout), (0, &run.stdout));
 
     // In process (a fresh in-memory store) judges the same way.
-    let local = cli(&["run", "--quiet", "--ephemeral"], Some(&dir)).await;
+    let local = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
     let remote = show("markdown").await;
     assert_eq!((local.code, remote.code), (0, 0));
     assert_eq!(untimed(&local.stdout), untimed(&remote.stdout));
 
     let local = cli(
-        &["run", "--quiet", "--ephemeral", "--format", "in-toto"],
+        &["run", "--quiet", "--store", "memory", "--format", "in-toto"],
         Some(&dir),
     )
     .await;
@@ -597,4 +712,184 @@ async fn server_path_matches_in_process() {
         remote["predicate"]["verdict"]["obligations"]
     );
     assert_eq!(remote["predicate"]["verdict"], stored);
+}
+
+#[tokio::test]
+async fn init_fits_the_project() {
+    for (manifest, run) in [
+        ("Cargo.toml", "cargo test"),
+        ("go.mod", "go test ./..."),
+        ("pyproject.toml", "pytest"),
+        ("package.json", "npm test"),
+    ] {
+        let dir = empty(manifest);
+        std::fs::write(dir.join(manifest), "").unwrap();
+        let r = cli(&["init"], Some(&dir)).await;
+        assert_eq!(r.code, 0, "{manifest}: {}", r.stderr);
+        assert!(
+            r.stderr.contains(&format!("`{run}`")) && r.stderr.contains("oss-verdict freeze"),
+            "{manifest}: {}",
+            r.stderr
+        );
+        let written = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let contract: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(
+            contract["check"][0]["run"].as_str(),
+            Some(run),
+            "{manifest}"
+        );
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            contract["project"].as_str(),
+            Some(name),
+            "named after its folder"
+        );
+    }
+
+    // An unknown project gets a check that fails until it is set, so a fresh
+    // contract can never pass without testing anything.
+    let dir = empty("unknown");
+    let r = cli(&["init"], Some(&dir)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("fails until you do") && r.stderr.contains("oss-verdict freeze"));
+    let verdict = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    assert_eq!(verdict.code, 1, "{}{}", verdict.stdout, verdict.stderr);
+    assert!(
+        verdict.stdout.starts_with("## oss-verdict: REJECT"),
+        "{}",
+        verdict.stdout
+    );
+
+    // An existing contract is never overwritten.
+    let before = std::fs::read(dir.join(FILE)).unwrap();
+    let again = cli(&["init"], Some(&dir)).await;
+    assert_eq!(again.code, 3, "{}", again.stderr);
+    assert!(again.stderr.contains("already exists"), "{}", again.stderr);
+    assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn completions_for_every_shell() {
+    for (shell, marker) in [
+        ("bash", "complete -F"),
+        ("zsh", "#compdef oss-verdict"),
+        ("fish", "complete -c oss-verdict"),
+        ("powershell", "Register-ArgumentCompleter"),
+        ("elvish", "edit:completion:arg-completer"),
+    ] {
+        let r = cli(&["completions", shell], None).await;
+        assert_eq!(r.code, 0, "{shell}: {}", r.stderr);
+        assert!(r.stdout.contains(marker), "{shell}: no {marker:?}");
+        for command in ["freeze", "run", "show"] {
+            assert!(r.stdout.contains(command), "{shell}: no {command}");
+        }
+    }
+    let r = cli(&["completions", "tcsh"], None).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        assert!(r.stderr.contains(shell), "{}", r.stderr);
+    }
+}
+
+/// The fenced block between `<!-- quickstart -->` and `<!-- /quickstart -->`
+/// in the README.
+fn readme_quickstart() -> String {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
+    let start = readme
+        .find("<!-- quickstart -->")
+        .expect("a quickstart marker");
+    let end = readme
+        .find("<!-- /quickstart -->")
+        .expect("a quickstart end marker");
+    let block = &readme[start..end];
+    let body = block.split_once("```sh\n").expect("a sh block").1;
+    body.split_once("```").expect("a closed block").0.to_owned()
+}
+
+#[tokio::test]
+async fn readme_quickstart_runs_verbatim() {
+    let script = readme_quickstart();
+    // A fresh Rust project under git, with its lock file, as most are.
+    let (home, root) = (empty("rq-home"), empty("rq"));
+    let project = root.join("project");
+    let cargo = std::process::Command::new("cargo")
+        .args(["new", "--lib", "--vcs", "none", "--name", "project"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        cargo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cargo.stderr)
+    );
+    let lock = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    std::fs::write(project.join(".gitignore"), "/target\n").unwrap();
+    git_repo(&project);
+
+    // PATH: the binary, git, a POSIX shell and the Rust toolchain; no service.
+    let bin_dir = empty("rq-path");
+    let which = |tool: &str| {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .unwrap();
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    };
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_oss-verdict"),
+        bin_dir.join("oss-verdict"),
+    )
+    .unwrap();
+    for tool in ["git", "sh"] {
+        std::os::unix::fs::symlink(which(tool), bin_dir.join(tool)).unwrap();
+    }
+    // The Rust toolchain: cargo's own folder, and the C linker it calls
+    // (plus xcrun, which finds the SDK on macOS).
+    let mut dirs = vec![
+        bin_dir.to_path_buf(),
+        which("cargo").parent().unwrap().to_owned(),
+    ];
+    for tool in ["cc", "xcrun"] {
+        let p = which(tool);
+        if let Some(d) = p.parent().filter(|_| p.is_file()) {
+            dirs.push(d.to_owned());
+        }
+    }
+    let path = std::env::join_paths(dirs).unwrap();
+
+    let real_home = std::env::var("HOME").unwrap();
+    let toolchain =
+        |var: &str, dir: &str| std::env::var(var).unwrap_or_else(|_| format!("{real_home}/{dir}"));
+    let mut sh = tokio::process::Command::new(which("sh"));
+    sh.args(["-e", "-c", &script])
+        .current_dir(&project)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &*home)
+        .env("CARGO_HOME", toolchain("CARGO_HOME", ".cargo"))
+        .env("RUSTUP_HOME", toolchain("RUSTUP_HOME", ".rustup"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let r = ran(sh).await;
+    assert_eq!(
+        r.code, 0,
+        "the quickstart failed:\n{}\n{}",
+        r.stdout, r.stderr
+    );
+    let last = r.stdout.rfind("## oss-verdict: ").expect("a verdict");
+    assert!(
+        r.stdout[last..].starts_with("## oss-verdict: ACCEPT"),
+        "the quickstart did not end with ACCEPT:\n{}",
+        r.stdout
+    );
 }

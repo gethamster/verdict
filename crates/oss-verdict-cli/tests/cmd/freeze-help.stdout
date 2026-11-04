@@ -1,0 +1,9 @@
+Freeze the contract, before the work
+
+Usage: oss-verdict freeze [OPTIONS] [DIR]
+
+Arguments:
+  [DIR]  The project directory [default: .]
+
+Options:
+  -h, --help  Print help (see more with '--help')

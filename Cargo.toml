@@ -35,3 +35,9 @@ proptest = "1"
 oss-verdict-cli = { path = "crates/oss-verdict-cli" }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+# Shipped binaries: small, with every crate optimized together.
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

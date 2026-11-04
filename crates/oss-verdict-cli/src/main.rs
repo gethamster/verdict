@@ -1,21 +1,39 @@
-use clap::{error::ErrorKind, Parser, Subcommand};
-use oss_verdict_cli::api::{default_server, Api};
+use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use oss_verdict_cli::artifact::Source;
-use oss_verdict_cli::contract::{Project, FILE, TEMPLATE};
+use oss_verdict_cli::contract::Project;
 use oss_verdict_cli::flow::{self, Options, Report};
+use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
-use oss_verdict_cli::{check, demo, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
+use oss_verdict_cli::{check, demo, init, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Check whether agent work stays done: freeze obligations before the work,
-/// run the checks that prove them, and get a verdict per artifact.
-///
-/// Exit codes: 0 accept, 1 reject, 2 undecided (more evidence needed, no
-/// verdict yet, or not settled by this run), 3 error (including invalid
-/// arguments), 4 the service is unavailable (retry).
+const TOP: &str = "\
+{about}
+
+Start here:
+  oss-verdict demo      See it work on a sample project
+  oss-verdict init      Write a contract that runs this project's tests
+  oss-verdict freeze    Freeze it, before the work
+  oss-verdict run       After the work: run its checks and get a verdict
+
+{usage-heading} {usage}
+
+{all-args}{after-help}";
+
+const EXIT_CODES: &str = "\
+Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
+
+/// Check that agent work stays done: freeze what "done" means before the work,
+/// run the checks that prove it, and get a verdict for the exact files.
 #[derive(Parser)]
-#[command(name = "oss-verdict", version)]
+#[command(
+    name = "oss-verdict",
+    version,
+    help_template = TOP,
+    after_help = EXIT_CODES,
+    disable_help_subcommand = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -23,80 +41,122 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// See the whole loop on a sample project. Needs only a POSIX shell.
+    /// See the whole loop on a sample project; needs only a POSIX shell
     Demo,
-    /// Write a starter .oss-verdict/contract.toml.
+    /// Write a starter contract that runs this project's tests
+    ///
+    /// Writes .oss-verdict/contract.toml with one check: `cargo test`,
+    /// `go test ./...`, `pytest` or `npm test`, by the project's manifest. For
+    /// any other project the check fails until you set it. Never overwrites a
+    /// contract.
     Init {
-        /// The project directory to write it in.
-        #[arg(long, default_value = ".")]
+        /// The project directory
+        #[arg(value_name = "DIR", default_value = ".")]
         dir: PathBuf,
     },
-    /// Freeze the contract before the work. A frozen contract never changes;
-    /// to change it, bump `version` and freeze again.
+    /// Freeze the contract, before the work
+    ///
+    /// A frozen contract never changes. To change it, bump `version` in the
+    /// file and freeze again.
     Freeze {
         #[command(flatten)]
         at: At,
     },
-    /// Judge the current files against the frozen contract: run its checks
-    /// and issue a verdict. If these files already have one, it is shown and
-    /// nothing is run. If a check cannot run, nothing is recorded.
+    /// Run the frozen checks on these files and get a verdict
+    ///
+    /// If these files already have a verdict in this environment, it is shown
+    /// and nothing runs. If a check cannot run, nothing is recorded: fix the
+    /// cause and run again.
+    #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
         at: At,
-        /// Keep nothing: freeze and judge in an in-memory store for this run
-        /// only.
-        #[arg(long, conflicts_with = "server")]
-        ephemeral: bool,
-        /// The environment this run's evidence is collected in. Defaults to
-        /// $OSS_VERDICT_ENV, or the OS and architecture (e.g. macos-aarch64).
-        #[arg(long)]
-        env: Option<String>,
-        /// Do not copy check output to stderr.
+        /// Do not show check output
         #[arg(long, short)]
         quiet: bool,
+        /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        /// The environment this run's evidence is collected in. Default:
+        /// $OSS_VERDICT_ENV, else the OS and architecture (e.g. macos-aarch64)
+        #[arg(
+            long,
+            value_name = "ID",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        env: Option<String>,
     },
-    /// Show verdicts.
-    Verdict {
-        #[command(subcommand)]
-        command: VerdictCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum VerdictCommand {
-    /// Show the verdict for the current files, as it was judged. Exits like
-    /// `run`; 2 when there is no verdict yet.
+    /// Show the verdict for these files
+    ///
+    /// Exits like `run`, and 2 when these files have no verdict yet.
+    #[command(after_help = EXIT_CODES)]
     Show {
         #[command(flatten)]
         at: At,
-        /// The environment whose verdict to show. Defaults to $OSS_VERDICT_ENV,
-        /// or the OS and architecture.
-        #[arg(long)]
-        env: Option<String>,
+        /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
+        /// else the OS and architecture
+        #[arg(
+            long,
+            value_name = "ID",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        env: Option<String>,
+    },
+    /// Print a shell completion script
+    ///
+    /// For example, in zsh: `oss-verdict completions zsh > ~/.zfunc/_oss-verdict`.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
 }
 
-/// Which contract, files and service.
+/// Which files, contract and records.
 #[derive(clap::Args)]
 struct At {
-    /// The project directory whose files are judged (holds
-    /// .oss-verdict/contract.toml).
-    #[arg(long, default_value = ".")]
+    /// The project directory
+    #[arg(value_name = "DIR", default_value = ".")]
     dir: PathBuf,
-    /// The contract file, if not .oss-verdict/contract.toml under --dir.
-    #[arg(long)]
-    contract: Option<PathBuf>,
-    /// The oss-verdict service that keeps records. Defaults to
-    /// $OSS_VERDICT_SERVER, or http://127.0.0.1:8080.
-    #[arg(long)]
+    /// Where records are kept: sqlite://PATH, postgres://… or memory.
+    /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
+    #[arg(
+        long,
+        value_name = "URL",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    store: Option<String>,
+    /// Use a running oss-verdict-server instead of a local store. Default:
+    /// $OSS_VERDICT_SERVER
+    #[arg(
+        long,
+        value_name = "URL",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
     server: Option<String>,
-    /// The organization the contract belongs to.
-    #[arg(long, env = "OSS_VERDICT_TENANT", default_value = "local")]
+    /// The organization the contract belongs to
+    #[arg(
+        long,
+        env = "OSS_VERDICT_TENANT",
+        default_value = "local",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
     tenant: String,
+    /// The contract file, if not .oss-verdict/contract.toml in DIR
+    #[arg(
+        long,
+        value_name = "FILE",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    contract: Option<PathBuf>,
 }
 
 impl At {
@@ -107,8 +167,8 @@ impl At {
         }
     }
 
-    fn service(&self) -> Result<Api> {
-        Api::remote(&self.server.clone().unwrap_or_else(default_server))
+    fn place(&self) -> Result<Place> {
+        Place::choose(self.store.clone(), self.server.clone())
     }
 }
 
@@ -173,52 +233,41 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Init { dir } => {
-            let path = dir.join(FILE);
-            if path.exists() {
-                return Err(Error::Usage(format!("{} already exists", path.display())));
-            }
-            let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
-            std::fs::create_dir_all(path.parent().expect("FILE has a parent")).map_err(io)?;
-            std::fs::write(&path, TEMPLATE).map_err(io)?;
-            eprintln!(
-                "wrote {}; edit it, then freeze it with `oss-verdict freeze`",
-                path.display()
-            );
+            eprintln!("oss-verdict: {}", init::write(&dir)?);
             Ok(0)
         }
         Command::Freeze { at } => {
             let p = at.project()?;
-            let stored = flow::freeze(&at.service()?, &p).await?;
+            let api = at.place()?.connect().await?;
+            let stored = flow::freeze(&api, &p).await?;
             println!("{} {}", p.label(), stored.contract.digest);
             Ok(0)
         }
         Command::Run {
             at,
-            ephemeral,
-            env,
             quiet,
             format,
+            env,
         } => {
             let p = at.project()?;
-            let api = match ephemeral {
-                true => Api::memory(),
-                false => at.service()?,
-            };
+            let env = flow::env_or_default(env)?;
+            let place = at.place()?;
+            let api = place.connect().await?;
             let opts = Options {
-                env: flow::env_or_default(env)?,
+                env,
                 source: Source::Auto,
                 echo: !quiet,
-                freeze: ephemeral,
+                // Only a store that keeps nothing may freeze for the run.
+                freeze: place.keeps_nothing(),
             };
             let report = flow::run(&api, &p, &opts).await?;
             print(&report, format)
         }
-        Command::Verdict {
-            command: VerdictCommand::Show { at, env, format },
-        } => {
+        Command::Show { at, format, env } => {
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
-            match flow::show(&at.service()?, &p, Source::Auto, &env).await? {
+            let api = at.place()?.connect().await?;
+            match flow::show(&api, &p, Source::Auto, &env).await? {
                 Some(report) => print(&report, format),
                 None => {
                     eprintln!(
@@ -228,6 +277,11 @@ async fn run(command: Command) -> Result<i32> {
                     Ok(EXIT_UNDECIDED)
                 }
             }
+        }
+        Command::Completions { shell } => {
+            let mut out = std::io::stdout().lock();
+            clap_complete::generate(shell, &mut Cli::command(), "oss-verdict", &mut out);
+            Ok(0)
         }
     }
 }

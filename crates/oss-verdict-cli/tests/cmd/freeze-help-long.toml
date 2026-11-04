@@ -1,0 +1,2 @@
+bin.name = "oss-verdict"
+args = ["freeze", "--help"]

@@ -1,0 +1,23 @@
+Check that agent work stays done: freeze what "done" means before the work, run the checks that prove it, and get a verdict for the exact files
+
+Start here:
+  oss-verdict demo      See it work on a sample project
+  oss-verdict init      Write a contract that runs this project's tests
+  oss-verdict freeze    Freeze it, before the work
+  oss-verdict run       After the work: run its checks and get a verdict
+
+Usage: oss-verdict <COMMAND>
+
+Commands:
+  demo         See the whole loop on a sample project; needs only a POSIX shell
+  init         Write a starter contract that runs this project's tests
+  freeze       Freeze the contract, before the work
+  run          Run the frozen checks on these files and get a verdict
+  show         Show the verdict for these files
+  completions  Print a shell completion script
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).

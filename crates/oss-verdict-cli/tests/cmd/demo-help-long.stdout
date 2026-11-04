@@ -1,0 +1,6 @@
+See the whole loop on a sample project; needs only a POSIX shell
+
+Usage: oss-verdict demo
+
+Options:
+  -h, --help  Print help

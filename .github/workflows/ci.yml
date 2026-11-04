@@ -29,6 +29,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - name: migration check (apply from empty, idempotent)
-        run: cargo test -p oss-verdict-contract --test c5_migrations -- --ignored
+      - name: Postgres-backed tests (every store passes the same suite)
+        run: cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector
       - run: scripts/test-rename.sh

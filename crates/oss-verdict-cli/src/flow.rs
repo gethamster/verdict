@@ -1,9 +1,9 @@
-//! `oss-verdict freeze`, `run` and `verdict show`.
+//! `oss-verdict freeze`, `run` and `show`.
 //!
 //! Freezing and judging are separate. `freeze` freezes a contract file before
 //! the work. `run` judges the current files against the frozen contract with
 //! its frozen checks, and never freezes one itself, except in a throwaway
-//! in-memory store (`--ephemeral`, the demo) where nothing outlives the run.
+//! in-memory store (`--store memory`, the demo) where nothing outlives the run.
 //!
 //! `run` digests the files first. Files that already have a verdict in this
 //! environment are not run again, because a verdict is final for its contract,
@@ -81,7 +81,7 @@ pub struct Report {
     pub evidence: Vec<StoredEvidence>,
     pub artifact: Artifact,
     /// Whether this run settles the verdict: it weighed all of this run's
-    /// evidence. `verdict show` reports are settled.
+    /// evidence. `show` reports are settled.
     pub settled: bool,
     /// What the reader should know that is not in the records; printed to
     /// stderr.
@@ -222,11 +222,18 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     }
     let after = digest(p, opts.source).await?;
     if after.digest() != artifact.digest() {
+        let changes = artifact::changed(&artifact, &after);
+        let list: Vec<String> = changes.iter().map(ToString::to_string).collect();
+        let fix = if changes.iter().all(|c| c.how == artifact::How::Created) {
+            "Commit the new files if they belong to the project (a lock file usually does), \
+             or ignore them in git"
+        } else {
+            "Keep check output out of the project (in git, ignore it)"
+        };
         return Err(Error::Local(format!(
             "the checks changed the files they were judging, so their evidence would not \
-             describe one artifact. Changed: {}. Keep check output out of the project (in \
-             git, ignore it), then run again.",
-            artifact::changed(&artifact, &after).join(", ")
+             describe one set of files: {}. Nothing was recorded. {fix}, then run again.",
+            list.join(", ")
         )));
     }
 

@@ -1,0 +1,13 @@
+Print a shell completion script
+
+For example, in zsh: `oss-verdict completions zsh > ~/.zfunc/_oss-verdict`.
+
+Usage: oss-verdict completions <SHELL>
+
+Arguments:
+  <SHELL>
+          [possible values: bash, elvish, fish, powershell, zsh]
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

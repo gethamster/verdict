@@ -1,0 +1,31 @@
+Freeze the contract, before the work
+
+A frozen contract never changes. To change it, bump `version` in the file and freeze again.
+
+Usage: oss-verdict freeze [OPTIONS] [DIR]
+
+Arguments:
+  [DIR]
+          The project directory
+          
+          [default: .]
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+Advanced:
+      --store <URL>
+          Where records are kept: sqlite://PATH, postgres://… or memory. Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
+
+      --server <URL>
+          Use a running oss-verdict-server instead of a local store. Default: $OSS_VERDICT_SERVER
+
+      --tenant <TENANT>
+          The organization the contract belongs to
+          
+          [env: OSS_VERDICT_TENANT=]
+          [default: local]
+
+      --contract <FILE>
+          The contract file, if not .oss-verdict/contract.toml in DIR
