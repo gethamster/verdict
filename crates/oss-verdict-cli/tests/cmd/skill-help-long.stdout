@@ -1,0 +1,9 @@
+Print the agent skill: how an agent uses oss-verdict
+
+The copy that matches this binary. Put it where your agent reads skills, for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md`.
+
+Usage: oss-verdict skill
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

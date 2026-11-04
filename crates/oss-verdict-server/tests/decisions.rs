@@ -270,6 +270,12 @@ async fn decision_lookup_refuses_bad_queries() {
         ("?tenant=org&decision_ref=D-1&limit=1001", "limit"),
         ("?tenant=org&decision_ref=D-1&limit=ten", "limit"),
         ("?tenant=org&decision_ref=D-1&limit=-1", "limit"),
+        ("?tenant=org&decision_ref=D-1&limit=+5", "limit"),
+        ("?tenant=org&decision_ref=D-1&limt=5", "limt"),
+        ("?tenant=org&decision_ref=D-1&before=0", "before"),
+        ("?tenant=org&decision_ref=D-1&before=x", "before"),
+        ("?tenant=org&decision_ref=%20", "decision_ref"),
+        ("?tenant=%20&decision_ref=D-1", "tenant"),
     ] {
         let (s, body) = send(&app, "GET", &format!("/v1/verdicts{query}"), None).await;
         assert_eq!(s, 400, "{query}: {body}");
@@ -287,4 +293,102 @@ async fn decision_lookup_refuses_bad_queries() {
     )
     .await;
     assert_eq!(s, 200, "the largest page is allowed");
+}
+
+#[tokio::test]
+async fn every_verdict_is_reachable_by_paging() {
+    let app = app();
+    let obligations = json!([obligation("o1", Some("D-1"))]);
+    let mut issued = Vec::new();
+    for i in 0..101 {
+        let v = judged(&app, "org", 1, obligations.clone(), &format!("env-{i}")).await;
+        issued.push(v["id"].as_i64().unwrap());
+    }
+    issued.reverse(); // newest first
+
+    let ids = |list: &Value| -> Vec<i64> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["verdict"]["id"].as_i64().unwrap())
+            .collect()
+    };
+    let (_, first) = send(
+        &app,
+        "GET",
+        "/v1/verdicts?tenant=org&decision_ref=D-1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids(&first),
+        issued[..100],
+        "the default page is the newest 100"
+    );
+
+    // Page by `before` until a short page: every verdict once, newest first.
+    let mut seen: Vec<i64> = Vec::new();
+    let mut before = None::<i64>;
+    loop {
+        let path = match before {
+            None => "/v1/verdicts?tenant=org&decision_ref=D-1&limit=7".to_owned(),
+            Some(b) => format!("/v1/verdicts?tenant=org&decision_ref=D-1&limit=7&before={b}"),
+        };
+        let (s, page) = send(&app, "GET", &path, None).await;
+        assert_eq!(s, 200, "{page}");
+        let page = ids(&page);
+        seen.extend(&page);
+        if page.len() < 7 {
+            break;
+        }
+        before = page.last().copied();
+    }
+    assert_eq!(seen, issued, "every verdict exactly once, in order");
+}
+
+#[tokio::test]
+async fn decision_ref_rule_holds_for_freeze_and_query() {
+    let app = app();
+    for (bad, says) in [
+        (" D-1", "must not start or end with whitespace"),
+        ("D-1\n", "must not start or end with whitespace"),
+        ("D\t1", "must not contain control characters"),
+        ("", "must not be empty"),
+    ] {
+        let (s, body) = send(
+            &app,
+            "POST",
+            "/v1/contracts",
+            Some(json!({
+                "tenant": "org", "project": "p", "thread": "x", "version": 1,
+                "checks": [], "obligations": [obligation("o1", Some(bad))],
+                "decision_refs": [], "content_hashes": {}, "author_model": "m"
+            })),
+        )
+        .await;
+        assert_eq!(s, 400, "{bad:?}: {body}");
+        let msg = body["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!("decision_ref {says}")),
+            "{bad:?}: {msg}"
+        );
+    }
+    for (query, says) in [
+        ("%20D-1", "must not start or end with whitespace"),
+        ("D-1%0A", "must not start or end with whitespace"),
+        ("D%091", "must not contain control characters"),
+    ] {
+        let (s, body) = send(
+            &app,
+            "GET",
+            &format!("/v1/verdicts?tenant=org&decision_ref={query}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, 400, "{query}: {body}");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(says),
+            "{query}: {body}"
+        );
+    }
 }

@@ -1,9 +1,9 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
 use crate::{
-    ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
-    NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
-    StoredVerdict,
+    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
+    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredVerdict,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -316,9 +316,7 @@ impl Store for MemStore {
 
     async fn verdicts_for_decision(
         &self,
-        tenant_id: &str,
-        decision_ref: &str,
-        limit: u32,
+        f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError> {
         self.up()?;
         let citing: std::collections::HashSet<i64> = self
@@ -326,8 +324,8 @@ impl Store for MemStore {
             .lock()
             .expect("lock")
             .iter()
-            .filter(|c| c.contract.key.tenant == tenant_id)
-            .filter(|c| !c.obligations_citing(decision_ref).is_empty())
+            .filter(|c| c.contract.key.tenant == f.tenant_id)
+            .filter(|c| !c.obligations_citing(&f.decision_ref).is_empty())
             .map(|c| c.id)
             .collect();
         // Ids are assigned in insertion order, so reversed is newest first.
@@ -337,8 +335,11 @@ impl Store for MemStore {
             .expect("lock")
             .iter()
             .rev()
-            .filter(|v| v.verdict.tenant_id == tenant_id && citing.contains(&v.verdict.contract_id))
-            .take(limit as usize)
+            .filter(|v| f.before.is_none_or(|b| v.id < b))
+            .filter(|v| {
+                v.verdict.tenant_id == f.tenant_id && citing.contains(&v.verdict.contract_id)
+            })
+            .take(f.limit as usize)
             .cloned()
             .collect())
     }

@@ -14,12 +14,15 @@ ClickHouse holds raw OTel data and oss-verdict only reads it. Everything oss-ver
 
 A contract is frozen before work starts. It names the tenant, project, thread and version, and lists its obligations. Each obligation has:
 
-- a `claim`, a `kind` (outcome, preservation, integration, lifecycle, efficiency, provenance, authorization or reversibility) and a `mandatory` flag;
+- a `claim`, a `kind` and a `mandatory` flag;
+- an `origin`: where the obligation came from;
 - an `evidence_requirement`: the `producer` whose evidence counts, the coverage it needs, and an optional `min_confidence`;
 - an `acceptance_rule` and a `falsifier`;
 - optionally, a `decision_ref`: the decision this obligation enforces, in whatever scheme the project uses (a decision-log id, an ADR path, an issue URL).
 
-The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed, and an obligation without a `decision_ref` serializes as it did before the field existed. Obligation ids must be unique, and a `decision_ref`, when present, must not be empty.
+The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed, and an obligation without a `decision_ref` has no such key, so its digest is unaffected. Obligation ids must be unique. A `decision_ref`, when present, is matched exactly, so it must not be empty, start or end with whitespace, or contain control characters, and is at most 512 characters.
+
+**Kinds and origins can be your own.** The known kinds are `outcome`, `preservation`, `integration`, `lifecycle`, `efficiency`, `provenance`, `authorization` and `reversibility`; the known origins are `explicit_user_requirement`, `policy_default` and `provisional_interpretation`. A project can use any other name: lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at most 64 characters (`security`, `data-loss`, `acme:perf`, `review_finding`). A name that matches a known one is the known one. Kinds and origins organize coverage and make misses easy to find in the stored contracts; they never change a state or a decision. A malformed name is refused, naming the field and the rule.
 
 ## Evidence
 
@@ -47,7 +50,7 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 
 ### Verdicts by decision
 
-`GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first (`limit`, 1 to 1000, default 100). Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list.
+`GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first: `limit` (1 to 1000, default 100) per page, and `before=<id>`, the smallest id of the previous page, for the next one. Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list; an unknown parameter is a 400.
 
 ## Trace deduplication
 
@@ -56,6 +59,10 @@ The OTel Collector delivers at least once, so ClickHouse can hold the same span 
 - Spans are identified by trace id and span id. A redelivery with the same canonical payload is a no-op. A different payload under the same identity is **quarantined**: the first fact stays, and the conflicting payload is kept for inspection, once.
 - Span events have no native id, so each gets a stable id from its span, its name and its `supabuild.idempotency_key`, or its time when there is no key.
 - Model calls are counted by `supabuild.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
+
+## Requests
+
+Writes take JSON. A malformed body, including one sent without `Content-Type: application/json`, is a 400 that says what is wrong, and its Idempotency-Key stays free for the corrected request. Text cannot contain NUL characters (Postgres cannot store them), so a NUL in a body, or `%00` in a path or query, is a 400 on every store.
 
 ## Tenancy
 

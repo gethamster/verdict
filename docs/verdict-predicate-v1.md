@@ -94,7 +94,7 @@ The frozen contract record:
   - `id`, `claim`, `kind`, `mandatory`, `applicability` and `scope`: what it promises.
   - `evidence_requirement`: what counts, with:
     - `producer` and `required_coverage`: the check that produces its evidence, and how much is enough.
-  - `acceptance_rule`, `falsifier`, `limitations` and `origin`: how it is judged and where it came from.
+  - `acceptance_rule`, `falsifier`, `limitations` and `origin`: how it is judged and where it came from. `kind` and `origin` are open strings: a known name or one the project defined, so do not check them against a fixed list.
   - `decision_ref`: the decision it enforces, when set.
 - `decision_refs`: decisions it cites.
 - `content_hashes`: hashes of files it depends on.

@@ -66,8 +66,12 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
     };
     let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(v @ serde_json::Value::Object(_)) => v,
-        _ => {
+        Ok(_) => {
             return ApiError::bad_request("request body must be a JSON object", &rid)
+                .into_response()
+        }
+        Err(e) => {
+            return ApiError::bad_request(format!("request body is not valid JSON: {e}"), &rid)
                 .into_response()
         }
     };

@@ -315,4 +315,58 @@ mod tests {
             assert_eq!(serde_json::to_value(d).unwrap(), d.as_str());
         }
     }
+
+    #[test]
+    fn kind_and_origin_never_change_the_decision() {
+        let views: [&[EvidenceView]; 7] = [
+            &[],
+            &[v(true, Pass, true, None)],
+            &[v(true, Fail, true, None)],
+            &[v(true, Error, true, None)],
+            &[v(true, Pass, false, None)],
+            &[v(true, Pass, true, Some(0.2))],
+            &[v(false, Pass, true, None), v(true, Fail, true, None)],
+        ];
+        let names = [
+            (
+                ObligationKind::Outcome,
+                ObligationOrigin::ExplicitUserRequirement,
+            ),
+            (
+                ObligationKind::Reversibility,
+                ObligationOrigin::PolicyDefault,
+            ),
+            (
+                ObligationKind::parse("security").unwrap(),
+                ObligationOrigin::parse("review_finding").unwrap(),
+            ),
+            (
+                ObligationKind::parse("acme:perf").unwrap(),
+                ObligationOrigin::parse("signal").unwrap(),
+            ),
+        ];
+        for vs in views {
+            let base = obl(Some(0.5));
+            let want = obligation_state(&base, vs);
+            for (kind, origin) in names.clone() {
+                let o = Obligation {
+                    kind,
+                    origin,
+                    ..base.clone()
+                };
+                let got = obligation_state(&o, vs);
+                assert_eq!(got, want, "{vs:?} under {} / {}", o.kind, o.origin);
+                assert_eq!(
+                    compose(&[ObligationOutcome {
+                        mandatory: o.mandatory,
+                        state: got
+                    }]),
+                    compose(&[ObligationOutcome {
+                        mandatory: base.mandatory,
+                        state: want
+                    }])
+                );
+            }
+        }
+    }
 }

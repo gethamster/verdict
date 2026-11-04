@@ -1,0 +1,109 @@
+---
+name: oss-verdict
+description: Prove work is done with oss-verdict. Use when starting a task that should be checked (write obligations and freeze them before the work), before saying a task is done (run the checks and read the verdict), when a verdict rejects, and when a review, a bug report or a signal finds something the obligations missed.
+---
+
+# oss-verdict
+
+A **contract** lists **obligations**: claims about the work, each with a falsifier (what would prove it false) and a check (a shell command whose result is the evidence). You freeze the contract **before** the work and run it **after**. The verdict judges the exact files, in this environment:
+
+- any mandatory obligation contradicted: **reject**;
+- else any mandatory obligation unknown or inconclusive: **gather evidence**;
+- else: **accept**.
+
+States are never averaged, and optional obligations never block. These rules are fixed and versioned; everything else is yours to shape.
+
+## The loop
+
+1. `oss-verdict init` writes `.oss-verdict/contract.toml` with one check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For any other project it writes a check that fails until you set it.
+2. Write the obligations (below). Show them to the person you work for; they approve them.
+3. `oss-verdict freeze`, before changing any code.
+4. Do the work.
+5. `oss-verdict run`, before saying the work is done. Read the exit code:
+   - `0` accept: done.
+   - `1` reject: fix the work, then run again. Never change the contract to get an accept.
+   - `2` undecided: more evidence or a person is needed (the output says which obligation); another run of these files issued the verdict first (run again to read it); or, from `show`, these files have no verdict yet.
+   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
+   - `4` unavailable: the store or service could not be reached; retry.
+6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record.
+
+**A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
+
+`oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.
+
+## Writing obligations
+
+Add these under the `project`, `thread` and `version` lines that `init` wrote:
+
+```toml
+[[check]]
+id = "tests"
+run = "cargo test"
+expect = "test result: ok"      # text a pass must print (matched as plain text)
+
+[[obligation]]
+id = "no-secret-in-logs"
+claim = "No secret is written to any log line."
+falsifier = "a configured secret appears in captured log output"
+check = "tests"                 # the id of a [[check]]; obligations may share one
+kind = "security"               # optional; see below
+origin = "review_finding"       # optional; see below
+decision_ref = "docs/adr/0007-redact-logs.md"   # optional; the decision this enforces
+limitations = "covers the server's logs, not the CLI's"   # optional
+# mandatory = true              # the default; at least one obligation must be mandatory
+```
+
+- Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
+- `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name.
+- Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
+- Commit lock files, and git-ignore build output. If a check creates or changes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
+- Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:
+  - secrets or credentials in output;
+  - unusual inputs: paths, URLs, empty values, values out of range;
+  - failures that say whether to retry or to fix something;
+  - the tool changing the files it judges, or missing files it should see;
+  - scoping by environment and by organization;
+  - what is left behind after an exit or a crash;
+  - two runs at once;
+  - differences between backends and operating systems;
+  - assumptions about HOME, the shell or the user;
+  - processes that outlive their parent;
+  - tests that cannot fail.
+
+## Kinds and origins are yours
+
+A kind says what an obligation is about; an origin says where it came from. They organize coverage and make misses easy to find in the stored contracts, and they never change a verdict.
+
+- Known kinds: `outcome` (the default), `preservation`, `integration`, `lifecycle`, `efficiency`, `provenance`, `authorization`, `reversibility`.
+- Known origins: `explicit_user_requirement` (the default), `policy_default`, `provisional_interpretation`.
+- When none fits, define your own: lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at most 64 characters. For example, kinds `security`, `data-loss`, `acme:perf`; origins `review_finding`, `bug_report`, `signal`.
+- Once you have named something, reuse the same name in later contracts, so the history stays consistent.
+
+## When something was missed
+
+When a review, a bug report, a signal from production or your own later work finds a problem that no obligation covered:
+
+1. Write the obligation that would have caught it: a claim, a falsifier that describes the miss, and a check that fails on the current files.
+2. Give it a kind for the category of the miss (your own if none fits) and an origin for where it was found, for example `review_finding`, `bug_report` or `signal`.
+3. Add it to the contract, bump `version`, get it approved and `oss-verdict freeze`. Run once to see it reject, then fix the work and run until it accepts.
+4. If the property must hold for all future work, keep it in the project's standing contract too.
+
+## Changing a contract
+
+A frozen contract never changes. To change any obligation or check, bump `version` in the file, get the change approved, and freeze again. Editing a contract to turn a reject into an accept defeats the point; say what failed instead.
+
+## Where records are kept
+
+- By default, in a SQLite file in your user data folder. Nothing needs to run.
+- `--store postgres://…` uses a Postgres database (tables in their own schema); `--store memory` keeps nothing.
+- `--server URL` uses a running `oss-verdict-server`. The server takes its store from `$DATABASE_URL` (for example `sqlite:///path/to/verdicts.db`) and listens on `$OSS_VERDICT_ADDR` (default `0.0.0.0:8080`; set `127.0.0.1:8080` to keep it local).
+- The server lists the verdicts that weighed a decision, newest first: `GET /v1/verdicts?tenant=local&decision_ref=D` (`local` is the default organization; `limit` up to 1000, and `before=<smallest id>` for the next page).
+- The `oss-verdict` command never reads `$DATABASE_URL`, which usually belongs to your application.
+
+## Installing this skill
+
+`oss-verdict skill` prints the copy that matches the installed binary. Put it wherever your agent reads skills, for example:
+
+```sh
+mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md
+```

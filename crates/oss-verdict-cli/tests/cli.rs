@@ -984,3 +984,60 @@ async fn a_store_among_the_judged_files_is_refused() {
         );
     }
 }
+
+/// Run the binary with stdout going to a reader that has already gone away,
+/// and return its exit code and stderr.
+async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
+    // `true` exits at once; the sleep makes sure it has before we write.
+    let mut c = tokio::process::Command::new("sh");
+    c.arg("-c")
+        .arg(r#"{ sleep 0.3; "$@"; echo "exit=$?" >&2; } | true"#)
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_oss-verdict"))
+        .args(args);
+    for var in [
+        "OSS_VERDICT_STORE",
+        "OSS_VERDICT_SERVER",
+        "OSS_VERDICT_ENV",
+        "DATABASE_URL",
+    ] {
+        c.env_remove(var);
+    }
+    c.env("HOME", NO_HOME);
+    let out = ran(c).await;
+    let code = out
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("exit="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no exit code: {}", out.stderr));
+    (code, out.stderr)
+}
+
+#[tokio::test]
+async fn closed_stdout_is_not_an_error() {
+    let store_dir = empty("pipe-store");
+    // One store per project: both sample contracts are named `p`/`t`.
+    let store = format!("sqlite://{}", store_dir.join("pass.db").display());
+    let store2 = format!("sqlite://{}", store_dir.join("fail.db").display());
+    let pass = temp("pipe-pass");
+    std::fs::write(pass.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    let fail = temp("pipe-fail");
+    std::fs::write(fail.join(FILE), contract_text(1, "It works.", "false")).unwrap();
+    let (pass, fail) = (pass.to_str().unwrap(), fail.to_str().unwrap());
+
+    for (args, want) in [
+        (vec!["skill"], 0),
+        (vec!["completions", "zsh"], 0),
+        (vec!["freeze", pass, "--store", &store], 0),
+        (vec!["run", pass, "--store", &store, "--env", "e"], 0),
+        (vec!["show", pass, "--store", &store, "--env", "e"], 0),
+        (vec!["freeze", fail, "--store", &store2], 0),
+        (vec!["run", fail, "--store", &store2, "--env", "e"], 1),
+        (vec!["show", fail, "--store", &store2, "--env", "e"], 1),
+    ] {
+        let (code, stderr) = with_closed_stdout(&args).await;
+        assert_eq!(code, want, "{args:?}: {stderr}");
+        assert!(!stderr.contains("Broken pipe"), "{args:?}: {stderr}");
+    }
+}

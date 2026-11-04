@@ -45,6 +45,8 @@ oss-verdict show      # the verdict again, any time
 ```
 <!-- /quickstart -->
 
+**With a coding agent.** `oss-verdict skill` prints a skill that teaches an agent the loop: write obligations and freeze them before the work, run before saying it is done, fix the work on a reject, and add an obligation whenever a review, a bug report or a signal finds something the contract missed. Install the copy that matches your binary wherever your agent reads skills, for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md`. The source is [skills/oss-verdict/SKILL.md](skills/oss-verdict/SKILL.md).
+
 **Where records are kept.** By default in one SQLite file, `verdicts.db`, in your user data folder (`~/Library/Application Support/oss-verdict` on macOS, `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux); nothing is written into the project, and a store inside the judged files is refused. `--store` (or `$OSS_VERDICT_STORE`) picks another: `sqlite://PATH`, `postgres://…` (tables in the `oss_verdict` schema, so a project's existing database can host them) or `memory` (keep nothing). `--server` (or `$OSS_VERDICT_SERVER`) uses a running `oss-verdict-server` instead. `$DATABASE_URL` is never read. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 
 `run` never freezes a contract, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it.
@@ -70,7 +72,7 @@ check = "tests"
 # mandatory = true               # the default; optional obligations never block a verdict
 ```
 
-Optional fields: `author` (who wrote the obligations, default `unspecified`) and `decision_refs` at the top; on an obligation, `decision_ref` (the decision it enforces; [verdicts can be looked up by it](docs/how-it-works.md#verdicts-by-decision)), `kind`, `acceptance_rule`, `applicability`, `scope`, `limitations`, `origin` and `required_coverage` (see [the predicate](docs/verdict-predicate-v1.md#contract)). Unknown fields are refused. Defaults never change, so the same file always freezes to the same contract.
+Optional fields: `author` (who wrote the obligations, default `unspecified`) and `decision_refs` at the top; on an obligation, `decision_ref` (the decision it enforces; [verdicts can be looked up by it](docs/how-it-works.md#verdicts-by-decision)), `kind` and `origin` (a known name or your own, such as `security` or `review_finding`; [see how](docs/how-it-works.md#contracts-and-obligations)), `acceptance_rule`, `applicability`, `scope`, `limitations` and `required_coverage` (see [the predicate](docs/verdict-predicate-v1.md#contract)). Unknown fields are refused. Defaults never change, so the same file always freezes to the same contract.
 
 **Checks.** A check runs as `sh -c <run>` in the project directory, in a session of its own. Exit 0, with the `expect` text in its output when one is set, is a pass, and any other exit is a fail; a crash is a fail too. A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen. Shells differ on a script they cannot open (`sh missing.sh` exits 127 in bash but 2 in dash, which is a fail), so run scripts as commands (`./missing.sh`), which every shell reports as 127. A check that cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143) **could not run**. The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again (any check, even one behind an optional obligation, stops the run this way). When a check's shell exits, its process group is killed. Checks must not write into the files they judge; if they do, the run stops and names what changed. Outside git there are no ignore rules, so keep build output out of the project directory there.
 
@@ -124,6 +126,7 @@ Trace tools show what happened in a run, and eval tools score an output. oss-ver
 - `crates/oss-verdict-cli`: the `oss-verdict` command line
 - `crates/oss-verdict-client`: client library
 - `contract/`: frozen tests the implementation is checked against
+- `skills/oss-verdict`: the skill for agents that use oss-verdict, printed by `oss-verdict skill`
 
 ## Contributing
 

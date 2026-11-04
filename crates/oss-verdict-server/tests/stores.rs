@@ -116,3 +116,47 @@ async fn server_opens_any_store() {
         assert!(!err.contains("s3cret"), "{bad}: {err}");
     }
 }
+
+/// Paths and queries that carry a NUL character, `%00`.
+const NUL_PATHS: [&str; 5] = [
+    "/v1/verdicts?tenant=o%00rg&decision_ref=D-1",
+    "/v1/verdicts?tenant=org&decision_ref=D%001",
+    "/v1/evidence?tenant=o%00rg&contract=1",
+    "/v1/attempts/o%00rg/a1",
+    "/v1/verdicts/o%00rg/p/t/1/sha256:a/env",
+];
+
+#[tokio::test]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn nul_in_a_query_is_a_400_on_every_store() {
+    let pg = std::env::var("DATABASE_URL").expect("DATABASE_URL names a Postgres database");
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = format!("sqlite://{}", dir.path().join("verdicts.db").display());
+    let http = reqwest::Client::new();
+    for url in [sqlite.as_str(), pg.as_str()] {
+        let (_server, base) = serve(url).await;
+        for path in NUL_PATHS {
+            let res = http.get(format!("{base}{path}")).send().await.unwrap();
+            let status = res.status().as_u16();
+            let body: serde_json::Value =
+                serde_json::from_str(&res.text().await.unwrap()).unwrap_or_default();
+            assert_eq!(status, 400, "{url} {path}: {body}");
+            assert_eq!(body["error"]["code"], "bad_request", "{url} {path}: {body}");
+        }
+    }
+    // Memory, in process.
+    use tower::ServiceExt;
+    let app = oss_verdict_server::app(std::sync::Arc::new(oss_verdict_store::MemStore::new()));
+    for path in NUL_PATHS {
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 400, "memory {path}");
+    }
+}

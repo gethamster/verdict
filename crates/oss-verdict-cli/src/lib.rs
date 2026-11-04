@@ -68,6 +68,10 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The agent skill (`skills/oss-verdict/SKILL.md`), built into the binary so
+/// `oss-verdict skill` always prints the copy that matches it.
+pub const SKILL: &str = include_str!("../../../skills/oss-verdict/SKILL.md");
+
 pub const EXIT_ACCEPT: i32 = 0;
 pub const EXIT_REJECT: i32 = 1;
 /// Undecided: more evidence or a person is needed, the files have no verdict

@@ -5,9 +5,9 @@
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
-    ContractKey, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewVerdict, OpenError, PgStore, SqliteStore, Store, StoreError, StoreUrl,
-    VerdictObligationRow,
+    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
+    NewContract, NewEvidence, NewVerdict, OpenError, PgStore, SqliteStore, Store, StoreError,
+    StoreUrl, VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -358,17 +358,41 @@ async fn decisions(s: &S) {
                 .unwrap()
         }
     };
+    // Every verdict gets its own distinct rows (ids, states, evidence), so a
+    // loader that mixed rows between verdicts could not read back as stored.
     let issue = |org: &'static str, contract_id: i64, env: &'static str| {
         let s = s.clone();
         async move {
-            s.insert_verdict(verdict(org, contract_id, env, vec![]))
-                .await
-                .unwrap()
+            let mut v = verdict(org, contract_id, env, vec![]);
+            v.obligations = vec![
+                VerdictObligationRow {
+                    obligation_id: format!("{env}-{contract_id}-a"),
+                    state: "supported".into(),
+                    evidence_ids: vec![contract_id],
+                    reason: None,
+                },
+                VerdictObligationRow {
+                    obligation_id: format!("{env}-{contract_id}-b"),
+                    state: "unknown".into(),
+                    evidence_ids: vec![contract_id + 100, 7],
+                    reason: Some(format!("{env} {contract_id}")),
+                },
+            ];
+            s.insert_verdict(v).await.unwrap()
         }
     };
-    let find = |org: &'static str, d: &'static str, limit: u32| {
+    let find = |org: &'static str, d: &'static str, before: Option<i64>, limit: u32| {
         let s = s.clone();
-        async move { s.verdicts_for_decision(org, d, limit).await.unwrap() }
+        async move {
+            s.verdicts_for_decision(&DecisionFilter {
+                tenant_id: org.into(),
+                decision_ref: d.into(),
+                before,
+                limit,
+            })
+            .await
+            .unwrap()
+        }
     };
 
     let c1 = freeze(
@@ -394,6 +418,26 @@ async fn decisions(s: &S) {
         )
         .await
         .unwrap();
+    // When two obligations cite the decision, the verdict is listed once.
+    let c4 = freeze(
+        "d-org",
+        4,
+        serde_json::json!([{"id": "o1", "decision_ref": "D-3"}, {"id": "o2", "decision_ref": "D-3"}]),
+    )
+    .await;
+    // A decision_ref or id that is not a string never matches.
+    let c5 = freeze(
+        "d-org",
+        5,
+        serde_json::json!([
+            {"id": 7, "decision_ref": "D-4"},
+            {"id": "o2", "decision_ref": ["D-4"]},
+            {"id": "o3", "decision_ref": {"a": 1}},
+            {"id": "o4", "decision_ref": 1},
+            {"id": "o5", "decision_ref": null}
+        ]),
+    )
+    .await;
     let foreign = freeze(
         "d-other",
         1,
@@ -405,21 +449,66 @@ async fn decisions(s: &S) {
     let v2 = issue("d-org", c2.id, "env-a").await;
     let v3 = issue("d-org", c3.id, "env-a").await;
     let v4 = issue("d-org", c1.id, "env-b").await;
+    let v5 = issue("d-org", c4.id, "env-a").await;
+    let _v6 = issue("d-org", c5.id, "env-a").await;
     let vf = issue("d-other", foreign.id, "env-a").await;
 
     assert_eq!(
-        find("d-org", "D-1", 10).await,
-        vec![v4.clone(), v2.clone(), v1],
-        "newest first, exactly as stored, this organization only"
+        find("d-org", "D-1", None, 10).await,
+        vec![v4.clone(), v2.clone(), v1.clone()],
+        "newest first, exactly as stored (each with its own distinct rows), this organization only"
     );
-    assert_eq!(find("d-org", "D-1", 2).await, vec![v4, v2.clone()], "limit");
-    assert_eq!(find("d-org", "D-2", 10).await, vec![v2]);
-    assert_eq!(find("d-org", "D-10", 10).await, vec![v3]);
-    assert_eq!(find("d-org", "D-9", 10).await, vec![], "unknown decision");
-    assert_eq!(find("d-other", "D-1", 10).await, vec![vf]);
-    assert_eq!(c1.obligations_citing("D-1"), ["o1"]);
-    assert_eq!(c2.obligations_citing("D-1"), ["o3"]);
-    assert!(c3.obligations_citing("D-1").is_empty());
+    assert_eq!(
+        find("d-org", "D-1", None, 2).await,
+        vec![v4.clone(), v2.clone()],
+        "limit"
+    );
+    assert_eq!(
+        find("d-org", "D-1", Some(v4.id), 10).await,
+        vec![v2.clone(), v1.clone()],
+        "before"
+    );
+    assert_eq!(
+        find("d-org", "D-1", Some(v2.id), 10).await,
+        vec![v1],
+        "the last page"
+    );
+    assert_eq!(find("d-org", "D-2", None, 10).await, vec![v2]);
+    assert_eq!(find("d-org", "D-10", None, 10).await, vec![v3]);
+    assert_eq!(
+        find("d-org", "D-3", None, 10).await,
+        vec![v5],
+        "two obligations cite it, listed once"
+    );
+    assert_eq!(
+        find("d-org", "d-1", None, 10).await,
+        vec![],
+        "case-sensitive"
+    );
+    assert_eq!(
+        find("d-org", "D-9", None, 10).await,
+        vec![],
+        "unknown decision"
+    );
+    for not_a_string in ["D-4", "[\"D-4\"]", "{\"a\":1}", "1", "null"] {
+        assert_eq!(
+            find("d-org", not_a_string, None, 10).await,
+            vec![],
+            "a decision_ref or id that is not a string: {not_a_string}"
+        );
+    }
+    assert_eq!(find("d-other", "D-1", None, 10).await, vec![vf]);
+
+    // What "cites" means, on the contracts as read back.
+    let read = |id: i64| {
+        let s = s.clone();
+        async move { s.get_contract_by_id("d-org", id).await.unwrap().unwrap() }
+    };
+    assert_eq!(read(c1.id).await.obligations_citing("D-1"), ["o1"]);
+    assert_eq!(read(c2.id).await.obligations_citing("D-1"), ["o3"]);
+    assert_eq!(read(c4.id).await.obligations_citing("D-3"), ["o1", "o2"]);
+    assert!(read(c3.id).await.obligations_citing("D-1").is_empty());
+    assert!(read(c5.id).await.obligations_citing("D-4").is_empty());
 }
 
 async fn idempotency(s: &S) {
