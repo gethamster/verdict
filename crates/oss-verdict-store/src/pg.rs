@@ -393,15 +393,16 @@ impl Store for PgStore {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let header = sqlx::query(
             "INSERT INTO oss_verdict.verdicts
-                 (contract_id, contract_version, artifact_digest, evaluator_version, decision,
-                  accepted_scope, limitations, next_action, runner_id, tenant_id,
-                  principal_issuer, principal_subject)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                 (contract_id, contract_version, artifact_digest, environment_id,
+                  evaluator_version, decision, accepted_scope, limitations, next_action,
+                  runner_id, tenant_id, principal_issuer, principal_subject)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
              RETURNING id, issued_at",
         )
         .bind(v.contract_id)
         .bind(v.contract_version)
         .bind(&v.artifact_digest)
+        .bind(&v.environment_id)
         .bind(&v.evaluator_version)
         .bind(&v.decision)
         .bind(&v.accepted_scope)
@@ -445,22 +446,25 @@ impl Store for PgStore {
         &self,
         key: &ContractKey,
         artifact_digest: &str,
+        environment_id: &str,
         evaluator_version: &str,
     ) -> Result<Option<StoredVerdict>, StoreError> {
         let Some(header) = sqlx::query(
-            "SELECT v.id, v.contract_id, v.contract_version, v.artifact_digest, v.evaluator_version,
+            "SELECT v.id, v.contract_id, v.contract_version, v.artifact_digest, v.environment_id,
+                    v.evaluator_version,
                     v.decision, v.accepted_scope, v.limitations, v.next_action, v.runner_id,
                     v.tenant_id, v.principal_issuer, v.principal_subject, v.issued_at
              FROM oss_verdict.verdicts v
              JOIN oss_verdict.eval_contracts c ON c.id = v.contract_id
              WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.thread_id=$3 AND c.version=$4
-               AND v.artifact_digest=$5 AND v.evaluator_version=$6",
+               AND v.artifact_digest=$5 AND v.environment_id=$6 AND v.evaluator_version=$7",
         )
         .bind(&key.tenant)
         .bind(&key.project)
         .bind(&key.thread)
         .bind(key.version as i32)
         .bind(artifact_digest)
+        .bind(environment_id)
         .bind(evaluator_version)
         .fetch_optional(&self.pool)
         .await
@@ -493,6 +497,7 @@ impl Store for PgStore {
                 contract_id: header.try_get("contract_id").map_err(decode)?,
                 contract_version: header.try_get("contract_version").map_err(decode)?,
                 artifact_digest: header.try_get("artifact_digest").map_err(decode)?,
+                environment_id: header.try_get("environment_id").map_err(decode)?,
                 evaluator_version: header.try_get("evaluator_version").map_err(decode)?,
                 decision: header.try_get("decision").map_err(decode)?,
                 accepted_scope: header.try_get("accepted_scope").map_err(decode)?,

@@ -70,6 +70,7 @@ The stored verdict record:
 - `limitations`: what the verdict does not cover, such as ignored files that were present.
 - `issued_at`: when it was issued.
 - `contract_id`, `contract_version` and `artifact_digest`: what it binds.
+- `environment_id`: the environment it was judged in. A verdict weighs only evidence collected there, and the same files get one verdict per environment.
 - `runner_id`: who asked for it; the CLI writes `oss-verdict-cli` and the attempt id.
 - `tenant_id`: the organization.
 - `principal_issuer` and `principal_subject`: who acted, recorded as given and not verified.

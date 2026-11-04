@@ -61,7 +61,7 @@ impl Client {
         Err(ClientError::NotImplemented("Client::issue_verdict"))
     }
 
-    /// `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}`.
+    /// `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}`.
     pub fn get_verdict(
         &self,
         _tenant: &str,
@@ -69,6 +69,7 @@ impl Client {
         _thread: &str,
         _version: u32,
         _artifact_digest: &str,
+        _environment_id: &str,
     ) -> Result<serde_json::Value, ClientError> {
         Err(ClientError::NotImplemented("Client::get_verdict"))
     }

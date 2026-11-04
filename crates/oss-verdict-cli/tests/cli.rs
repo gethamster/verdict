@@ -310,7 +310,15 @@ async fn malformed_server_replies_are_errors() {
                 v["artifact_digest"] = "sha256:00".into()
             }),
             &["run", "--quiet"],
-            "another contract or artifact",
+            "another contract, artifact or environment",
+        ),
+        (
+            "a verdict from another environment",
+            corrupt("/v1/verdicts/", |v| {
+                v["environment_id"] = "elsewhere".into()
+            }),
+            &["run", "--quiet"],
+            "another contract, artifact or environment",
         ),
         (
             "a verdict citing missing evidence",
@@ -357,27 +365,60 @@ async fn malformed_server_replies_are_errors() {
 }
 
 #[tokio::test]
-async fn foreign_or_raced_verdicts_never_exit_0() {
-    // Another environment: same files, already judged in env-a.
-    let dir = project_dir("foreign", "true");
+async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
+    // Same files, two environments: env-a's verdict is not env-b's.
+    let dir = project_dir("envs", "true");
     let url = serve(mem_app()).await;
-    let at = ["--server", url.as_str(), "--quiet"];
+    let at = ["--server", url.as_str()];
+    let show = |env: &'static str| {
+        let args = [&["verdict", "show", "--env", env][..], &at].concat();
+        let dir: &Path = &dir;
+        let dir = dir.to_owned();
+        async move { cli(&args, Some(&dir)).await }
+    };
     assert_eq!(cli(&["freeze", "--server", &url], Some(&dir)).await.code, 0);
-    let a = cli(&[&["run", "--env", "env-a"][..], &at].concat(), Some(&dir)).await;
+    let a = cli(
+        &[&["run", "--quiet", "--env", "env-a"][..], &at].concat(),
+        Some(&dir),
+    )
+    .await;
     assert_eq!(a.code, 0, "{}", a.stderr);
-    let b = cli(&[&["run", "--env", "env-b"][..], &at].concat(), Some(&dir)).await;
-    assert_eq!(b.code, 2, "{}", b.stderr);
+    let none = show("env-b").await;
+    assert_eq!(none.code, 2, "{}", none.stderr);
     assert!(
-        b.stderr.contains("does not settle") && b.stderr.contains("env-b"),
+        none.stderr.contains("no verdict for these files in env-b")
+            && none.stderr.contains("--env"),
         "{}",
-        b.stderr
+        none.stderr
     );
-    let again = cli(&[&["run", "--env", "env-a"][..], &at].concat(), Some(&dir)).await;
-    assert_eq!(
-        again.code, 0,
-        "a rerun where it was judged settles it: {}",
-        again.stderr
+    // An environment a URL cannot carry is refused before anything runs.
+    let dots = cli(
+        &[&["run", "--quiet", "--env", ".."][..], &at].concat(),
+        Some(&dir),
+    )
+    .await;
+    assert_eq!(dots.code, 3, "{}", dots.stderr);
+    assert!(
+        dots.stderr.contains("cannot be `.` or `..`"),
+        "{}",
+        dots.stderr
     );
+    let b = cli(
+        &[&["run", "--quiet", "--env", "env-b"][..], &at].concat(),
+        Some(&dir),
+    )
+    .await;
+    assert_eq!(b.code, 0, "{}", b.stderr);
+    assert!(!b.stderr.contains("already judged"), "{}", b.stderr);
+    for env in ["env-a", "env-b"] {
+        let shown = show(env).await;
+        assert_eq!(shown.code, 0, "{env}: {}", shown.stderr);
+        assert!(
+            shown.stdout.contains(&format!("| Environment | `{env}` |")),
+            "{env}: {}",
+            shown.stdout
+        );
+    }
 
     // A race: two runs of the same files in the same environment. The quick
     // one passes and issues the verdict; the slow one fails afterwards, and
@@ -515,7 +556,8 @@ async fn server_path_matches_in_process() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     let record: Value = serde_json::from_str(&run.stdout).unwrap();
     let digest = record["artifact_digest"].as_str().unwrap();
-    let stored = reqwest::get(format!("{url}/v1/verdicts/local/p/t/1/{digest}"))
+    let env = record["environment_id"].as_str().unwrap();
+    let stored = reqwest::get(format!("{url}/v1/verdicts/local/p/t/1/{digest}/{env}"))
         .await
         .unwrap()
         .text()

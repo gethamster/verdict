@@ -5,17 +5,18 @@
 //! its frozen checks, and never freezes one itself, except in a throwaway
 //! in-memory store (`--ephemeral`, the demo) where nothing outlives the run.
 //!
-//! `run` digests the files first. Files that already have a verdict are not
-//! run again, because a verdict is final for its contract and files.
+//! `run` digests the files first. Files that already have a verdict in this
+//! environment are not run again, because a verdict is final for its contract,
+//! files and environment.
 //! Otherwise every check runs once. If any check could not run, the run stops
 //! and nothing about the files is recorded, so fixing the cause and running
 //! again works. Then it records a fresh attempt and one piece of evidence per
 //! obligation, and asks the service for the verdict.
 //!
 //! A [`Report`] holds the service's records as it returned them, plus this
-//! run's notes. A run *settles* its verdict only when the verdict was issued
-//! for this run's evidence in this run's environment; otherwise it is
-//! undecided for this run, whatever the verdict says.
+//! run's notes. A run *settles* its verdict only when the verdict weighed all
+//! of the evidence this run stored; otherwise (another run issued it first) it
+//! is undecided for this run, whatever the verdict says.
 
 use crate::api::{parse, segment, Api};
 use crate::artifact::{self, Artifact, Source};
@@ -35,13 +36,19 @@ use std::collections::{BTreeMap, BTreeSet};
 const RUNNER: &str = "oss-verdict-cli";
 const ISSUER: &str = "local";
 
-/// The default environment id: `$OSS_VERDICT_ENV` if set and not empty,
-/// otherwise the operating system and architecture.
-pub fn default_env() -> String {
-    std::env::var("OSS_VERDICT_ENV")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH))
+/// The environment id to use: `env` unless it is missing or blank, then
+/// `$OSS_VERDICT_ENV` unless it is unset or blank, then the operating system
+/// and architecture. It must be usable as a verdict's environment.
+pub fn env_or_default(env: Option<String>) -> Result<String> {
+    let nonblank = |s: &String| !s.trim().is_empty();
+    let env = env
+        .filter(nonblank)
+        .or_else(|| std::env::var("OSS_VERDICT_ENV").ok().filter(nonblank))
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+    match oss_verdict_schema::verdict::environment_id_problem(&env) {
+        Some(problem) => Err(Error::Usage(format!("the environment `{env}` {problem}"))),
+        None => Ok(env),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,9 +80,8 @@ pub struct Report {
     /// The weighed evidence, parsed.
     pub evidence: Vec<StoredEvidence>,
     pub artifact: Artifact,
-    /// Whether this run settles the verdict: it was judged in this run's
-    /// environment and weighed all of this run's evidence. `verdict show`
-    /// reports are settled.
+    /// Whether this run settles the verdict: it weighed all of this run's
+    /// evidence. `verdict show` reports are settled.
     pub settled: bool,
     /// What the reader should know that is not in the records; printed to
     /// stderr.
@@ -91,15 +97,6 @@ pub struct Judged {
 }
 
 impl Report {
-    /// The environments the weighed evidence was collected in, which is where
-    /// the verdict was judged.
-    pub fn environments(&self) -> BTreeSet<&str> {
-        self.evidence
-            .iter()
-            .filter_map(|e| e.evidence.environment_id.as_deref())
-            .collect()
-    }
-
     pub fn evidence(&self, id: i64) -> Option<&StoredEvidence> {
         self.evidence.iter().find(|e| e.id == id)
     }
@@ -174,11 +171,13 @@ async fn digest(p: &Project, source: Source) -> Result<Artifact> {
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let (contract, contract_raw) = frozen(api, p, opts).await?;
     let artifact = digest(p, opts.source).await?;
-    if let Some(record) = get_verdict(api, p, artifact.digest()).await? {
-        let mut r = report(api, record, contract, contract_raw, artifact).await?;
-        r.notes
-            .push("these files were already judged; nothing was rerun".into());
-        settle(&mut r, opts, &BTreeSet::new());
+    if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {
+        let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
+        r.notes.push(format!(
+            "these files were already judged in {}; nothing was rerun",
+            opts.env
+        ));
+        settle(&mut r, &BTreeSet::new());
         return Ok(r);
     }
 
@@ -308,37 +307,26 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         crate::api::Written::Conflict(_) => true,
         crate::api::Written::Done(reply) => reply["replayed"] == true,
     };
-    let record = get_verdict(api, p, artifact.digest())
+    let record = get_verdict(api, p, artifact.digest(), &opts.env)
         .await?
         .ok_or_else(|| Error::Protocol {
             what: "issuing the verdict",
             detail: "the verdict was issued but cannot be read back".into(),
         })?;
-    let mut r = report(api, record, contract, contract_raw, artifact).await?;
+    let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
     if raced {
-        r.notes
-            .push("another run issued the verdict for these files first".into());
-    }
-    settle(&mut r, opts, &stored_ids);
-    Ok(r)
-}
-
-/// Decide whether this run settles the verdict: it was judged in this run's
-/// environment and weighed every piece of evidence this run stored.
-fn settle(r: &mut Report, opts: &Options, stored: &BTreeSet<i64>) {
-    let mut why = Vec::new();
-    let judged: Vec<&str> = r.environments().into_iter().collect();
-    if judged != [opts.env.as_str()] {
-        why.push(format!(
-            "they were judged in {}, not in this run's environment, {}",
-            if judged.is_empty() {
-                "no recorded environment".to_owned()
-            } else {
-                judged.join(", ")
-            },
+        r.notes.push(format!(
+            "another run issued the verdict for these files in {} first",
             opts.env
         ));
     }
+    settle(&mut r, &stored_ids);
+    Ok(r)
+}
+
+/// Decide whether this run settles the verdict: it weighed every piece of
+/// evidence this run stored.
+fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
     let cited: BTreeSet<i64> = r
         .judged
         .iter()
@@ -348,33 +336,28 @@ fn settle(r: &mut Report, opts: &Options, stored: &BTreeSet<i64>) {
         .difference(&cited)
         .map(|id| format!("#{id}"))
         .collect();
-    if !unweighed.is_empty() {
-        why.push(format!(
-            "the verdict did not weigh this run's evidence {}",
-            unweighed.join(", ")
-        ));
-    }
-    r.settled = why.is_empty();
+    r.settled = unweighed.is_empty();
     if !r.settled {
         r.notes.push(format!(
-            "this run does not settle the verdict shown ({}), so it exits {EXIT_UNDECIDED}. \
-             A verdict is final for its contract and files; to judge another environment, \
-             give it its own contract `thread`.",
-            why.join("; ")
+            "this run does not settle the verdict shown: it did not weigh this run's evidence \
+             {}, so the run exits {EXIT_UNDECIDED}. A verdict is final for its contract, files \
+             and environment.",
+            unweighed.join(", ")
         ));
     }
 }
 
-/// The stored verdict for the project's current files, if there is one.
-pub async fn show(api: &Api, p: &Project, source: Source) -> Result<Option<Report>> {
+/// The stored verdict for the project's current files in `env`, if there is
+/// one.
+pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<Option<Report>> {
     let Some((contract, contract_raw)) = get_contract(api, p).await? else {
         return Ok(None);
     };
     let artifact = digest(p, source).await?;
-    let Some(record) = get_verdict(api, p, artifact.digest()).await? else {
+    let Some(record) = get_verdict(api, p, artifact.digest(), env).await? else {
         return Ok(None);
     };
-    let mut r = report(api, record, contract, contract_raw, artifact).await?;
+    let mut r = report(api, record, contract, contract_raw, artifact, env).await?;
     r.settled = true;
     if !p.matches(&r.contract)? {
         r.notes.push(format!(
@@ -410,8 +393,13 @@ async fn get_contract(api: &Api, p: &Project) -> Result<Option<(StoredContract, 
     }
 }
 
-async fn get_verdict(api: &Api, p: &Project, digest: &str) -> Result<Option<Value>> {
-    let path = format!("/v1/verdicts{}/{}", p.key_path(), segment(digest));
+async fn get_verdict(api: &Api, p: &Project, digest: &str, env: &str) -> Result<Option<Value>> {
+    let path = format!(
+        "/v1/verdicts{}/{}/{}",
+        p.key_path(),
+        segment(digest),
+        segment(env)
+    );
     api.get(&path, "reading the verdict").await
 }
 
@@ -422,6 +410,7 @@ async fn report(
     contract: StoredContract,
     contract_record: Value,
     artifact: Artifact,
+    env: &str,
 ) -> Result<Report> {
     let what = "reading the verdict";
     let bad = |detail: String| Error::Protocol { what, detail };
@@ -429,8 +418,11 @@ async fn report(
     let decision: Decision = parse(&Value::from(verdict.verdict.decision.as_str()), what)?;
     if verdict.verdict.contract_id != contract.id
         || verdict.verdict.artifact_digest != artifact.digest()
+        || verdict.verdict.environment_id != env
     {
-        return Err(bad("the verdict is for another contract or artifact".into()));
+        return Err(bad(
+            "the verdict is for another contract, artifact or environment".into(),
+        ));
     }
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
 

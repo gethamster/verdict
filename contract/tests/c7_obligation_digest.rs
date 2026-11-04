@@ -1,5 +1,5 @@
-//! Plan §4.3 c7: the typed obligations participate in the frozen contract
-//! digest — additively (an empty set is byte-identical to the pre-M3 contract),
+//! The typed obligations participate in the frozen contract digest: additively
+//! (an empty set is byte-identical to a contract frozen before obligations existed),
 //! canonically (key order is irrelevant), and strictly (a malformed set never
 //! freezes). Pure; no I/O.
 use oss_verdict_schema::digest::{contract_digest, contract_digest_bytes, ContractInput};
@@ -40,8 +40,8 @@ fn base() -> ContractInput {
 fn empty_obligations_matches_absent() {
     // A `ContractInput` carrying `obligations: []` must digest identically to raw
     // bytes that never carried the field at all. This is the backward-compat
-    // guarantee that lets M3 add obligations without a DIGEST_VERSION bump: every
-    // pre-M3 contract keeps its recorded `sha256:` digest.
+    // guarantee that let obligations be added without a DIGEST_VERSION bump: every
+    // contract frozen before them keeps its recorded `sha256:` digest.
     let with_empty = base();
     assert!(with_empty.obligations.is_empty());
     let absent = br#"{"tenant":"t","project":"p","thread":"x","version":1,"checks":[],"decision_refs":[],"content_hashes":{}}"#;

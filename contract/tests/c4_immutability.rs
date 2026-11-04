@@ -1,4 +1,4 @@
-//! Plan §6.4: contracts are insert-only; a second version is a new row.
+//! Contracts are insert-only; a second version is a new row.
 //! Needs Postgres: DATABASE_URL=postgres://... cargo test -p oss-verdict-contract -- --ignored
 use oss_verdict_store::{pg::MIGRATOR, ContractKey, NewContract, PgStore, Store};
 

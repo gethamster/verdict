@@ -1,4 +1,5 @@
-//! `/v1/verdicts` — issue a Verdict (evaluator role) and read one back. The
+//! `/v1/verdicts` — issue a Verdict (evaluator role) and read one back. A
+//! verdict judges one artifact in one environment, and is read back by both. The
 //! server computes each obligation's state from the admissible Evidence via the
 //! frozen schema rules, sets the decision via the gate, and persists the header
 //! and per-obligation rows in one transaction.
@@ -10,8 +11,8 @@ use axum::{
 };
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{
-    compose, obligation_state, Decision, EvidenceView, ObligationOutcome, Observation,
-    EVALUATOR_VERSION,
+    compose, environment_id_problem, obligation_state, Decision, EvidenceView, ObligationOutcome,
+    Observation, EVALUATOR_VERSION,
 };
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict, VerdictObligationRow,
@@ -50,6 +51,12 @@ pub async fn issue(
     Extension(rid): Extension<RequestId>,
     Json(req): Json<IssueVerdictRequest>,
 ) -> Result<Json<StoredVerdict>, ApiError> {
+    if let Some(problem) = environment_id_problem(&req.environment_id) {
+        return Err(ApiError::bad_request(
+            format!("environment_id {problem}"),
+            &rid.0,
+        ));
+    }
     let key = ContractKey {
         tenant: req.tenant.clone(),
         project: req.project.clone(),
@@ -166,6 +173,7 @@ pub async fn issue(
             contract_id: contract.id,
             contract_version: req.version as i32,
             artifact_digest: req.artifact_digest,
+            environment_id: req.environment_id,
             evaluator_version: EVALUATOR_VERSION.to_string(),
             decision: decision.as_str().to_string(),
             accepted_scope,
@@ -185,11 +193,12 @@ pub async fn issue(
 pub async fn get(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Path((tenant, project, thread, version, artifact_digest)): Path<(
+    Path((tenant, project, thread, version, artifact_digest, environment_id)): Path<(
         String,
         String,
         String,
         u32,
+        String,
         String,
     )>,
 ) -> Result<Json<StoredVerdict>, ApiError> {
@@ -201,7 +210,7 @@ pub async fn get(
     };
     match st
         .store
-        .get_verdict(&key, &artifact_digest, EVALUATOR_VERSION)
+        .get_verdict(&key, &artifact_digest, &environment_id, EVALUATOR_VERSION)
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?
     {

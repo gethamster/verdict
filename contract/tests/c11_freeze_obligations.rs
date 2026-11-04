@@ -1,5 +1,5 @@
-//! Plan §4.3 c11: the real `POST /v1/contracts` carries obligations under an
-//! Idempotency-Key with Signals' 202/200/409 semantics, and rejects a body whose
+//! The real `POST /v1/contracts` carries obligations under an Idempotency-Key
+//! with the same 202/200/409 semantics as c3, and rejects a body whose
 //! obligations share an id (400, not frozen). Mirrors c3; uses MemStore.
 use axum::body::Body;
 use axum::http::Request;

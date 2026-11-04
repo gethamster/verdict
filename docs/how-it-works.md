@@ -42,7 +42,7 @@ The decision looks only at mandatory obligations and never averages:
 - else any mandatory `unknown` or `inconclusive`: `gather_evidence`;
 - else: `accept`, with the accepted scope (artifact and environment) recorded.
 
-A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest and evaluator version.
+A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. Verdicts issued before environments were recorded are kept but are not read back; running the same files again judges them in a named environment.
 
 ## Trace deduplication
 

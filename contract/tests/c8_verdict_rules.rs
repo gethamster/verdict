@@ -1,7 +1,7 @@
-//! Plan §4.3 c8: the four-state obligation rules over
-//! `oss_verdict_schema::verdict::obligation_state`. Pure. These pin the oracle
-//! §2.2: unknown = nothing valid to weigh; inconclusive = observations exist but
-//! are insufficient, partial or contradictory.
+//! The four-state obligation rules of
+//! `oss_verdict_schema::verdict::obligation_state`. Pure. Unknown means nothing
+//! valid to weigh; inconclusive means observations exist but are insufficient,
+//! partial or contradictory.
 use oss_verdict_schema::obligation::{
     EvidenceRequirement, Obligation, ObligationKind, ObligationOrigin,
 };
@@ -61,7 +61,7 @@ fn absent_evidence_is_unknown() {
 #[test]
 fn stale_evidence_is_unknown() {
     // Evidence whose artifact/environment mismatches the evaluated one is not
-    // fresh; it is invalidated (§8.5) and cannot by itself establish anything.
+    // fresh; it cannot by itself establish anything.
     assert_eq!(
         obligation_state(&obl(None), &[view(false, Observation::Pass, true, None)]),
         ObligationState::Unknown
