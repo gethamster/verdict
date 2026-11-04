@@ -1,0 +1,6 @@
+Print the agent skill: how an agent uses oss-verdict
+
+Usage: oss-verdict skill
+
+Options:
+  -h, --help  Print help (see more with '--help')

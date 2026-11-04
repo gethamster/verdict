@@ -15,6 +15,7 @@ Commands:
   run          Run the frozen checks on these files and get a verdict
   show         Show the verdict for these files
   completions  Print a shell completion script
+  skill        Print the agent skill: how an agent uses oss-verdict
 
 Options:
   -h, --help     Print help

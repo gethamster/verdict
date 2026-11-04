@@ -49,7 +49,15 @@ fn section(text: &str, heading: &str) -> Vec<String> {
         .collect()
 }
 
-const COMMANDS: [&str; 6] = ["demo", "init", "freeze", "run", "show", "completions"];
+const COMMANDS: [&str; 7] = [
+    "demo",
+    "init",
+    "freeze",
+    "run",
+    "show",
+    "completions",
+    "skill",
+];
 const ADVANCED: [&str; 5] = ["--store", "--server", "--tenant", "--contract", "--env"];
 
 #[test]

@@ -114,6 +114,12 @@ enum Command {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Print the agent skill: how an agent uses oss-verdict
+    ///
+    /// The copy that matches this binary. Put it where your agent reads skills,
+    /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
+    /// .claude/skills/oss-verdict/SKILL.md`.
+    Skill,
 }
 
 /// Which files, contract and records.
@@ -292,6 +298,13 @@ async fn run(command: Command) -> Result<i32> {
         Command::Completions { shell } => {
             let mut out = std::io::stdout().lock();
             clap_complete::generate(shell, &mut Cli::command(), "oss-verdict", &mut out);
+            Ok(0)
+        }
+        Command::Skill => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(oss_verdict_cli::SKILL.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| Error::Local(format!("writing the skill: {e}")))?;
             Ok(0)
         }
     }

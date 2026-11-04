@@ -45,6 +45,8 @@ oss-verdict show      # the verdict again, any time
 ```
 <!-- /quickstart -->
 
+**With a coding agent.** `oss-verdict skill` prints a skill that teaches an agent the loop: write obligations and freeze them before the work, run before saying it is done, fix the work on a reject, and add an obligation whenever a review, a bug report or a signal finds something the contract missed. Install the copy that matches your binary wherever your agent reads skills, for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md`. The source is [skills/oss-verdict/SKILL.md](skills/oss-verdict/SKILL.md).
+
 **Where records are kept.** By default in one SQLite file, `verdicts.db`, in your user data folder (`~/Library/Application Support/oss-verdict` on macOS, `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux); nothing is written into the project, and a store inside the judged files is refused. `--store` (or `$OSS_VERDICT_STORE`) picks another: `sqlite://PATH`, `postgres://…` (tables in the `oss_verdict` schema, so a project's existing database can host them) or `memory` (keep nothing). `--server` (or `$OSS_VERDICT_SERVER`) uses a running `oss-verdict-server` instead. `$DATABASE_URL` is never read. `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 
 `run` never freezes a contract, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it.
@@ -124,6 +126,7 @@ Trace tools show what happened in a run, and eval tools score an output. oss-ver
 - `crates/oss-verdict-cli`: the `oss-verdict` command line
 - `crates/oss-verdict-client`: client library
 - `contract/`: frozen tests the implementation is checked against
+- `skills/oss-verdict`: the skill for agents that use oss-verdict, printed by `oss-verdict skill`
 
 ## Contributing
 
