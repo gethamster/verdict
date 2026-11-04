@@ -193,7 +193,7 @@ mod tests {
         ),
         (
             Kind::Other,
-            "sha256:9a0e57244e2d5e42e51a5387936bb40283b846cf069612bf026d20c0197b21d7",
+            "sha256:d5a8b8830b9ebac6ae24446bb19f027343e37803f781356ce83623c2912632ec",
         ),
     ];
 }
