@@ -22,3 +22,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+reqwest.workspace = true
+tempfile = "3"

@@ -1,12 +1,15 @@
-//! Storage for oss-verdict' own tables (Postgres via sqlx) plus a read-only
-//! seam over raw OTel data in ClickHouse.
+//! Storage for oss-verdict's own records, behind one [`Store`] trait with three
+//! backends (in memory, SQLite and Postgres, chosen by [`StoreUrl`]), plus a
+//! read-only seam over raw OTel data in ClickHouse.
 
 pub mod canon;
 pub mod fact;
 pub mod mem;
+pub mod open;
 pub mod otel;
 pub mod otlp;
 pub mod pg;
+pub mod sqlite;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -17,8 +20,10 @@ pub use fact::{
     UpsertOutcome,
 };
 pub use mem::MemStore;
+pub use open::{OpenError, StoreUrl};
 pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};
 pub use pg::{PgFactStore, PgStore};
+pub use sqlite::SqliteStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -255,6 +260,10 @@ pub enum IdemClaim {
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     async fn ping(&self) -> Result<(), StoreError>;
+    /// Apply pending schema migrations. A store with no schema has none.
+    async fn migrate(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Latest applied migration version, if any.
     async fn migration_version(&self) -> Result<Option<i64>, StoreError>;
 

@@ -1,0 +1,690 @@
+//! SQLite implementation: oss-verdict's records in one local file, with the
+//! same keys and rules as Postgres (see `migrations-sqlite/`). JSON values and
+//! lists are stored as JSON text; timestamps as RFC 3339 text in microseconds,
+//! the precision Postgres keeps.
+
+use crate::{
+    ContractKey, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence,
+    NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence,
+    StoredVerdict, VerdictObligationRow,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::de::DeserializeOwned;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
+    SqliteSynchronous,
+};
+use sqlx::Row;
+use std::path::Path;
+use std::time::Duration;
+
+/// Embedded numbered migrations (`migrations-sqlite/NNNN_*.sql`).
+pub static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations-sqlite");
+
+/// How long a write waits for another writer before giving up.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+pub struct SqliteStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStore {
+    /// Open (creating if missing) the database file at `path`. Writes are
+    /// durable when they return, and concurrent writers wait their turn.
+    pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::connect(path).await.map_err(unavailable)
+    }
+
+    /// [`SqliteStore::open`], keeping the driver's error so a caller can say
+    /// why the file could not be used.
+    pub async fn connect(path: &Path) -> Result<Self, sqlx::Error> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        // Turning on WAL for a new file can report "busy" at once, without
+        // waiting, while another process does the same; that passes.
+        let started = std::time::Instant::now();
+        loop {
+            match SqlitePoolOptions::new()
+                .max_connections(4)
+                .acquire_timeout(BUSY_TIMEOUT)
+                .connect_with(options.clone())
+                .await
+            {
+                Ok(pool) => return Ok(Self { pool }),
+                Err(e) if is_busy(&e) && started.elapsed() < BUSY_TIMEOUT => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Apply pending migrations. Two processes opening a new file at once can
+    /// race to apply the same migration; the loser retries and finds it
+    /// applied.
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        self.migrate_raw()
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))
+    }
+
+    /// [`SqliteStore::migrate`], keeping the migrator's error.
+    pub async fn migrate_raw(&self) -> Result<(), sqlx::migrate::MigrateError> {
+        let mut attempt = 0;
+        loop {
+            match SQLITE_MIGRATOR.run(&self.pool).await {
+                Ok(()) => return Ok(()),
+                // A version this binary does not know will not go away.
+                Err(e @ sqlx::migrate::MigrateError::VersionMissing(_)) => return Err(e),
+                Err(e) if attempt == 2 => return Err(e),
+                Err(_) => attempt += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+    }
+}
+
+/// SQLITE_BUSY or SQLITE_LOCKED, with any extended code.
+fn is_busy(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .and_then(|c| c.parse::<i64>().ok())
+        .is_some_and(|c| matches!(c & 0xff, 5 | 6))
+}
+
+fn unavailable(e: sqlx::Error) -> StoreError {
+    StoreError::Unavailable(e.to_string())
+}
+
+fn decode(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Internal(e.to_string())
+}
+
+/// Classify a failed write: a constraint (including the insert-only triggers)
+/// is the caller's `Conflict`; a busy or locked database is a retryable
+/// `Unavailable`; anything else is `Internal`.
+fn write_err(e: sqlx::Error) -> StoreError {
+    let Some(db) = e.as_database_error() else {
+        return StoreError::Unavailable(e.to_string());
+    };
+    let msg = db.message().to_string();
+    let code: i64 = db.code().and_then(|c| c.parse().ok()).unwrap_or(0);
+    match code & 0xff {
+        19 => StoreError::Conflict(msg), // SQLITE_CONSTRAINT and its extended codes
+        5 | 6 => StoreError::Unavailable(msg), // SQLITE_BUSY, SQLITE_LOCKED
+        _ => StoreError::Internal(format!("{code}: {msg}")),
+    }
+}
+
+/// Now, at the microsecond precision the stores keep.
+fn now() -> DateTime<Utc> {
+    let t = Utc::now();
+    DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap_or(t)
+}
+
+fn stamp(t: &DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn json(v: &impl serde::Serialize) -> String {
+    serde_json::to_string(v).expect("JSON values always serialize")
+}
+
+fn get<T: DeserializeOwned>(r: &SqliteRow, col: &str) -> Result<T, StoreError> {
+    let text: String = r.try_get(col).map_err(decode)?;
+    serde_json::from_str(&text).map_err(|e| decode(format!("{col}: {e}")))
+}
+
+fn get_opt<T: DeserializeOwned>(r: &SqliteRow, col: &str) -> Result<Option<T>, StoreError> {
+    let text: Option<String> = r.try_get(col).map_err(decode)?;
+    text.map(|t| serde_json::from_str(&t).map_err(|e| decode(format!("{col}: {e}"))))
+        .transpose()
+}
+
+fn time(r: &SqliteRow, col: &str) -> Result<DateTime<Utc>, StoreError> {
+    let text: String = r.try_get(col).map_err(decode)?;
+    DateTime::parse_from_rfc3339(&text)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| decode(format!("{col}: {e}")))
+}
+
+const CONTRACT_COLUMNS: &str = "id, tenant_id, project_id, thread_id, version, digest, \
+     author_model, checks, obligations, decision_refs, content_hashes, frozen_at";
+
+fn contract_from_row(r: &SqliteRow) -> Result<StoredContract, StoreError> {
+    Ok(StoredContract {
+        id: r.try_get("id").map_err(decode)?,
+        contract: NewContract {
+            key: ContractKey {
+                tenant: r.try_get("tenant_id").map_err(decode)?,
+                project: r.try_get("project_id").map_err(decode)?,
+                thread: r.try_get("thread_id").map_err(decode)?,
+                version: r.try_get::<i64, _>("version").map_err(decode)? as u32,
+            },
+            digest: r.try_get("digest").map_err(decode)?,
+            author_model: r.try_get("author_model").map_err(decode)?,
+            checks: get(r, "checks")?,
+            decision_refs: get(r, "decision_refs")?,
+            content_hashes: get(r, "content_hashes")?,
+        },
+        obligations: get(r, "obligations")?,
+        frozen_at: time(r, "frozen_at")?,
+    })
+}
+
+const ATTEMPT_COLUMNS: &str = "id, thread_id, contract_id, tenant_id, project_id, \
+     principal_issuer, principal_subject, model_provider, model_version, generation_settings, \
+     toolset_version, shim_policy_version, active_shims, environment_id, input_artifact_digest, \
+     budget, started_at";
+
+fn attempt_from_row(r: &SqliteRow) -> Result<StoredAttempt, StoreError> {
+    Ok(StoredAttempt {
+        attempt: NewAttempt {
+            id: r.try_get("id").map_err(decode)?,
+            thread_id: r.try_get("thread_id").map_err(decode)?,
+            contract_id: r.try_get("contract_id").map_err(decode)?,
+            tenant_id: r.try_get("tenant_id").map_err(decode)?,
+            project_id: r.try_get("project_id").map_err(decode)?,
+            principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+            principal_subject: r.try_get("principal_subject").map_err(decode)?,
+            model_provider: r.try_get("model_provider").map_err(decode)?,
+            model_version: r.try_get("model_version").map_err(decode)?,
+            generation_settings: get_opt(r, "generation_settings")?,
+            toolset_version: r.try_get("toolset_version").map_err(decode)?,
+            shim_policy_version: r.try_get("shim_policy_version").map_err(decode)?,
+            active_shims: get(r, "active_shims")?,
+            environment_id: r.try_get("environment_id").map_err(decode)?,
+            input_artifact_digest: r.try_get("input_artifact_digest").map_err(decode)?,
+            budget: get_opt(r, "budget")?,
+        },
+        started_at: time(r, "started_at")?,
+    })
+}
+
+const EVIDENCE_COLUMNS: &str = "id, contract_id, obligation_id, attempt_id, artifact_digest, \
+     environment_id, procedure_id, procedure_version, producer_identity, tenant_id, \
+     principal_issuer, principal_subject, check_run_id, observation, limitations, \
+     collection_status, artifact_match, collected_at";
+
+fn evidence_from_row(r: &SqliteRow) -> Result<StoredEvidence, StoreError> {
+    Ok(StoredEvidence {
+        id: r.try_get("id").map_err(decode)?,
+        evidence: NewEvidence {
+            contract_id: r.try_get("contract_id").map_err(decode)?,
+            obligation_id: r.try_get("obligation_id").map_err(decode)?,
+            attempt_id: r.try_get("attempt_id").map_err(decode)?,
+            artifact_digest: r.try_get("artifact_digest").map_err(decode)?,
+            environment_id: r.try_get("environment_id").map_err(decode)?,
+            procedure_id: r.try_get("procedure_id").map_err(decode)?,
+            procedure_version: r.try_get("procedure_version").map_err(decode)?,
+            producer_identity: r.try_get("producer_identity").map_err(decode)?,
+            tenant_id: r.try_get("tenant_id").map_err(decode)?,
+            principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+            principal_subject: r.try_get("principal_subject").map_err(decode)?,
+            check_run_id: r.try_get("check_run_id").map_err(decode)?,
+            observation: get(r, "observation")?,
+            limitations: get(r, "limitations")?,
+            collection_status: r.try_get("collection_status").map_err(decode)?,
+            artifact_match: r.try_get("artifact_match").map_err(decode)?,
+        },
+        collected_at: time(r, "collected_at")?,
+    })
+}
+
+async fn insert_evidence_row<'c>(
+    ex: impl sqlx::SqliteExecutor<'c>,
+    e: &NewEvidence,
+) -> Result<StoredEvidence, StoreError> {
+    let row = sqlx::query(&format!(
+        "INSERT INTO evidence
+             (contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
+              procedure_id, procedure_version, producer_identity, tenant_id,
+              principal_issuer, principal_subject, check_run_id, observation, limitations,
+              collection_status, artifact_match, collected_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         RETURNING {EVIDENCE_COLUMNS}"
+    ))
+    .bind(e.contract_id)
+    .bind(&e.obligation_id)
+    .bind(&e.attempt_id)
+    .bind(&e.artifact_digest)
+    .bind(&e.environment_id)
+    .bind(&e.procedure_id)
+    .bind(&e.procedure_version)
+    .bind(&e.producer_identity)
+    .bind(&e.tenant_id)
+    .bind(&e.principal_issuer)
+    .bind(&e.principal_subject)
+    .bind(e.check_run_id)
+    .bind(json(&e.observation))
+    .bind(json(&e.limitations))
+    .bind(&e.collection_status)
+    .bind(e.artifact_match)
+    .bind(stamp(&now()))
+    .fetch_one(ex)
+    .await
+    .map_err(write_err)?;
+    evidence_from_row(&row)
+}
+
+#[async_trait]
+impl Store for SqliteStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
+    async fn migrate(&self) -> Result<(), StoreError> {
+        SqliteStore::migrate(self).await
+    }
+
+    async fn migration_version(&self) -> Result<Option<i64>, StoreError> {
+        let row = sqlx::query("SELECT max(version) AS v FROM _sqlx_migrations WHERE success")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(unavailable)?;
+        row.try_get::<Option<i64>, _>("v").map_err(unavailable)
+    }
+
+    async fn insert_contract_with_obligations(
+        &self,
+        c: NewContract,
+        obligations: serde_json::Value,
+    ) -> Result<StoredContract, StoreError> {
+        let row = sqlx::query(&format!(
+            "INSERT INTO eval_contracts
+                 (tenant_id, project_id, thread_id, version, digest, author_model,
+                  checks, obligations, decision_refs, content_hashes, frozen_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)
+             RETURNING {CONTRACT_COLUMNS}"
+        ))
+        .bind(&c.key.tenant)
+        .bind(&c.key.project)
+        .bind(&c.key.thread)
+        .bind(c.key.version as i64)
+        .bind(&c.digest)
+        .bind(&c.author_model)
+        .bind(json(&c.checks))
+        .bind(json(&obligations))
+        .bind(json(&c.decision_refs))
+        .bind(json(&c.content_hashes))
+        .bind(stamp(&now()))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_err)?;
+        contract_from_row(&row)
+    }
+
+    async fn get_contract(&self, k: &ContractKey) -> Result<Option<StoredContract>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {CONTRACT_COLUMNS} FROM eval_contracts
+             WHERE tenant_id=? AND project_id=? AND thread_id=? AND version=?"
+        ))
+        .bind(&k.tenant)
+        .bind(&k.project)
+        .bind(&k.thread)
+        .bind(k.version as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(|r| contract_from_row(&r)).transpose()
+    }
+
+    async fn get_contract_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredContract>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {CONTRACT_COLUMNS} FROM eval_contracts WHERE tenant_id=? AND id=?"
+        ))
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(|r| contract_from_row(&r)).transpose()
+    }
+
+    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
+        let row = sqlx::query(&format!(
+            "INSERT INTO attempts
+                 (id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
+                  principal_subject, model_provider, model_version, generation_settings,
+                  toolset_version, shim_policy_version, active_shims, environment_id,
+                  input_artifact_digest, budget, started_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             RETURNING {ATTEMPT_COLUMNS}"
+        ))
+        .bind(&a.id)
+        .bind(&a.thread_id)
+        .bind(a.contract_id)
+        .bind(&a.tenant_id)
+        .bind(&a.project_id)
+        .bind(&a.principal_issuer)
+        .bind(&a.principal_subject)
+        .bind(&a.model_provider)
+        .bind(&a.model_version)
+        .bind(a.generation_settings.as_ref().map(json))
+        .bind(&a.toolset_version)
+        .bind(&a.shim_policy_version)
+        .bind(json(&a.active_shims))
+        .bind(&a.environment_id)
+        .bind(&a.input_artifact_digest)
+        .bind(a.budget.as_ref().map(json))
+        .bind(stamp(&now()))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_err)?;
+        attempt_from_row(&row)
+    }
+
+    async fn get_attempt(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredAttempt>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE tenant_id=? AND id=?"
+        ))
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(|r| attempt_from_row(&r)).transpose()
+    }
+
+    async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError> {
+        let recorded_at = now();
+        sqlx::query(
+            "INSERT INTO artifacts
+                 (artifact_digest, kind, ref, thread_id, tenant_id, principal_issuer,
+                  principal_subject, recorded_at)
+             VALUES (?,?,?,?,?,?,?,?)",
+        )
+        .bind(&a.artifact_digest)
+        .bind(&a.kind)
+        .bind(&a.reference)
+        .bind(&a.thread_id)
+        .bind(&a.tenant_id)
+        .bind(&a.principal_issuer)
+        .bind(&a.principal_subject)
+        .bind(stamp(&recorded_at))
+        .execute(&self.pool)
+        .await
+        .map_err(write_err)?;
+        Ok(StoredArtifact {
+            artifact: a,
+            recorded_at,
+        })
+    }
+
+    async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
+        insert_evidence_row(&self.pool, &e).await
+    }
+
+    async fn attach_evidence(
+        &self,
+        a: NewArtifact,
+        e: NewEvidence,
+    ) -> Result<StoredEvidence, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO artifacts
+                 (artifact_digest, kind, ref, thread_id, tenant_id, principal_issuer,
+                  principal_subject, recorded_at)
+             VALUES (?,?,?,?,?,?,?,?)
+             ON CONFLICT (tenant_id, artifact_digest) DO NOTHING",
+        )
+        .bind(&a.artifact_digest)
+        .bind(&a.kind)
+        .bind(&a.reference)
+        .bind(&a.thread_id)
+        .bind(&a.tenant_id)
+        .bind(&a.principal_issuer)
+        .bind(&a.principal_subject)
+        .bind(stamp(&now()))
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        let stored = insert_evidence_row(&mut *tx, &e).await?;
+        tx.commit().await.map_err(write_err)?;
+        Ok(stored)
+    }
+
+    async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM evidence
+             WHERE tenant_id=?1 AND contract_id=?2
+               AND (?3 IS NULL OR obligation_id=?3)
+               AND (?4 IS NULL OR artifact_digest=?4)
+             ORDER BY id"
+        ))
+        .bind(&f.tenant_id)
+        .bind(f.contract_id)
+        .bind(&f.obligation_id)
+        .bind(&f.artifact_digest)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.iter().map(evidence_from_row).collect()
+    }
+
+    async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
+        let issued_at = now();
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let id: i64 = sqlx::query(
+            "INSERT INTO verdicts
+                 (contract_id, contract_version, artifact_digest, environment_id,
+                  evaluator_version, decision, accepted_scope, limitations, next_action,
+                  runner_id, tenant_id, principal_issuer, principal_subject, issued_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             RETURNING id",
+        )
+        .bind(v.contract_id)
+        .bind(v.contract_version)
+        .bind(&v.artifact_digest)
+        .bind(&v.environment_id)
+        .bind(&v.evaluator_version)
+        .bind(&v.decision)
+        .bind(v.accepted_scope.as_ref().map(json))
+        .bind(json(&v.limitations))
+        .bind(&v.next_action)
+        .bind(&v.runner_id)
+        .bind(&v.tenant_id)
+        .bind(&v.principal_issuer)
+        .bind(&v.principal_subject)
+        .bind(stamp(&issued_at))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_err)?
+        .try_get("id")
+        .map_err(decode)?;
+        for o in &v.obligations {
+            sqlx::query(
+                "INSERT INTO verdict_obligations
+                     (verdict_id, tenant_id, obligation_id, state, evidence_ids, reason)
+                 VALUES (?,?,?,?,?,?)",
+            )
+            .bind(id)
+            .bind(&v.tenant_id)
+            .bind(&o.obligation_id)
+            .bind(&o.state)
+            .bind(json(&o.evidence_ids))
+            .bind(&o.reason)
+            .execute(&mut *tx)
+            .await
+            .map_err(write_err)?;
+        }
+        tx.commit().await.map_err(write_err)?;
+        Ok(StoredVerdict {
+            id,
+            verdict: v,
+            issued_at,
+        })
+    }
+
+    async fn get_verdict(
+        &self,
+        key: &ContractKey,
+        artifact_digest: &str,
+        environment_id: &str,
+        evaluator_version: &str,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        let Some(h) = sqlx::query(
+            "SELECT v.id, v.contract_id, v.contract_version, v.artifact_digest, v.environment_id,
+                    v.evaluator_version, v.decision, v.accepted_scope, v.limitations,
+                    v.next_action, v.runner_id, v.tenant_id, v.principal_issuer,
+                    v.principal_subject, v.issued_at
+             FROM verdicts v JOIN eval_contracts c ON c.id = v.contract_id
+             WHERE c.tenant_id=? AND c.project_id=? AND c.thread_id=? AND c.version=?
+               AND v.artifact_digest=? AND v.environment_id=? AND v.evaluator_version=?",
+        )
+        .bind(&key.tenant)
+        .bind(&key.project)
+        .bind(&key.thread)
+        .bind(key.version as i64)
+        .bind(artifact_digest)
+        .bind(environment_id)
+        .bind(evaluator_version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let id: i64 = h.try_get("id").map_err(decode)?;
+        let obligations = sqlx::query(
+            "SELECT obligation_id, state, evidence_ids, reason
+             FROM verdict_obligations WHERE verdict_id=? ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(VerdictObligationRow {
+                obligation_id: r.try_get("obligation_id").map_err(decode)?,
+                state: r.try_get("state").map_err(decode)?,
+                evidence_ids: get(r, "evidence_ids")?,
+                reason: r.try_get("reason").map_err(decode)?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(Some(StoredVerdict {
+            id,
+            verdict: NewVerdict {
+                contract_id: h.try_get("contract_id").map_err(decode)?,
+                contract_version: h.try_get("contract_version").map_err(decode)?,
+                artifact_digest: h.try_get("artifact_digest").map_err(decode)?,
+                environment_id: h.try_get("environment_id").map_err(decode)?,
+                evaluator_version: h.try_get("evaluator_version").map_err(decode)?,
+                decision: h.try_get("decision").map_err(decode)?,
+                accepted_scope: get_opt(&h, "accepted_scope")?,
+                limitations: get(&h, "limitations")?,
+                next_action: h.try_get("next_action").map_err(decode)?,
+                runner_id: h.try_get("runner_id").map_err(decode)?,
+                tenant_id: h.try_get("tenant_id").map_err(decode)?,
+                principal_issuer: h.try_get("principal_issuer").map_err(decode)?,
+                principal_subject: h.try_get("principal_subject").map_err(decode)?,
+                obligations,
+            },
+            issued_at: time(&h, "issued_at")?,
+        }))
+    }
+
+    async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
+        // Claim atomically; a key left in progress past the five-minute lease
+        // (its request died) is reclaimed instead of blocking forever.
+        let now = Utc::now().timestamp();
+        let inserted = sqlx::query(
+            "INSERT INTO idempotency_keys (scope, key, request_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (scope, key) DO UPDATE
+                 SET request_hash = excluded.request_hash, created_at = excluded.created_at
+                 WHERE idempotency_keys.status_code IS NULL
+                   AND idempotency_keys.created_at < ?4 - 300",
+        )
+        .bind(s)
+        .bind(k)
+        .bind(h)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(write_err)?;
+        if inserted.rows_affected() == 1 {
+            return Ok(IdemClaim::New);
+        }
+        let row = sqlx::query(
+            "SELECT request_hash, status_code FROM idempotency_keys WHERE scope=? AND key=?",
+        )
+        .bind(s)
+        .bind(k)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let Some(row) = row else {
+            return Ok(IdemClaim::InProgress);
+        };
+        let hash: String = row.try_get("request_hash").map_err(decode)?;
+        let status: Option<i64> = row.try_get("status_code").map_err(decode)?;
+        Ok(if hash != h {
+            IdemClaim::Mismatch
+        } else {
+            match status {
+                None => IdemClaim::InProgress,
+                Some(st) => IdemClaim::Replay { status: st as u16 },
+            }
+        })
+    }
+
+    async fn idem_complete(&self, s: &str, k: &str, st: u16) -> Result<(), StoreError> {
+        let done = sqlx::query(
+            "UPDATE idempotency_keys SET status_code=?3, completed_at=?4
+             WHERE scope=?1 AND key=?2",
+        )
+        .bind(s)
+        .bind(k)
+        .bind(st as i64)
+        .bind(Utc::now().timestamp())
+        .execute(&self.pool)
+        .await
+        .map_err(write_err)?;
+        match done.rows_affected() {
+            1 => Ok(()),
+            _ => Err(StoreError::Internal(
+                "idempotency key vanished before completion".into(),
+            )),
+        }
+    }
+
+    async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM idempotency_keys WHERE scope=? AND key=?")
+            .bind(s)
+            .bind(k)
+            .execute(&self.pool)
+            .await
+            .map_err(write_err)?;
+        Ok(())
+    }
+}

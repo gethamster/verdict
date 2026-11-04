@@ -1,0 +1,430 @@
+//! One suite, every backend: memory, SQLite and Postgres keep the same records
+//! under the same rules. Each case uses its own organization, so all cases can
+//! share one database. Postgres needs DATABASE_URL.
+
+use oss_verdict_store::pg::MIGRATOR;
+use oss_verdict_store::{
+    ContractKey, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt, NewContract,
+    NewEvidence, NewVerdict, PgStore, SqliteStore, Store, StoreError, VerdictObligationRow,
+};
+use std::sync::Arc;
+
+type S = Arc<dyn Store>;
+
+fn key(org: &str, version: u32) -> ContractKey {
+    ContractKey {
+        tenant: org.into(),
+        project: "p".into(),
+        thread: "t".into(),
+        version,
+    }
+}
+
+fn contract(org: &str, version: u32) -> NewContract {
+    NewContract {
+        key: key(org, version),
+        digest: format!("sha256:{org}{version}"),
+        author_model: "m".into(),
+        checks: serde_json::json!([{"id": "c", "run": "true", "timeout_secs": 600}]),
+        decision_refs: vec!["ref-1".into()],
+        content_hashes: serde_json::json!({"f": "ab"}),
+    }
+}
+
+fn attempt(org: &str, id: &str, contract_id: i64) -> NewAttempt {
+    NewAttempt {
+        id: id.into(),
+        thread_id: "t".into(),
+        contract_id,
+        tenant_id: org.into(),
+        project_id: "p".into(),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+        model_provider: Some("prov".into()),
+        model_version: None,
+        generation_settings: Some(serde_json::json!({"temperature": 0.5})),
+        toolset_version: None,
+        shim_policy_version: None,
+        active_shims: vec!["a".into(), "b".into()],
+        environment_id: Some("env".into()),
+        input_artifact_digest: None,
+        budget: None,
+    }
+}
+
+fn artifact(org: &str, digest: &str, kind: &str) -> NewArtifact {
+    NewArtifact {
+        artifact_digest: digest.into(),
+        kind: kind.into(),
+        reference: None,
+        thread_id: "t".into(),
+        tenant_id: org.into(),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    }
+}
+
+fn evidence(org: &str, contract_id: i64, attempt: &str, digest: &str) -> NewEvidence {
+    NewEvidence {
+        contract_id,
+        obligation_id: "o1".into(),
+        attempt_id: attempt.into(),
+        artifact_digest: digest.into(),
+        environment_id: Some("env".into()),
+        procedure_id: Some("c".into()),
+        procedure_version: Some("1".into()),
+        producer_identity: Some("runner".into()),
+        tenant_id: org.into(),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+        check_run_id: None,
+        observation: serde_json::json!({"result": "pass", "confidence": 0.75}),
+        limitations: vec!["l".into()],
+        collection_status: "complete".into(),
+        artifact_match: true,
+    }
+}
+
+fn verdict(org: &str, contract_id: i64, env: &str, evidence_ids: Vec<i64>) -> NewVerdict {
+    NewVerdict {
+        contract_id,
+        contract_version: 1,
+        artifact_digest: "sha256:a".into(),
+        environment_id: env.into(),
+        evaluator_version: "e1".into(),
+        decision: "accept".into(),
+        accepted_scope: Some(serde_json::json!({"artifact_digest": "sha256:a"})),
+        limitations: vec!["l".into()],
+        next_action: None,
+        runner_id: "r".into(),
+        tenant_id: org.into(),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+        obligations: vec![VerdictObligationRow {
+            obligation_id: "o1".into(),
+            state: "supported".into(),
+            evidence_ids,
+            reason: Some("why".into()),
+        }],
+    }
+}
+
+fn conflict<T: std::fmt::Debug>(r: Result<T, StoreError>, what: &str) {
+    assert!(
+        matches!(r, Err(StoreError::Conflict(_))),
+        "{what}: expected a conflict, got {r:?}"
+    );
+}
+
+async fn contracts(s: &S) {
+    let obligations = serde_json::json!([{"id": "o1", "claim": "c"}]);
+    let c = s
+        .insert_contract_with_obligations(contract("c-org", 1), obligations.clone())
+        .await
+        .unwrap();
+    assert_eq!(c.obligations, obligations);
+    let got = s.get_contract(&key("c-org", 1)).await.unwrap().unwrap();
+    assert_eq!(got, c, "a contract reads back exactly as stored");
+    assert_eq!(
+        s.get_contract_by_id("c-org", c.id).await.unwrap(),
+        Some(c.clone())
+    );
+    assert_eq!(s.get_contract_by_id("c-other", c.id).await.unwrap(), None);
+    assert_eq!(s.get_contract(&key("c-org", 2)).await.unwrap(), None);
+    conflict(
+        s.insert_contract(contract("c-org", 1)).await,
+        "the same key twice",
+    );
+    let v2 = s.insert_contract(contract("c-org", 2)).await.unwrap();
+    assert_eq!(v2.obligations, serde_json::json!([]));
+}
+
+async fn attempts(s: &S) {
+    let a = s.insert_contract(contract("a-org", 1)).await.unwrap();
+    let b = s.insert_contract(contract("a-other", 1)).await.unwrap();
+    let stored = s
+        .insert_attempt(attempt("a-org", "at", a.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_attempt("a-org", "at").await.unwrap(),
+        Some(stored),
+        "an attempt reads back exactly as stored"
+    );
+    // Attempt ids are unique only within an organization.
+    s.insert_attempt(attempt("a-other", "at", b.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_attempt("a-other", "at")
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt
+            .contract_id,
+        b.id
+    );
+    assert_eq!(s.get_attempt("a-nobody", "at").await.unwrap(), None);
+    conflict(
+        s.insert_attempt(attempt("a-org", "at", a.id)).await,
+        "a repeated attempt",
+    );
+    conflict(
+        s.insert_attempt(attempt("a-org", "at2", b.id)).await,
+        "an attempt on another organization's contract",
+    );
+}
+
+async fn evidence_rules(s: &S) {
+    let c = s.insert_contract(contract("e-org", 1)).await.unwrap();
+    let other = s.insert_contract(contract("e-org", 2)).await.unwrap();
+    s.insert_attempt(attempt("e-org", "at", c.id))
+        .await
+        .unwrap();
+    let e = s
+        .attach_evidence(
+            artifact("e-org", "sha256:a", "git_tree"),
+            evidence("e-org", c.id, "at", "sha256:a"),
+        )
+        .await
+        .unwrap();
+    // The artifact is registered once; a second attach keeps it.
+    let mut second = evidence("e-org", c.id, "at", "sha256:a");
+    second.obligation_id = "o2".into();
+    let e2 = s
+        .attach_evidence(artifact("e-org", "sha256:a", "manifest"), second)
+        .await
+        .unwrap();
+    conflict(
+        s.insert_artifact(artifact("e-org", "sha256:a", "git_tree"))
+            .await,
+        "a registered artifact",
+    );
+
+    let filter = |obligation: Option<&str>, digest: Option<&str>| EvidenceFilter {
+        tenant_id: "e-org".into(),
+        contract_id: c.id,
+        obligation_id: obligation.map(Into::into),
+        artifact_digest: digest.map(Into::into),
+    };
+    assert_eq!(
+        s.query_evidence(&filter(None, None)).await.unwrap(),
+        vec![e.clone(), e2.clone()]
+    );
+    assert_eq!(
+        s.query_evidence(&filter(Some("o1"), None)).await.unwrap(),
+        vec![e.clone()]
+    );
+    assert_eq!(
+        s.query_evidence(&filter(None, Some("sha256:b")))
+            .await
+            .unwrap(),
+        vec![]
+    );
+    let mut foreign = filter(None, None);
+    foreign.tenant_id = "e-other".into();
+    assert_eq!(
+        s.query_evidence(&foreign).await.unwrap(),
+        vec![],
+        "another organization's read"
+    );
+
+    for (what, edit) in [
+        ("an unknown result", serde_json::json!({"result": "FAIL"})),
+        ("no result", serde_json::json!({})),
+        (
+            "a text confidence",
+            serde_json::json!({"result": "pass", "confidence": "0.9"}),
+        ),
+        (
+            "a confidence above 1",
+            serde_json::json!({"result": "pass", "confidence": 1.5}),
+        ),
+    ] {
+        let mut bad = evidence("e-org", c.id, "at", "sha256:a");
+        bad.observation = edit;
+        conflict(s.insert_evidence(bad).await, what);
+    }
+    let mut bad = evidence("e-org", c.id, "at", "sha256:a");
+    bad.collection_status = "Complete".into();
+    conflict(s.insert_evidence(bad).await, "an unknown collection status");
+    conflict(
+        s.insert_evidence(evidence("e-org", other.id, "at", "sha256:a"))
+            .await,
+        "evidence citing an attempt of another contract",
+    );
+    conflict(
+        s.insert_evidence(evidence("e-other", c.id, "at", "sha256:a"))
+            .await,
+        "evidence in another organization",
+    );
+
+    // A refused attach leaves no artifact behind.
+    conflict(
+        s.attach_evidence(
+            artifact("e-org", "sha256:z", "git_tree"),
+            evidence("e-org", c.id, "missing-attempt", "sha256:z"),
+        )
+        .await,
+        "evidence for an unknown attempt",
+    );
+    s.insert_artifact(artifact("e-org", "sha256:z", "git_tree"))
+        .await
+        .expect("the refused attach left its artifact behind");
+}
+
+async fn verdicts(s: &S) {
+    let c = s.insert_contract(contract("v-org", 1)).await.unwrap();
+    let a = s
+        .insert_verdict(verdict("v-org", c.id, "env-a", vec![1, 2]))
+        .await
+        .unwrap();
+    let mut rejected = verdict("v-org", c.id, "env-b", vec![]);
+    rejected.decision = "reject".into();
+    rejected.accepted_scope = None;
+    rejected.next_action = Some("repair_or_reject".into());
+    let b = s.insert_verdict(rejected).await.unwrap();
+    let read = |env: &'static str| {
+        let s = s.clone();
+        async move {
+            s.get_verdict(&key("v-org", 1), "sha256:a", env, "e1")
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        read("env-a").await,
+        Some(a.clone()),
+        "a verdict reads back exactly as stored"
+    );
+    assert_eq!(read("env-b").await, Some(b));
+    assert_eq!(read("env-c").await, None);
+    assert_eq!(
+        s.get_verdict(&key("v-org", 1), "sha256:a", "env-a", "e2")
+            .await
+            .unwrap(),
+        None,
+        "another evaluator version"
+    );
+    conflict(
+        s.insert_verdict(verdict("v-org", c.id, "env-a", vec![]))
+            .await,
+        "one environment twice",
+    );
+    conflict(
+        s.insert_verdict(verdict("v-org", c.id, "", vec![])).await,
+        "no environment",
+    );
+    conflict(
+        s.insert_verdict(verdict("v-other", c.id, "env-a", vec![]))
+            .await,
+        "a verdict on another organization's contract",
+    );
+}
+
+async fn idempotency(s: &S) {
+    assert_eq!(
+        s.idem_claim("scope", "k", "h1").await.unwrap(),
+        IdemClaim::New
+    );
+    assert_eq!(
+        s.idem_claim("scope", "k", "h1").await.unwrap(),
+        IdemClaim::InProgress
+    );
+    assert_eq!(
+        s.idem_claim("scope", "k", "h2").await.unwrap(),
+        IdemClaim::Mismatch
+    );
+    s.idem_complete("scope", "k", 202).await.unwrap();
+    assert_eq!(
+        s.idem_claim("scope", "k", "h1").await.unwrap(),
+        IdemClaim::Replay { status: 202 }
+    );
+    assert_eq!(
+        s.idem_claim("other-scope", "k", "h1").await.unwrap(),
+        IdemClaim::New
+    );
+    s.idem_release("other-scope", "k").await.unwrap();
+    assert_eq!(
+        s.idem_claim("other-scope", "k", "h9").await.unwrap(),
+        IdemClaim::New
+    );
+}
+
+async fn suite(s: S) {
+    s.ping().await.unwrap();
+    contracts(&s).await;
+    attempts(&s).await;
+    evidence_rules(&s).await;
+    verdicts(&s).await;
+    idempotency(&s).await;
+}
+
+#[tokio::test]
+async fn memory() {
+    suite(Arc::new(MemStore::new())).await;
+}
+
+async fn sqlite_file() -> (tempfile::TempDir, SqliteStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = SqliteStore::open(&dir.path().join("verdicts.db"))
+        .await
+        .unwrap();
+    s.migrate().await.unwrap();
+    (dir, s)
+}
+
+#[tokio::test]
+async fn sqlite() {
+    let (_dir, s) = sqlite_file().await;
+    assert_eq!(s.migration_version().await.unwrap(), Some(1));
+    suite(Arc::new(s)).await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres(pool: sqlx::PgPool) {
+    suite(Arc::new(PgStore::from_pool(pool))).await;
+}
+
+/// In SQLite, as in Postgres, records are insert-only below the store too.
+#[tokio::test]
+async fn sqlite_records_are_insert_only() {
+    let (_dir, s) = sqlite_file().await;
+    let c = s.insert_contract(contract("i-org", 1)).await.unwrap();
+    s.insert_attempt(attempt("i-org", "at", c.id))
+        .await
+        .unwrap();
+    s.attach_evidence(
+        artifact("i-org", "sha256:a", "git_tree"),
+        evidence("i-org", c.id, "at", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    s.insert_verdict(verdict("i-org", c.id, "env", vec![]))
+        .await
+        .unwrap();
+    for (table, column) in [
+        ("eval_contracts", "digest"),
+        ("attempts", "thread_id"),
+        ("artifacts", "kind"),
+        ("evidence", "obligation_id"),
+        ("verdicts", "runner_id"),
+        ("verdict_obligations", "obligation_id"),
+    ] {
+        for statement in [
+            format!("UPDATE {table} SET {column} = {column}"),
+            format!("DELETE FROM {table}"),
+        ] {
+            let err = sqlx::query(&statement)
+                .execute(s.pool())
+                .await
+                .expect_err(&statement)
+                .to_string();
+            assert!(err.contains("insert-only"), "{statement}: {err}");
+        }
+    }
+    // Idempotency keys are the one mutable table.
+    s.idem_claim("scope", "k", "h").await.unwrap();
+    s.idem_release("scope", "k").await.unwrap();
+}
