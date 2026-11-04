@@ -1,6 +1,8 @@
-//! `oss-verdict init`: a starter contract whose one check runs the project's
-//! own tests. For a project it does not recognize, the check fails until it is
-//! edited, so a fresh contract never passes without testing anything.
+//! `oss-verdict init`: a starter contract whose check runs the project's own
+//! tests. Where the test runner passes with no tests at all (Rust, Go), a
+//! second check requires at least one; for a project it does not recognize,
+//! the check fails until it is edited. Either way a fresh contract never
+//! passes without testing anything.
 
 use crate::contract::FILE;
 use crate::{Error, Result};
@@ -56,6 +58,17 @@ impl Kind {
         }
     }
 
+    /// A check that fails unless the project has at least one test, for test
+    /// runners that pass when there are none. It lists the tests without
+    /// running them; a build failure lists nothing, so it fails too.
+    fn has_tests(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some("cargo test -q -- --list | grep -q ': test$'"),
+            Self::Go => Some("go test -list . ./... | grep -qE '^(Test|Example|Fuzz)'"),
+            Self::Python | Self::Node | Self::Other => None,
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Self::Rust => "a Rust project",
@@ -74,6 +87,29 @@ pub fn template(kind: Kind, project: &str) -> String {
         Some(e) => format!("expect = \"{e}\"   # must appear in the output for a pass\n"),
         None => String::new(),
     };
+    // `cargo test` and `go test` pass when there are no tests; this does not.
+    let has_tests = match kind.has_tests() {
+        Some(list) => format!(
+            r#"
+[[check]]
+id = "has-tests"
+run = "{list}"
+"#
+        ),
+        None => String::new(),
+    };
+    let has_a_test = match kind.has_tests() {
+        Some(_) => {
+            r#"
+[[obligation]]
+id = "has-a-test"
+claim = "The project has at least one test."
+falsifier = "the test runner finds no test"
+check = "has-tests"
+"#
+        }
+        None => "",
+    };
     format!(
         r#"# What "done" means for this project. Freeze it before the work with
 # `oss-verdict freeze`; to change it later, bump `version` and freeze again.
@@ -84,13 +120,13 @@ version = 1
 [[check]]
 id = "tests"
 run = "{run}"
-{expect}
+{expect}{has_tests}
 [[obligation]]
 id = "tests-pass"
 claim = "The test suite passes."
 falsifier = "any test fails"
 check = "tests"
-"#
+{has_a_test}"#
     )
 }
 
@@ -115,10 +151,15 @@ pub fn write(dir: &Path) -> Result<String> {
              then run `oss-verdict freeze` before the work."
         ),
         _ => format!(
-            "wrote {shown} for {}: its check runs `{}`. Review it, then run \
+            "wrote {shown} for {}: its check runs `{}`{}. Review it, then run \
              `oss-verdict freeze` before the work.",
             kind.describe(),
-            kind.check().0
+            kind.check().0,
+            if kind.has_tests().is_some() {
+                ", and a second check requires at least one test"
+            } else {
+                ""
+            }
         ),
     })
 }
@@ -177,11 +218,11 @@ mod tests {
     const PINNED: [(Kind, &str); 5] = [
         (
             Kind::Rust,
-            "sha256:693aa468a312d3d909e8bc154f2567c662a56d0237cf3174f3de46d2ef5819b8",
+            "sha256:9a4457dad3a341dc253c161265dd223d0119c30af8bf953c409f25e5d9c5b8a4",
         ),
         (
             Kind::Go,
-            "sha256:fe6853e6d0fc5a40f7e0012d74a6b7defda52bc4644443a92dd1c5f1b11c4d67",
+            "sha256:7ff6daa6944d32d47cefe25f0cf879429ad0bb2f05effa603486720404eeafc7",
         ),
         (
             Kind::Python,

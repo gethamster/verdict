@@ -15,7 +15,7 @@ States are never averaged, and optional obligations never block. These rules are
 
 ## The loop
 
-1. `oss-verdict init` writes `.oss-verdict/contract.toml` with one check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For any other project it writes a check that fails until you set it.
+1. `oss-verdict init` writes `.oss-verdict/contract.toml` with a check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For Rust and Go, whose test runners pass when there are no tests, a second check requires at least one test. For any other project it writes a check that fails until you set it.
 2. Write the obligations (below). Show them to the person you work for; they approve them.
 3. `oss-verdict freeze`, before changing any code.
 4. Do the work.
@@ -54,7 +54,7 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 ```
 
 - Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
-- `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name.
+- `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name, or keep the has-tests check `init` writes.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
 - Commit lock files, and git-ignore build output. If a check creates or changes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
 - Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:
