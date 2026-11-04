@@ -50,7 +50,7 @@ impl Kind {
             Self::Python => ("pytest", None),
             Self::Node => ("npm test", None),
             Self::Other => (
-                "echo 'Edit .oss-verdict/contract.toml: make this check run your tests.' >&2; exit 1",
+                "echo 'Edit this contract: make this check run your tests.' >&2; exit 1",
                 None,
             ),
         }
