@@ -335,10 +335,16 @@ mod tests {
         let p = template();
         assert_eq!(
             serde_json::to_value(&p.contract.checks).unwrap(),
-            serde_json::json!([{
-                "id": "tests", "run": "cargo test",
-                "expect": "test result: ok", "timeout_secs": 600,
-            }]),
+            serde_json::json!([
+                {
+                    "id": "tests", "run": "cargo test",
+                    "expect": "test result: ok", "timeout_secs": 600,
+                },
+                {
+                    "id": "has-tests", "run": "cargo test -q -- --list | grep -q ': test$'",
+                    "timeout_secs": 600,
+                },
+            ]),
             "every timeout is frozen explicitly"
         );
 

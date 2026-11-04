@@ -1041,3 +1041,119 @@ async fn closed_stdout_is_not_an_error() {
         assert!(!stderr.contains("Broken pipe"), "{args:?}: {stderr}");
     }
 }
+
+/// `oss-verdict run` in `dir` with a throwaway store, and the toolchains a
+/// project's own test command needs (build output kept outside the project).
+async fn judge_with_toolchains(dir: &Path, scratch: &Path) -> Ran {
+    let real_home = std::env::var("HOME").unwrap();
+    let toolchain =
+        |var: &str, d: &str| std::env::var(var).unwrap_or_else(|_| format!("{real_home}/{d}"));
+    let mut c = bin();
+    c.args(["run", "--quiet", "--store", "memory", "--env", "e"])
+        .current_dir(dir)
+        .env("HOME", scratch)
+        .env("CARGO_HOME", toolchain("CARGO_HOME", ".cargo"))
+        .env("RUSTUP_HOME", toolchain("RUSTUP_HOME", ".rustup"))
+        .env("CARGO_TARGET_DIR", scratch.join("target"))
+        .env("GOCACHE", scratch.join("gocache"))
+        .env("GOPATH", scratch.join("gopath"))
+        .env("GOTOOLCHAIN", "local");
+    ran(c).await
+}
+
+fn has_a_test_row(state: &str) -> String {
+    format!("`has-a-test`: The project has at least one test. | yes | {state}")
+}
+
+#[tokio::test]
+async fn starter_contract_needs_a_test() {
+    let scratch = empty("st-scratch");
+
+    // The temporary directories live until the end of the test.
+    let (rust_root, go) = (empty("st-rust"), empty("st-go"));
+
+    // Rust: a library with no tests, its lock file already written.
+    let rust = rust_root.join("lib");
+    let cargo = std::process::Command::new("cargo")
+        .args(["new", "--lib", "--vcs", "none", "--name", "lib"])
+        .arg(&rust)
+        .output()
+        .unwrap();
+    assert!(
+        cargo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cargo.stderr)
+    );
+    std::fs::write(
+        rust.join("src/lib.rs"),
+        "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    let lock = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&rust)
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let test = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(1, 2), 3);\n    }\n}\n";
+    let mut projects = vec![(rust.clone(), rust.join("src/lib.rs"), test.to_owned())];
+
+    // Go: a package with no test files. Skipped where Go is not installed.
+    if std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok()
+    {
+        std::fs::write(go.join("go.mod"), "module example.com/st\n\ngo 1.21\n").unwrap();
+        std::fs::write(
+            go.join("st.go"),
+            "package st\n\nfunc Add(a, b int) int { return a + b }\n",
+        )
+        .unwrap();
+        let test = "package st\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad sum\")\n\t}\n}\n";
+        projects.push((go.to_path_buf(), go.join("st_test.go"), test.to_owned()));
+    } else {
+        eprintln!("go is not installed; the Go starter contract was not exercised");
+    }
+
+    for (dir, test_file, test) in projects {
+        let init = cli(&["init"], Some(&dir)).await;
+        assert_eq!(init.code, 0, "{}", init.stderr);
+        assert!(
+            init.stderr.contains("requires at least one test"),
+            "{}",
+            init.stderr
+        );
+
+        // No tests: the suite "passes", and the contract still rejects.
+        let none = judge_with_toolchains(&dir, &scratch).await;
+        assert_eq!(none.code, 1, "{:?}: {}{}", dir, none.stdout, none.stderr);
+        assert!(
+            none.stdout.contains(&has_a_test_row("contradicted")),
+            "{}",
+            none.stdout
+        );
+        assert!(
+            none.stdout
+                .contains("`tests-pass`: The test suite passes. | yes | supported"),
+            "{}",
+            none.stdout
+        );
+
+        // One passing test: accepted.
+        let mut text = std::fs::read_to_string(&test_file).unwrap_or_default();
+        text.push_str(&test);
+        std::fs::write(&test_file, text).unwrap();
+        let one = judge_with_toolchains(&dir, &scratch).await;
+        assert_eq!(one.code, 0, "{:?}: {}{}", dir, one.stdout, one.stderr);
+        assert!(
+            one.stdout.contains(&has_a_test_row("supported")),
+            "{}",
+            one.stdout
+        );
+    }
+}
