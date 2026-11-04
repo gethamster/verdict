@@ -529,6 +529,13 @@ async fn idempotency(s: &S) {
         s.idem_claim("scope", "k", "h1").await.unwrap(),
         IdemClaim::Replay { status: 202 }
     );
+    // A late release (e.g. from a request whose lease was reclaimed) must not
+    // erase a completed claim.
+    s.idem_release("scope", "k").await.unwrap();
+    assert_eq!(
+        s.idem_claim("scope", "k", "h1").await.unwrap(),
+        IdemClaim::Replay { status: 202 }
+    );
     assert_eq!(
         s.idem_claim("other-scope", "k", "h1").await.unwrap(),
         IdemClaim::New

@@ -381,10 +381,11 @@ impl Store for MemStore {
     }
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
         self.up()?;
-        self.idem
-            .lock()
-            .expect("lock")
-            .remove(&(s.into(), k.into()));
+        let mut m = self.idem.lock().expect("lock");
+        let key = (s.to_owned(), k.to_owned());
+        if matches!(m.get(&key), Some((_, None, _))) {
+            m.remove(&key);
+        }
         Ok(())
     }
 }

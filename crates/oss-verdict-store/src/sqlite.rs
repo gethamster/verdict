@@ -717,7 +717,7 @@ impl Store for SqliteStore {
     }
 
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM idempotency_keys WHERE scope=? AND key=?")
+        sqlx::query("DELETE FROM idempotency_keys WHERE scope=? AND key=? AND status_code IS NULL")
             .bind(s)
             .bind(k)
             .execute(&self.pool)
