@@ -14,12 +14,15 @@ ClickHouse holds raw OTel data and oss-verdict only reads it. Everything oss-ver
 
 A contract is frozen before work starts. It names the tenant, project, thread and version, and lists its obligations. Each obligation has:
 
-- a `claim`, a `kind` (outcome, preservation, integration, lifecycle, efficiency, provenance, authorization or reversibility) and a `mandatory` flag;
+- a `claim`, a `kind` and a `mandatory` flag;
+- an `origin`: where the obligation came from;
 - an `evidence_requirement`: the `producer` whose evidence counts, the coverage it needs, and an optional `min_confidence`;
 - an `acceptance_rule` and a `falsifier`;
 - optionally, a `decision_ref`: the decision this obligation enforces, in whatever scheme the project uses (a decision-log id, an ADR path, an issue URL).
 
 The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed, and an obligation without a `decision_ref` serializes as it did before the field existed. Obligation ids must be unique, and a `decision_ref`, when present, must not be empty.
+
+**Kinds and origins can be your own.** The known kinds are `outcome`, `preservation`, `integration`, `lifecycle`, `efficiency`, `provenance`, `authorization` and `reversibility`; the known origins are `explicit_user_requirement`, `policy_default` and `provisional_interpretation`. A project can use any other name: lowercase letters, digits and `_ - . : /`, starting with a letter, at most 64 characters (`security`, `data-loss`, `acme:perf`, `review_finding`). A name that matches a known one is the known one. Kinds and origins organize coverage and make misses searchable; they never change a state or a decision. A malformed name is refused, naming the field and the rule.
 
 ## Evidence
 

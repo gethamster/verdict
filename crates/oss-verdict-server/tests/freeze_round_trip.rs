@@ -62,3 +62,82 @@ async fn freeze_then_get_round_trips_obligations() {
     assert_eq!(got["obligations"], obs);
     assert!(got["digest"].as_str().unwrap().starts_with("sha256:"));
 }
+
+async fn post_json(app: &axum::Router, key: &str, body: &str) -> (u16, serde_json::Value) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/contracts")
+                .header("content-type", "application/json")
+                .header("idempotency-key", key)
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn bad_kind_or_origin_is_a_400() {
+    let app = oss_verdict_server::app(Arc::new(MemStore::new()));
+    for (field, bad) in [
+        ("kind", "Security"),
+        ("kind", "data loss"),
+        ("kind", ""),
+        ("origin", "Review Finding"),
+        ("origin", "1st"),
+    ] {
+        let mut o = obligation("o1", "claim");
+        o[field] = bad.into();
+        let (status, err) = post_json(
+            &app,
+            &format!("{field}-{bad}"),
+            &body(serde_json::json!([o])),
+        )
+        .await;
+        assert_eq!(status, 400, "{field}={bad:?}: {err}");
+        assert_eq!(err["error"]["code"], "bad_request", "{err}");
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!("{field} `{bad}` is not a valid name"))
+                && msg.contains("lowercase letters"),
+            "{field}={bad:?}: {msg}"
+        );
+    }
+    // Nothing was frozen.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/contracts/org_1/p/x/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 404);
+
+    // A project's own names freeze and read back unchanged.
+    let mut o = obligation("o1", "claim");
+    o["kind"] = "security".into();
+    o["origin"] = "review_finding".into();
+    assert_eq!(
+        post(&app, "own", &body(serde_json::json!([o.clone()]))).await,
+        202
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/contracts/org_1/p/x/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let got: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(got["obligations"][0]["kind"], "security");
+    assert_eq!(got["obligations"][0]["origin"], "review_finding");
+}

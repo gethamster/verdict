@@ -32,8 +32,9 @@ pub struct AttachEvidenceRequest {
 pub async fn attach(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Json(req): Json<AttachEvidenceRequest>,
+    body: Result<Json<AttachEvidenceRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<StoredEvidence>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
     let e = req.evidence;
     let bad = |m: &str| ApiError::bad_request(m, &rid.0);
     e.validate().map_err(bad)?;

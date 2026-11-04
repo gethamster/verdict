@@ -3,29 +3,120 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Useful obligation types. These categories guide coverage;
-/// they are not a decision input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ObligationKind {
-    Outcome,
-    Preservation,
-    Integration,
-    Lifecycle,
-    Efficiency,
-    Provenance,
-    Authorization,
-    Reversibility,
+/// The longest name a project may give its own kind or origin.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// Whether `s` is a name a project may use for its own kind or origin:
+/// lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at
+/// most [`MAX_NAME_LEN`] characters. One spelling per name keeps names stable
+/// to search and compare.
+pub fn is_valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && s.len() <= MAX_NAME_LEN
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | ':' | '/')
+        })
 }
 
-/// Where an obligation came from. Explicit requirements, policy defaults and
-/// provisional interpretations are kept distinct.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ObligationOrigin {
-    ExplicitUserRequirement,
-    PolicyDefault,
-    ProvisionalInterpretation,
+/// A kind or origin name that is not a valid name.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "{field} `{name}` is not a valid name: use lowercase letters, digits and _ - . : /, \
+     starting with a letter, at most {MAX_NAME_LEN} characters"
+)]
+pub struct NameError {
+    pub field: &'static str,
+    pub name: String,
+}
+
+/// An open set of names: the known ones as variants, and any valid name a
+/// project defines as `Custom`. Serialized as the bare name, so a known
+/// variant has exactly the bytes it had when the set was closed, and a name
+/// that matches a known one always parses to the known variant.
+macro_rules! open_names {
+    ($(#[$doc:meta])* $ty:ident, $field:literal { $($variant:ident => $name:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub enum $ty {
+            $($variant,)+
+            /// A name the project defines; always a valid name that is not a
+            /// known one when it comes from parsing.
+            Custom(String),
+        }
+
+        impl $ty {
+            /// Every known name, in declaration order.
+            pub const KNOWN: &'static [&'static str] = &[$($name),+];
+
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $name,)+
+                    Self::Custom(name) => name,
+                }
+            }
+
+            /// Parse a name: a known one, or a valid name of the project's own.
+            pub fn parse(name: &str) -> Result<Self, NameError> {
+                match name {
+                    $($name => Ok(Self::$variant),)+
+                    _ if is_valid_name(name) => Ok(Self::Custom(name.to_owned())),
+                    _ => Err(NameError {
+                        field: $field,
+                        name: name.to_owned(),
+                    }),
+                }
+            }
+        }
+
+        impl TryFrom<String> for $ty {
+            type Error = NameError;
+            fn try_from(name: String) -> Result<Self, NameError> {
+                Self::parse(&name)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(v: $ty) -> String {
+                v.as_str().to_owned()
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+open_names! {
+    /// What an obligation is about. Kinds guide coverage, so a project can
+    /// add its own (`security`, `data-loss`, `acme:perf`); they are never a
+    /// decision input.
+    ObligationKind, "kind" {
+        Outcome => "outcome",
+        Preservation => "preservation",
+        Integration => "integration",
+        Lifecycle => "lifecycle",
+        Efficiency => "efficiency",
+        Provenance => "provenance",
+        Authorization => "authorization",
+        Reversibility => "reversibility",
+    }
+}
+
+open_names! {
+    /// Where an obligation came from. Explicit requirements, policy defaults
+    /// and provisional interpretations are kept distinct, and a project can
+    /// add its own (`review_finding`, `bug_report`, `signal`); never a
+    /// decision input.
+    ObligationOrigin, "origin" {
+        ExplicitUserRequirement => "explicit_user_requirement",
+        PolicyDefault => "policy_default",
+        ProvisionalInterpretation => "provisional_interpretation",
+    }
 }
 
 /// What evidence an obligation requires before it can be supported.
@@ -136,6 +227,119 @@ mod tests {
         assert_eq!(j["origin"], "explicit_user_requirement");
         let back: Obligation = serde_json::from_value(j).unwrap();
         assert_eq!(back, o);
+    }
+
+    #[test]
+    fn known_kinds_and_origins_serialize_as_before() {
+        // The exact bytes the closed enums produced, so every contract frozen
+        // before kinds and origins were opened keeps its digest.
+        use ObligationKind as K;
+        use ObligationOrigin as O;
+        let kinds = [
+            (K::Outcome, "outcome"),
+            (K::Preservation, "preservation"),
+            (K::Integration, "integration"),
+            (K::Lifecycle, "lifecycle"),
+            (K::Efficiency, "efficiency"),
+            (K::Provenance, "provenance"),
+            (K::Authorization, "authorization"),
+            (K::Reversibility, "reversibility"),
+        ];
+        for (k, name) in kinds.clone() {
+            assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{name}\""));
+            assert_eq!(serde_json::from_value::<K>(name.into()).unwrap(), k);
+        }
+        assert_eq!(K::KNOWN, kinds.map(|(_, n)| n));
+        let origins = [
+            (O::ExplicitUserRequirement, "explicit_user_requirement"),
+            (O::PolicyDefault, "policy_default"),
+            (O::ProvisionalInterpretation, "provisional_interpretation"),
+        ];
+        for (o, name) in origins.clone() {
+            assert_eq!(serde_json::to_string(&o).unwrap(), format!("\"{name}\""));
+            assert_eq!(serde_json::from_value::<O>(name.into()).unwrap(), o);
+        }
+        assert_eq!(O::KNOWN, origins.map(|(_, n)| n));
+    }
+
+    #[test]
+    fn own_kinds_and_origins_round_trip() {
+        use crate::digest::contract_digest;
+        for name in [
+            "security",
+            "data-loss",
+            "acme:perf",
+            "review/missed",
+            "a1.b_c",
+            "x",
+        ] {
+            let o = Obligation {
+                kind: ObligationKind::parse(name).unwrap(),
+                origin: ObligationOrigin::parse(name).unwrap(),
+                ..obl("o1")
+            };
+            let j = serde_json::to_value(&o).unwrap();
+            assert_eq!((&j["kind"], &j["origin"]), (&name.into(), &name.into()));
+            let back: Obligation = serde_json::from_value(j).unwrap();
+            assert_eq!(back, o, "{name} reads back unchanged");
+        }
+        // A known name is always the known one, never a second custom one.
+        assert_eq!(
+            serde_json::from_value::<ObligationKind>("outcome".into()).unwrap(),
+            ObligationKind::Outcome
+        );
+        assert_eq!(
+            serde_json::from_value::<ObligationOrigin>("policy_default".into()).unwrap(),
+            ObligationOrigin::PolicyDefault
+        );
+        // Different names are different contracts.
+        let with = |k: &str| {
+            contract_digest(&contract_with(Obligation {
+                kind: ObligationKind::parse(k).unwrap(),
+                ..obl("o1")
+            }))
+            .unwrap()
+        };
+        assert_ne!(with("security"), with("safety"));
+        assert_ne!(with("security"), with("preservation"));
+        let max = format!("a{}", "b".repeat(MAX_NAME_LEN - 1));
+        assert!(
+            ObligationKind::parse(&max).is_ok(),
+            "{MAX_NAME_LEN} characters"
+        );
+    }
+
+    #[test]
+    fn bad_kind_and_origin_names_are_refused() {
+        let too_long = format!("a{}", "b".repeat(MAX_NAME_LEN));
+        for bad in [
+            "",
+            "Security",
+            "data loss",
+            " outcome",
+            "outcome ",
+            "1st",
+            "-x",
+            "_x",
+            "naïve",
+            "a\u{0}b",
+            &too_long,
+        ] {
+            let k = serde_json::from_value::<ObligationKind>(bad.into()).unwrap_err();
+            assert!(
+                k.to_string().contains("kind `") && k.to_string().contains("lowercase letters"),
+                "{bad:?}: {k}"
+            );
+            let o = serde_json::from_value::<ObligationOrigin>(bad.into()).unwrap_err();
+            assert!(o.to_string().contains("origin `"), "{bad:?}: {o}");
+        }
+        // Inside an obligation, the message still names the field and rule.
+        let mut j = serde_json::to_value(obl("o1")).unwrap();
+        j["kind"] = "Data Loss".into();
+        let e = serde_json::from_value::<Obligation>(j)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("kind `Data Loss` is not a valid name"), "{e}");
     }
 
     fn contract_with(o: Obligation) -> crate::digest::ContractInput {

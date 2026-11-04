@@ -739,3 +739,66 @@ async fn decision_ref_is_part_of_the_frozen_contract() {
         assert_eq!(err.exit_code(), 3);
     }
 }
+
+#[tokio::test]
+async fn own_kinds_and_origins_are_frozen() {
+    let dir = temp("own-kinds");
+    let api = Api::memory();
+    let named = |kind: &str, origin: &str| {
+        contract_text(1, "It works.", "true").replace(
+            "id = \"o1\"",
+            &format!("id = \"o1\"\nkind = \"{kind}\"\norigin = \"{origin}\""),
+        )
+    };
+    let load = |dir: &Path| Project::load(dir, "local").unwrap();
+
+    std::fs::write(dir.join(FILE), named("security", "review_finding")).unwrap();
+    let stored = flow::freeze(&api, &load(&dir)).await.unwrap();
+    let o1 = &stored.obligations[0];
+    assert_eq!(
+        (&o1["kind"], &o1["origin"]),
+        (&"security".into(), &"review_finding".into())
+    );
+
+    // They are part of the frozen contract: changing either needs a bump.
+    for edit in [
+        named("safety", "review_finding"),
+        named("security", "signal"),
+    ] {
+        std::fs::write(dir.join(FILE), edit).unwrap();
+        let err = flow::freeze(&api, &load(&dir)).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Usage(m) if m.contains("bump `version`")),
+            "{err}"
+        );
+    }
+
+    // And they never change the verdict: the run judges as usual.
+    std::fs::write(dir.join(FILE), named("security", "review_finding")).unwrap();
+    let r = flow::run(&api, &load(&dir), &opts("env-a", Source::Manifest))
+        .await
+        .unwrap();
+    assert_eq!(r.decision, Decision::Accept);
+}
+
+#[tokio::test]
+async fn bad_kind_or_origin_is_a_usage_error() {
+    let dir = temp("bad-kinds");
+    for (field, bad) in [
+        ("kind", "Security"),
+        ("kind", "data loss"),
+        ("origin", "1st"),
+    ] {
+        let text = contract_text(1, "It works.", "true")
+            .replace("id = \"o1\"", &format!("id = \"o1\"\n{field} = \"{bad}\""));
+        std::fs::write(dir.join(FILE), text).unwrap();
+        let err = Project::load(&dir, "local").unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{field}={bad:?}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("{field} `{bad}` is not a valid name"))
+                && msg.contains("lowercase letters"),
+            "{field}={bad:?}: {msg}"
+        );
+    }
+}

@@ -11,8 +11,9 @@ use oss_verdict_store::{NewAttempt, StoredAttempt};
 pub async fn record(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Json(req): Json<NewAttempt>,
+    body: Result<Json<NewAttempt>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<StoredAttempt>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
     let attempt = st
         .store
         .insert_attempt(req)

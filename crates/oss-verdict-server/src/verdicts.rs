@@ -50,8 +50,9 @@ fn next_action_of(d: Decision) -> Option<String> {
 pub async fn issue(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Json(req): Json<IssueVerdictRequest>,
+    body: Result<Json<IssueVerdictRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<StoredVerdict>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
     if !(1..=crate::contracts::MAX_VERSION).contains(&req.version) {
         return Err(ApiError::bad_request(
             format!(

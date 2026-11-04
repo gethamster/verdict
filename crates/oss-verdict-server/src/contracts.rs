@@ -30,8 +30,9 @@ pub const MAX_VERSION: u32 = i32::MAX as u32;
 pub async fn freeze(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
-    Json(req): Json<FreezeRequest>,
+    body: Result<Json<FreezeRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<FreezeResponse>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
     if !(1..=MAX_VERSION).contains(&req.input.version) {
         return Err(ApiError::bad_request(
             format!("version must be from 1 to {MAX_VERSION}"),

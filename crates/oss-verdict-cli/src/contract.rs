@@ -208,7 +208,7 @@ impl ContractFile {
             .map(|o| Obligation {
                 id: o.id.clone(),
                 claim: o.claim.clone(),
-                kind: o.kind,
+                kind: o.kind.clone(),
                 mandatory: o.mandatory,
                 applicability: o.applicability.clone(),
                 scope: o.scope.clone(),
@@ -220,7 +220,7 @@ impl ContractFile {
                 acceptance_rule: o.acceptance_rule.clone(),
                 falsifier: o.falsifier.clone(),
                 limitations: o.limitations.clone(),
-                origin: o.origin,
+                origin: o.origin.clone(),
                 decision_ref: o.decision_ref.clone(),
             })
             .collect()

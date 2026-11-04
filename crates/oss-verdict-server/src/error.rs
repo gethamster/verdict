@@ -59,6 +59,15 @@ impl ApiError {
     pub fn not_found(msg: impl Into<String>, rid: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", msg, rid)
     }
+    /// A request body that is not the expected JSON, as this service's own
+    /// 400, naming what was wrong (for example an invalid obligation kind).
+    pub fn body<T>(
+        body: Result<axum::Json<T>, axum::extract::rejection::JsonRejection>,
+        rid: &str,
+    ) -> Result<T, Self> {
+        body.map(|axum::Json(t)| t)
+            .map_err(|e| Self::bad_request(e.body_text(), rid))
+    }
     pub fn bad_request(msg: impl Into<String>, rid: &str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", msg, rid)
     }
