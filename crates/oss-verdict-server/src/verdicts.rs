@@ -11,8 +11,8 @@ use axum::{
 };
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{
-    compose, obligation_state, Decision, EvidenceView, ObligationOutcome, Observation,
-    EVALUATOR_VERSION,
+    compose, environment_id_problem, obligation_state, Decision, EvidenceView, ObligationOutcome,
+    Observation, EVALUATOR_VERSION,
 };
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict, VerdictObligationRow,
@@ -51,9 +51,9 @@ pub async fn issue(
     Extension(rid): Extension<RequestId>,
     Json(req): Json<IssueVerdictRequest>,
 ) -> Result<Json<StoredVerdict>, ApiError> {
-    if req.environment_id.trim().is_empty() {
+    if let Some(problem) = environment_id_problem(&req.environment_id) {
         return Err(ApiError::bad_request(
-            "environment_id must name the environment the evidence was collected in",
+            format!("environment_id {problem}"),
             &rid.0,
         ));
     }

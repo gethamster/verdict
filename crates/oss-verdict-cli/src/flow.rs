@@ -36,19 +36,19 @@ use std::collections::{BTreeMap, BTreeSet};
 const RUNNER: &str = "oss-verdict-cli";
 const ISSUER: &str = "local";
 
-/// The default environment id: `$OSS_VERDICT_ENV` if set and not empty,
-/// otherwise the operating system and architecture.
-pub fn default_env() -> String {
-    std::env::var("OSS_VERDICT_ENV")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH))
-}
-
-/// `env` unless it is missing or blank, otherwise [`default_env`].
-pub fn env_or_default(env: Option<String>) -> String {
-    env.filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(default_env)
+/// The environment id to use: `env` unless it is missing or blank, then
+/// `$OSS_VERDICT_ENV` unless it is unset or blank, then the operating system
+/// and architecture. It must be usable as a verdict's environment.
+pub fn env_or_default(env: Option<String>) -> Result<String> {
+    let nonblank = |s: &String| !s.trim().is_empty();
+    let env = env
+        .filter(nonblank)
+        .or_else(|| std::env::var("OSS_VERDICT_ENV").ok().filter(nonblank))
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+    match oss_verdict_schema::verdict::environment_id_problem(&env) {
+        Some(problem) => Err(Error::Usage(format!("the environment `{env}` {problem}"))),
+        None => Ok(env),
+    }
 }
 
 #[derive(Debug, Clone)]
