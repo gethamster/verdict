@@ -7,6 +7,7 @@ publish.workspace = true
 license-file.workspace = true
 
 [dependencies]
+chrono.workspace = true
 oss-verdict-schema.workspace = true
 oss-verdict-store.workspace = true
 axum.workspace = true
@@ -21,6 +22,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 http-body-util.workspace = true
 reqwest.workspace = true
 tempfile = "3"

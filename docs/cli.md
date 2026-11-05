@@ -6,8 +6,10 @@
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
-| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). |
-| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread, from a service or Postgres store that keeps them. Exits 2 when the thread has none. |
+| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. |
+| `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
+| `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
+| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
 | `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 
@@ -77,6 +79,8 @@ The verdict judges the project's files, identified by a digest:
 A verdict is for one contract, one set of files and one environment. Once files have a verdict in this environment, `run` shows it and runs nothing, even after a flaky failure: change the files or bump `version` to be judged again. In another environment the same files are judged again and get their own verdict.
 
 The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`). If two runs race and the verdict did not weigh this run's own evidence, the run exits 2 and says why.
+
+When an agent does the work and its spans reach a service that [reads traces](how-it-works.md#traces), pass its trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): its spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the run to that service (`--server`, or its Postgres with `--store`). A correction that agent's traces later mark as coming after acceptance then becomes a boomerang on this verdict. The thread is recorded only when the run records an attempt; a reprinted verdict keeps the thread of the run that made it.
 
 ## Where records are kept
 
