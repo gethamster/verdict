@@ -376,8 +376,10 @@ impl Failure {
 }
 
 /// The code in a ClickHouse exception's text: `Code: 159. DB::Exception: ...`.
+/// The code ClickHouse puts at the start of its own error text. Text that
+/// only mentions "Code: " later, such as a proxy's error page, has none.
 fn exception_code(text: &str) -> Option<u32> {
-    let rest = &text[text.find("Code: ")? + "Code: ".len()..];
+    let rest = text.trim_start().strip_prefix("Code: ")?;
     let digits = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
@@ -834,6 +836,13 @@ mod tests {
         );
         assert!(!outage(cannot_open.await));
         assert!(outage(read("503 Service Unavailable", None, "busy").await));
+        // A proxy's page that mentions a code is not ClickHouse's code.
+        let proxy = read(
+            "503 Service Unavailable",
+            None,
+            "Error Code: 76 from the proxy",
+        );
+        assert!(outage(proxy.await));
     }
 
     #[test]
