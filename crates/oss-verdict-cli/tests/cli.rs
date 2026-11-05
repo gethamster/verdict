@@ -159,8 +159,8 @@ async fn without_sh_nothing_runs_and_nothing_is_recorded() {
 
 #[tokio::test]
 async fn the_judged_files_cannot_supply_sh() {
-    // An sh among the judged files, reachable through a relative PATH entry
-    // read in the project, would flip the verdict.
+    // An sh among the judged files, on PATH as the project's own folder or
+    // as a relative entry read in it, would flip the verdict.
     let dir = temp("planted-sh");
     #[cfg(unix)]
     let (run, path) = {
@@ -168,13 +168,19 @@ async fn the_judged_files_cannot_supply_sh() {
         let planted = dir.join("sh");
         std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ("false", std::ffi::OsString::from(":/usr/bin:/bin"))
+        let path = [
+            dir.to_path_buf(),
+            "".into(),
+            "/usr/bin".into(),
+            "/bin".into(),
+        ];
+        ("false", std::env::join_paths(path).unwrap())
     };
     // There the planted sh is this binary, which exits 3 on `-c`.
     #[cfg(windows)]
     let (run, path) = {
         std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), dir.join("sh.exe")).unwrap();
-        let path = [".".into(), git_root().join("bin")];
+        let path = [dir.to_path_buf(), ".".into(), git_root().join("bin")];
         ("true", std::env::join_paths(path).unwrap())
     };
     std::fs::write(dir.join(FILE), contract_text(1, "It works.", run)).unwrap();
@@ -219,6 +225,164 @@ async fn the_judged_files_cannot_supply_git() {
     let statement: Value = serde_json::from_str(&r.stdout).unwrap();
     let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
     assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
+}
+
+/// `bin/<name>` in `dir`, a program that exits 0 (and on Windows a script
+/// Git for Windows' sh runs), and a PATH that reaches it first: as a relative
+/// entry and as an absolute one inside the project.
+fn planted(dir: &Path, name: &str, rest: &[std::path::PathBuf]) -> std::ffi::OsString {
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let program = dir.join("bin").join(name);
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = vec!["bin".into(), dir.join("bin")];
+    path.extend_from_slice(rest);
+    std::env::join_paths(path).unwrap()
+}
+
+#[tokio::test]
+async fn the_judged_files_cannot_supply_a_checks_commands() {
+    // The check's own `grep`, planted in the project, would turn a reject
+    // into an accept.
+    let dir = project_dir("planted-grep", "grep -q yes answer.txt");
+    std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
+    #[cfg(unix)]
+    let rest = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
+    // Only the sh that does not put its own folders first.
+    #[cfg(windows)]
+    let rest = vec![git_root().join(r"usr\bin")];
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(&*dir)
+        .current_dir(&*dir)
+        .env("PATH", planted(&dir, "grep", &rest));
+    let r = ran(c).await;
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+}
+
+/// A committed project whose `answer.txt` git hashes through the filter
+/// `name`, and the global config file (none yet) to judge it with.
+fn filtered_project(tag: &str, name: &str) -> (Dir, std::path::PathBuf) {
+    let dir = project_dir(tag, "grep -q yes answer.txt");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    std::fs::write(
+        dir.join(".gitattributes"),
+        format!("answer.txt filter={name}\n"),
+    )
+    .unwrap();
+    git_repo(&dir);
+    let global = dir.join(".git").join("test-global-config");
+    (dir, global)
+}
+
+async fn judge_with_global(dir: &Path, global: &Path, path: Option<std::ffi::OsString>) -> Ran {
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(dir)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", global)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    if let Some(p) = path {
+        c.env("PATH", p);
+    }
+    ran(c).await
+}
+
+#[tokio::test]
+async fn a_repositorys_own_filter_is_refused() {
+    // A filter driver in the repository's own config, directly or through an
+    // include, would let the files hash as its program says: refused. One in
+    // the user's global config is the user's choice: used.
+    for how in ["config", "include"] {
+        let (dir, global) = filtered_project(&format!("own-filter-{how}"), "own");
+        std::fs::write(&global, "").unwrap();
+        if how == "config" {
+            git(&dir, &["config", "filter.own.clean", "cat"]);
+        } else {
+            let included = dir.join(".git").join("more-config");
+            std::fs::write(&included, "[filter \"own\"]\n\tclean = cat\n").unwrap();
+            git(
+                &dir,
+                &["config", "include.path", included.to_str().unwrap()],
+            );
+        }
+        let r = judge_with_global(&dir, &global, None).await;
+        assert_eq!(r.code, 3, "{how}: {}{}", r.stdout, r.stderr);
+        assert!(r.stderr.contains("filter.own.clean"), "{how}: {}", r.stderr);
+    }
+    let (dir, global) = filtered_project("global-filter", "mine");
+    std::fs::write(&global, "[filter \"mine\"]\n\tclean = cat\n").unwrap();
+    let r = judge_with_global(&dir, &global, None).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+}
+
+#[tokio::test]
+async fn the_judged_files_cannot_supply_a_global_filters_program() {
+    // The user's git-lfs filter is fine, but a `git-lfs` planted in the
+    // project, ahead on PATH, must never be the one git runs.
+    let (dir, global) = filtered_project("planted-filter", "lfs");
+    let marks = temp("filter-mark");
+    let mark = marks.join("ran");
+    std::fs::write(
+        &global,
+        "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n",
+    )
+    .unwrap();
+    let rest: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+    let path = planted(&dir, "git-lfs", &rest);
+    std::fs::write(
+        dir.join("bin/git-lfs"),
+        format!("#!/bin/sh\necho ran > '{}'\ncat\n", sh_path(&mark)),
+    )
+    .unwrap();
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "-q", "-m", "plant"]);
+    // An edit, so git runs the filter on the file again.
+    std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
+    let r = judge_with_global(&dir, &global, Some(path)).await;
+    assert!(!mark.exists(), "the planted git-lfs ran: {}", r.stderr);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_stray_sh_beside_git_is_not_taken() {
+    // A git.exe in some `cmd\` folder whose parent holds `bin\sh.exe`, but
+    // no Git for Windows install around it: that sh is not run (here this
+    // binary, which a check would fail on), so no sh is found.
+    let other = temp("stray-sh");
+    for d in ["cmd", "bin"] {
+        std::fs::create_dir_all(other.join(d)).unwrap();
+    }
+    std::fs::write(other.join(r"cmd\git.exe"), "").unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), other.join(r"bin\sh.exe")).unwrap();
+    let dir = project_dir("stray-sh-project", "true");
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(&*dir)
+        .env("PATH", other.join("cmd"));
+    let r = ran(c).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn msys_noglob_does_not_change_the_run_text() {
+    // With MSYS=noglob, Git for Windows' sh reads its command line raw.
+    let run = r#"x='a\\b'; [ ${#x} -eq 4 ] && [ "$(echo 'a b')" = 'a b' ]"#;
+    let dir = project_dir("noglob", "PLACEHOLDER");
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    let text = text.replace("\"PLACEHOLDER\"", &format!("'''{run}'''"));
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(&*dir)
+        .env("MSYS", "noglob");
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
 }
 
 #[cfg(windows)]
@@ -1165,7 +1329,7 @@ async fn a_store_among_the_judged_files_is_refused() {
 /// and return its exit code and stderr.
 async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
     // `true` exits at once; the sleep makes sure it has before we write.
-    let mut c = tokio::process::Command::new(oss_verdict_cli::check::sh().unwrap());
+    let mut c = tokio::process::Command::new(common::sh());
     c.arg("-c")
         .arg(r#"{ sleep 0.3; "$@"; echo "exit=$?" >&2; } | true"#)
         .arg("sh")

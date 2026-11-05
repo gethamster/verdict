@@ -16,6 +16,7 @@ pub mod init;
 pub mod intoto;
 pub mod place;
 pub mod render;
+pub mod tools;
 
 use oss_verdict_schema::verdict::Decision;
 
@@ -103,20 +104,6 @@ pub fn exit_code(decision: Decision) -> i32 {
             EXIT_UNDECIDED
         }
     }
-}
-
-/// `exe` in each absolute directory on PATH (`/usr/bin:/bin` when PATH is
-/// unset on Unix), in order. A relative entry would be read in the project,
-/// so the files being judged could supply the program that judges them.
-pub(crate) fn on_path(exe: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
-    let unset = if cfg!(unix) { "/usr/bin:/bin" } else { "" };
-    let path = std::env::var_os("PATH").unwrap_or_else(|| unset.into());
-    let dirs: Vec<_> = std::env::split_paths(&path)
-        .filter(|d| d.is_absolute())
-        .collect();
-    dirs.into_iter()
-        .map(move |d| d.join(exe))
-        .filter(|p| p.is_file())
 }
 
 /// A private directory (mode 0700 on Unix, a random name, created

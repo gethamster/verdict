@@ -80,7 +80,7 @@ impl Place {
         let Self::Local(StoreUrl::Sqlite(path)) = self else {
             return Ok(());
         };
-        let (Some(file), Ok(root)) = (absolute(path), judged.canonicalize()) else {
+        let (Some(file), Ok(root)) = (crate::tools::absolute(path), judged.canonicalize()) else {
             return Ok(());
         };
         if file.starts_with(&root) {
@@ -180,20 +180,6 @@ fn expand_home(url: &str, from: &str) -> Result<String> {
             }
         ))),
     }
-}
-
-/// `path` made absolute, resolving links in the part of it that exists.
-fn absolute(path: &Path) -> Option<PathBuf> {
-    let full = std::env::current_dir().ok()?.join(path);
-    let mut existing = full.as_path();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        rest.push(existing.file_name()?);
-        existing = existing.parent()?;
-    }
-    let mut out = existing.canonicalize().ok()?;
-    out.extend(rest.into_iter().rev());
-    Some(out)
 }
 
 /// An I/O failure in words.

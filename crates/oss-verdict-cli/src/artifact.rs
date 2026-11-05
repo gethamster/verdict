@@ -30,6 +30,7 @@
 //! and the canonical JSON (RFC 8785) of a body that names the kind. See
 //! `docs/verdict-predicate-v1.md` for the exact bodies and how to recompute them.
 
+use crate::tools::Tools;
 use crate::{Error, Result};
 use oss_verdict_schema::jcs;
 use serde::Serialize;
@@ -39,7 +40,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
@@ -326,26 +326,27 @@ fn in_work_tree(dir: &Path) -> bool {
             .any(|d| d.join(".git").symlink_metadata().is_ok())
 }
 
-/// The git every call runs: the first in an absolute directory on PATH (see
-/// [`crate::on_path`]), found once, before any git runs in the project.
-fn git_exe() -> Result<&'static Path> {
-    static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let exe = if cfg!(windows) { "git.exe" } else { "git" };
-    GIT.get_or_init(|| crate::on_path(exe).next())
-        .as_deref()
-        .ok_or_else(|| {
-            Error::Local(
-                "this is a git work tree, but git is not installed; install git, or pass a \
-                 directory outside the work tree"
-                    .into(),
-            )
-        })
+/// git in `dir` with [`GIT_SETTINGS`], optionally on another index file. It
+/// and the programs it runs (a filter driver, say) come from outside the
+/// files at `dir` (see [`Tools`]).
+fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+    git_in(&Tools::for_files(dir), dir, args, index)
 }
 
-/// git in `dir` with [`GIT_SETTINGS`], optionally on another index file.
-fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
-    let mut c = Command::new(git_exe()?);
-    c.current_dir(dir).env("LC_ALL", "C");
+/// [`git`], with programs from outside the files `tools` was made for.
+fn git_in(tools: &Tools, dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+    let exe = if cfg!(windows) { "git.exe" } else { "git" };
+    let Some(exe) = tools.find(exe).next() else {
+        return Err(Error::Local(
+            "this is a git work tree, but git is not installed; install git, or pass a \
+             directory outside the work tree"
+                .into(),
+        ));
+    };
+    let mut c = Command::new(exe);
+    c.current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("PATH", tools.path());
     for s in GIT_SETTINGS {
         c.args(["-c", s]);
     }
@@ -361,6 +362,41 @@ fn run_git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
     git(dir, args, index)?
         .output()
         .map_err(|e| spawn_error(dir, args, e))
+}
+
+/// The filter drivers git knows of, with the config each comes from.
+const FILTERS: [&str; 4] = [
+    "config",
+    "--show-scope",
+    "--get-regexp",
+    r"^filter\..*\.(clean|process)$",
+];
+
+/// Refuse a repository whose own config defines a filter driver: git runs
+/// its program on the files as it hashes them, so they would hash as that
+/// program says. Drivers from the user's global or the system config stay
+/// allowed (and run with a PATH outside the files). `config` is git running
+/// [`FILTERS`] in the repository at `dir`.
+fn refuse_own_filters(mut config: Command, dir: &Path) -> Result<()> {
+    let out = config.output().map_err(|e| spawn_error(dir, &FILTERS, e))?;
+    if out.status.code() == Some(1) && out.stdout.is_empty() {
+        return Ok(()); // none at all
+    }
+    for line in finish(out, &FILTERS)?.lines() {
+        let Some((scope, entry)) = line.split_once('\t') else {
+            continue;
+        };
+        if !matches!(scope, "system" | "global" | "command") {
+            let key = entry.split(' ').next().unwrap_or(entry);
+            return Err(Error::Usage(format!(
+                "the git repository at {} sets {key} in its own config, a filter git would run \
+                 on the files as it hashes them, so they could hash as anything. Move it to your \
+                 global git config, or remove it.",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
@@ -418,6 +454,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         None,
     )?);
+    refuse_own_filters(git(&top, &FILTERS, None)?, &top)?;
     let tmp = crate::private_temp_dir("oss-verdict-index-")?;
     let index = tmp.path().join("index");
     // Start from the real index, so unchanged files are not hashed again.
@@ -496,6 +533,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
 /// A nested repository or submodule counts at its checked-out commit, so
 /// uncommitted changes inside one would be invisible to the digest.
 fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
+    let tools = Tools::for_files(top);
     let staged = finish(run_git(top, &["ls-files", "-s", "-z"], idx)?, &["ls-files"])?;
     for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
         let Some((_, path)) = entry.split_once('\t') else {
@@ -505,14 +543,23 @@ fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
         if nested.join(".git").symlink_metadata().is_err() {
             continue; // not checked out: there are no files to see
         }
-        let args = ["status", "--porcelain", "--ignore-submodules=none"];
-        let status = Command::new(git_exe()?)
-            .current_dir(&nested)
-            .env("LC_ALL", "C")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(args)
+        // Its own git, run like any other here: with programs from outside
+        // the outer files and GIT_SETTINGS, so its config cannot hide a change.
+        let nested_git = |args: &[&str]| -> Result<Command> {
+            let mut c = git_in(&tools, &nested, args, None)?;
+            c.env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE");
+            Ok(c)
+        };
+        refuse_own_filters(nested_git(&FILTERS)?, &nested)?;
+        let args = [
+            "status",
+            "--porcelain",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+        ];
+        let status = nested_git(&args)?
             .output()
             .map_err(|e| spawn_error(&nested, &args, e))?;
         let out = finish(status, &args)?;
