@@ -8,11 +8,11 @@ The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-
 |---|---|
 | `gen_ai.conversation.id` | string: the thread (OpenTelemetry GenAI convention) |
 | `supabuild.thread.id` | string: the thread, ahead of `gen_ai.conversation.id` when both are set |
-| `supabuild.run.id` | string |
-| `supabuild.step.id` | string |
-| `supabuild.agent.role` | string |
-| `supabuild.harness.config_version` | string, stored but not used yet |
-| `supabuild.shims` | string array (JSON string), stored but not used yet |
+| `supabuild.run.id` | string, stored but not summarized |
+| `supabuild.step.id` | string, stored but not summarized |
+| `supabuild.agent.role` | string, stored but not summarized |
+| `supabuild.harness.config_version` | string, stored but not summarized |
+| `supabuild.shims` | string array (JSON string), stored but not summarized |
 | `supabuild.idempotency_key` | string, also on every event |
 
 ## Model calls

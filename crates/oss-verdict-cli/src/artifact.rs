@@ -409,13 +409,22 @@ fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8])
 
 fn spawn_error(args: &[&str], e: std::io::Error) -> Error {
     match e.kind() {
-        std::io::ErrorKind::NotFound => Error::Local(
+        // A missing working directory is also NotFound; only a missing git is this.
+        std::io::ErrorKind::NotFound if which_git().is_none() => Error::Local(
             "this is a git work tree, but git is not installed; install git, or pass a \
              directory outside the work tree"
                 .into(),
         ),
         _ => Error::Local(format!("git {}: {e}", args.first().copied().unwrap_or(""))),
     }
+}
+
+/// Where `git` is on PATH, if anywhere.
+fn which_git() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// The raw stdout of a finished git, or its failure as an error.

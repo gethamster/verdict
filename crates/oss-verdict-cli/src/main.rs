@@ -520,8 +520,16 @@ async fn run(command: Command) -> Result<i32> {
                 .await;
             api.close().await;
             match written? {
-                oss_verdict_cli::api::Written::Done(_) => {
-                    println!("verdict {verdict}: {} recorded", body.label.as_str());
+                oss_verdict_cli::api::Written::Done(reply) => {
+                    let already = if reply["replayed"] == true {
+                        "already "
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "verdict {verdict}: {} {already}recorded",
+                        body.label.as_str()
+                    );
                     Ok(0)
                 }
                 oss_verdict_cli::api::Written::Conflict(m) => Err(Error::Usage(m)),

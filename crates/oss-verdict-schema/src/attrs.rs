@@ -44,17 +44,17 @@ pub mod event {
 
 /// `supabuild.*` attributes and the shared ids records carry.
 pub mod supabuild {
-    /// String. The thread a span belongs to. A supabuild harness sets it on every span; optional.
+    /// String. The thread a span belongs to. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const THREAD_ID: &str = "supabuild.thread.id";
-    /// String. The run a span belongs to. A supabuild harness sets it on every span; optional.
+    /// String. The run a span belongs to. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const RUN_ID: &str = "supabuild.run.id";
-    /// String. The step a span belongs to. A supabuild harness sets it on every span; optional.
+    /// String. The step a span belongs to. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const STEP_ID: &str = "supabuild.step.id";
-    /// String, for example `delivery`. A supabuild harness sets it on every span; optional.
+    /// String, for example `delivery`. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const AGENT_ROLE: &str = "supabuild.agent.role";
-    /// String. The harness configuration version in force. A supabuild harness sets it on every span; optional.
+    /// String. The harness configuration version in force. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const HARNESS_CONFIG_VERSION: &str = "supabuild.harness.config_version";
-    /// Sorted string array of active shims, stored as a JSON string. A supabuild harness
+    /// Sorted string array of active shims, stored as a JSON string. Harnesses that emit `supabuild.*` attributes
     /// sets it on every span; optional.
     pub const SHIMS: &str = "supabuild.shims";
     /// Double. Cost of a model call in US dollars.
@@ -64,7 +64,7 @@ pub mod supabuild {
     /// String. The eval contract a check ran against.
     pub const CONTRACT_ID: &str = "supabuild.contract.id";
     /// String. Retries of the same logical operation share it, so a retried
-    /// model call counts once. A supabuild harness sets it on every span and event; optional.
+    /// model call counts once. Optional; harnesses that emit `supabuild.*` attributes set it on every span and event.
     pub const IDEMPOTENCY_KEY: &str = "supabuild.idempotency_key";
     /// String. The team or organization; the name may change.
     pub const TEAM_ID: &str = "team.id";
@@ -129,8 +129,9 @@ pub mod gen_ai {
     pub const CONVERSATION_ID: &str = "gen_ai.conversation.id";
 }
 
-/// Attributes a supabuild harness sets on every span, which the fixtures
-/// carry. oss-verdict needs none of them to read traces.
+/// Attributes that harnesses emitting `supabuild.*` attributes set on every
+/// span, which the fixtures carry. oss-verdict needs none of them to read
+/// traces; the name is kept because the frozen contract tests use it.
 pub const REQUIRED_ON_EVERY_SPAN: &[&str] = &[
     supabuild::THREAD_ID,
     supabuild::RUN_ID,
