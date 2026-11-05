@@ -8,7 +8,7 @@ Freeze what "done" means before an agent starts, run the checks that prove it af
 
 Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
 
-> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries, native Windows, and tracking accepted work that later comes back.
+> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: native Windows and tracking accepted work that later comes back.
 
 ```text
 $ oss-verdict demo
@@ -64,7 +64,7 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 
 ### Prebuilt binaries
 
-Releases are published by pushing a `vX.Y.Z` tag. The release workflow then builds `oss-verdict` and `oss-verdict-server` and attaches archives, installers and SHA-256 checksums to a GitHub release. To install `oss-verdict` from the latest release into `~/.cargo/bin`:
+Each GitHub release carries `oss-verdict` and `oss-verdict-server` archives for macOS, Linux and Windows, with installers and SHA-256 checksums. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04 or newer); musl and Alpine are not supported yet. To install `oss-verdict` from the latest release into `~/.cargo/bin`:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gethamster/oss-verdict/releases/latest/download/oss-verdict-cli-installer.sh | sh
@@ -78,7 +78,7 @@ shasum -a 256 -c oss-verdict-cli-aarch64-apple-darwin.tar.gz.sha256
 tar xzf oss-verdict-cli-aarch64-apple-darwin.tar.gz
 ```
 
-Then put `oss-verdict-cli-aarch64-apple-darwin/oss-verdict` on your `PATH`. The server ships the same way, as `oss-verdict-server-<target>.tar.gz`.
+On Linux, `sha256sum -c` works in place of `shasum -a 256 -c`. Then put `oss-verdict-cli-aarch64-apple-darwin/oss-verdict` on your `PATH`. The server ships the same way, as `oss-verdict-server-<target>.tar.gz`.
 
 ### From source
 
