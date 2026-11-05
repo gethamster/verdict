@@ -474,12 +474,14 @@ async fn every_file_is_hashed_afresh() {
     // takes nothing from that cache, which is what catches it; pinning
     // core.trustctime alone would not catch an edit made in the same second.
     let dir = temp("stat-times");
+    // One time, to the nanosecond, since some builds of git compare that.
+    let then = an_hour_ago();
     std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
-    set_time(&dir.join("answer.txt"), an_hour_ago());
+    set_time(&dir.join("answer.txt"), then);
     git_repo(&dir);
     git(&dir, &["config", "core.trustctime", "false"]);
     std::fs::write(dir.join("answer.txt"), "no!\n").unwrap();
-    set_time(&dir.join("answer.txt"), an_hour_ago());
+    set_time(&dir.join("answer.txt"), then);
     assert_eq!(git(&dir, &["status", "--porcelain"]), "", "git saw it");
     assert_ne!(tree_of(&dir), git(&dir, &["rev-parse", "HEAD^{tree}"]));
 
