@@ -378,6 +378,167 @@ fn digest(dir: &Path) -> String {
     a.digest().to_owned()
 }
 
+/// The git tree the digest of `dir` names.
+fn tree_of(dir: &Path) -> String {
+    match artifact::digest(dir, Source::Auto).unwrap().kind() {
+        artifact::Kind::GitTree { tree, .. } => tree.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// `text` as an executable script at `path`.
+fn script(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    chmod(path, 0o755);
+}
+
+/// A committed repository at `dir` whose `answer.txt` says yes.
+fn says_yes(dir: &Path) {
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git_repo(dir);
+}
+
+#[tokio::test]
+async fn no_hook_runs_while_the_files_are_hashed() {
+    // A hook git runs when it writes an index could put the committed
+    // content back into the one the digest uses; it never runs, in the
+    // judged repository or in one nested in it.
+    let dir = temp("hooks");
+    let nested = dir.join("vendor");
+    std::fs::create_dir_all(&nested).unwrap();
+    says_yes(&nested);
+    says_yes(&dir);
+    let marks = temp("hook-marks");
+    for (repo, name) in [(&*dir, "outer"), (nested.as_path(), "nested")] {
+        let mark = sh_path(&marks.join(name));
+        script(
+            &repo.join(".git/hooks/post-index-change"),
+            &format!(
+                "#!/bin/sh\necho ran >> '{mark}'\n[ -n \"$OV_HOOKED\" ] && exit 0\n\
+                 OV_HOOKED=1 git read-tree HEAD\n"
+            ),
+        );
+    }
+    std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
+    let tree = tree_of(&dir);
+    assert_ne!(tree, git(&dir, &["rev-parse", "HEAD^{tree}"]));
+    for name in ["outer", "nested"] {
+        assert!(!marks.join(name).exists(), "the {name} hook ran");
+    }
+}
+
+#[tokio::test]
+async fn every_file_is_hashed_afresh() {
+    let set_time = |path: &Path, t: std::time::SystemTime| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(t).unwrap();
+    };
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+
+    // An edit of the same size whose time is put back, in a repository that
+    // does not trust change times: git's cache of sizes and times says the
+    // file is unchanged.
+    let dir = temp("stat-times");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    set_time(&dir.join("answer.txt"), past);
+    git_repo(&dir);
+    git(&dir, &["config", "core.trustctime", "false"]);
+    std::fs::write(dir.join("answer.txt"), "no!\n").unwrap();
+    set_time(&dir.join("answer.txt"), past);
+    assert_ne!(tree_of(&dir), git(&dir, &["rev-parse", "HEAD^{tree}"]));
+
+    // An index planted among the files: it names the committed content for
+    // a file it caches as matching the edited one, so git itself is fooled.
+    let dir = temp("stat-planted");
+    says_yes(&dir);
+    let committed = git(&dir, &["rev-parse", "HEAD:answer.txt"]);
+    std::fs::write(dir.join("answer.txt"), "no!\n").unwrap();
+    set_time(&dir.join("answer.txt"), past);
+    git(&dir, &["add", "answer.txt"]);
+    let edited = git(&dir, &["rev-parse", ":answer.txt"]);
+    let index = dir.join(".git/index");
+    let mut bytes = std::fs::read(&index).unwrap();
+    let (from, to) = (
+        hex::decode(edited).unwrap(),
+        hex::decode(committed).unwrap(),
+    );
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(&to);
+    let body = bytes.len() - 20;
+    let sum = {
+        use sha1::Digest;
+        sha1::Sha1::digest(&bytes[..body])
+    };
+    bytes[body..].copy_from_slice(&sum);
+    std::fs::write(&index, bytes).unwrap();
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "", "not planted");
+    assert_ne!(tree_of(&dir), git(&dir, &["rev-parse", "HEAD^{tree}"]));
+}
+
+#[tokio::test]
+async fn a_repositorys_fsmonitor_is_not_asked() {
+    // A file-system monitor in the repository's own config (or a nested
+    // one's) could tell git that nothing changed; it is never run.
+    let dir = temp("fsmonitor");
+    let nested = dir.join("vendor");
+    std::fs::create_dir_all(&nested).unwrap();
+    says_yes(&nested);
+    says_yes(&dir);
+    let marks = temp("fsmonitor-marks");
+    for (repo, name) in [(&*dir, "outer"), (nested.as_path(), "nested")] {
+        let hook = marks.join(format!("{name}.sh"));
+        script(
+            &hook,
+            &format!(
+                "#!/bin/sh\necho ran >> '{}'\nexit 1\n",
+                sh_path(&marks.join(name))
+            ),
+        );
+        git(repo, &["config", "core.fsmonitor", &sh_path(&hook)]);
+    }
+    std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
+    tree_of(&dir);
+    for name in ["outer", "nested"] {
+        assert!(!marks.join(name).exists(), "the {name} fsmonitor ran");
+    }
+}
+
+#[tokio::test]
+async fn deeper_nested_repositories_are_judged_alike() {
+    // vendor/lib is a repository nested two levels down. What it ignores
+    // is named like the judged repository's ignored files; a file it would
+    // not list as untracked, or a filter in its own config, is refused.
+    let dir = temp("deep");
+    let vendor = dir.join("vendor");
+    let lib = vendor.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    says_yes(&lib);
+    std::fs::write(lib.join(".git/info/exclude"), "local.txt\n").unwrap();
+    says_yes(&vendor);
+    says_yes(&dir);
+    std::fs::write(lib.join("local.txt"), "x\n").unwrap();
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    assert_eq!(a.ignored(), ["vendor/lib/local.txt"]);
+
+    git(&lib, &["config", "status.showUntrackedFiles", "no"]);
+    std::fs::write(lib.join("new.txt"), "n\n").unwrap();
+    let err = artifact::digest(&dir, Source::Auto).unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("vendor/lib") && m.contains("uncommitted")),
+        "{err}"
+    );
+    std::fs::remove_file(lib.join("new.txt")).unwrap();
+
+    git(&lib, &["config", "filter.hide.clean", "cat"]);
+    let err = artifact::digest(&dir, Source::Auto).unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("filter.hide.clean")),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn line_endings_follow_the_repository() {
     // With core.autocrlf=true (Git for Windows' default) a checkout has CRLF

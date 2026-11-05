@@ -5,18 +5,20 @@
 //! change to files git does not ignore were staged: tracked files, including
 //! ones that now match `.gitignore`, plus untracked files that are not
 //! ignored. Files flagged `assume-unchanged` or `skip-worktree` are looked at
-//! like any other. It is computed in a copy of the index inside a private
-//! temporary directory, so the real index is never touched (git does store
-//! the new blobs and trees as loose objects, as `git add` would).
+//! like any other. It is computed in a private index that takes only the
+//! list of tracked paths from the real one, so every file is hashed afresh
+//! and the real index is never touched (git does store the new blobs and
+//! trees as loose objects, as `git add` would). No git hook runs.
 //!
 //! What the checks can see but the tree cannot hold is never silently left
 //! out:
 //! - a project directory that is not in the tree (for example ignored by the
 //!   repository) is an error;
-//! - a nested repository or submodule with uncommitted changes is an error
-//!   (one without them counts at its checked-out commit);
-//! - ignored files present before the checks run are reported in
-//!   [`Artifact::ignored`], and become limitations of the verdict.
+//! - a nested repository or submodule, at any depth, whose files differ from
+//!   its checked-out commit is an error (one that matches counts at it);
+//! - ignored files present before the checks run, nested repositories'
+//!   included, are reported in [`Artifact::ignored`], and become limitations
+//!   of the verdict.
 //!
 //! In a work tree git has to work: any git failure is an error, never a
 //! silent switch to a manifest.
@@ -45,14 +47,17 @@ use std::process::{Command, Output, Stdio};
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
 /// The `-c` settings every git call uses, so no cache can hide a change and
-/// a line-ending check never stops the hashing. Line endings themselves
+/// a line-ending check never stops the hashing. (The digest also hashes
+/// every file afresh, so these are a second guard.) Line endings themselves
 /// follow the repository's own settings (`core.autocrlf`, `.gitattributes`),
 /// so the tree is the one git would commit: a clean checkout hashes to its
 /// commit's tree on every machine, CRLF Windows checkouts included.
-pub const GIT_SETTINGS: [&str; 3] = [
+pub const GIT_SETTINGS: [&str; 5] = [
     "core.safecrlf=false",
     "core.fsmonitor=false",
     "core.untrackedCache=false",
+    "core.checkStat=default",
+    "core.trustctime=true",
 ];
 
 /// How many ignored paths a report names before summarizing the rest.
@@ -378,11 +383,18 @@ fn in_work_tree(dir: &Path) -> bool {
 /// and the programs it runs (a filter driver, say) come from outside the
 /// files at `dir` (see [`Tools`]).
 fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
-    git_in(&Tools::for_files(dir), dir, args, index)
+    let mut c = git_in(&Tools::for_files(dir)?, dir, args)?;
+    if let Some(i) = index {
+        c.env("GIT_INDEX_FILE", i);
+    }
+    Ok(c)
 }
 
-/// [`git`], with programs from outside the files `tools` was made for.
-fn git_in(tools: &Tools, dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+/// git in `dir`, with programs from outside the files `tools` was made for,
+/// [`GIT_SETTINGS`], and no hooks: `core.hooksPath` names a path under this
+/// program's own file, where no hook can exist, so a hook among the files
+/// (one run each time git writes an index, say) never runs.
+fn git_in(tools: &Tools, dir: &Path, args: &[&str]) -> Result<Command> {
     let exe = if cfg!(windows) { "git.exe" } else { "git" };
     let Some(exe) = tools.find(exe).next() else {
         return Err(Error::Local(
@@ -391,6 +403,8 @@ fn git_in(tools: &Tools, dir: &Path, args: &[&str], index: Option<&Path>) -> Res
                 .into(),
         ));
     };
+    let no_hooks = std::env::current_exe()
+        .map_err(|e| Error::Local(format!("finding this program, to keep git hooks off: {e}")))?;
     let mut c = Command::new(exe);
     c.current_dir(dir)
         .env("LC_ALL", "C")
@@ -398,9 +412,8 @@ fn git_in(tools: &Tools, dir: &Path, args: &[&str], index: Option<&Path>) -> Res
     for s in GIT_SETTINGS {
         c.args(["-c", s]);
     }
-    if let Some(i) = index {
-        c.env("GIT_INDEX_FILE", i);
-    }
+    c.arg("-c")
+        .arg(format!("core.hooksPath={}", no_hooks.display()));
     c.args(args);
     Ok(c)
 }
@@ -420,11 +433,20 @@ const FILTERS: [&str; 4] = [
     r"^filter\..*\.(clean|process)$",
 ];
 
+/// The filter config `git lfs install --local` writes into a repository:
+/// git-lfs itself, which git then finds like any program it runs, outside
+/// the files.
+const STOCK_LFS: [(&str, &str); 2] = [
+    ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.process", "git-lfs filter-process"),
+];
+
 /// Refuse a repository whose own config defines a filter driver: git runs
 /// its program on the files as it hashes them, so they would hash as that
-/// program says. Drivers from the user's global or the system config stay
-/// allowed (and run with a PATH outside the files). `config` is git running
-/// [`FILTERS`] in the repository at `dir`.
+/// program says. Drivers from the user's global, the system or the command
+/// line's config stay allowed (and run with a PATH outside the files), and
+/// so does the stock Git LFS one. `config` is git running [`FILTERS`] in
+/// the repository at `dir`.
 fn refuse_own_filters(mut config: Command, dir: &Path) -> Result<()> {
     let out = config.output().map_err(|e| spawn_error(dir, &FILTERS, e))?;
     if out.status.code() == Some(1) && out.stdout.is_empty() {
@@ -434,8 +456,8 @@ fn refuse_own_filters(mut config: Command, dir: &Path) -> Result<()> {
         let Some((scope, entry)) = line.split_once('\t') else {
             continue;
         };
-        if !matches!(scope, "system" | "global" | "command") {
-            let key = entry.split(' ').next().unwrap_or(entry);
+        let (key, value) = entry.split_once(' ').unwrap_or((entry, ""));
+        if !matches!(scope, "system" | "global" | "command") && !STOCK_LFS.contains(&(key, value)) {
             return Err(Error::Usage(format!(
                 "the git repository at {} sets {key} in its own config, a filter git would run \
                  on the files as it hashes them, so they could hash as anything. Move it to your \
@@ -449,21 +471,6 @@ fn refuse_own_filters(mut config: Command, dir: &Path) -> Result<()> {
 
 fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     finish(run_git(dir, args, index)?, args).map(|s| s.trim().to_owned())
-}
-
-/// Run git with `input` on stdin.
-fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
-    let mut child = git(dir, args, index)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| spawn_error(dir, args, e))?;
-    let failed = |e: std::io::Error| Error::Local(format!("git {}: {e}", args[0]));
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(failed)?;
-    }
-    finish(child.wait_with_output().map_err(failed)?, args)
 }
 
 /// git, found up front, could not start in `dir`: when the system says
@@ -497,36 +504,9 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"], None)?);
     // The project directory relative to the top, with a trailing slash.
     let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
-    let real = PathBuf::from(git_out(
-        &top,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        None,
-    )?);
-    refuse_own_filters(git(&top, &FILTERS, None)?, &top)?;
-    let tmp = crate::private_temp_dir("oss-verdict-index-")?;
-    let index = tmp.path().join("index");
-    // Start from the real index, so unchanged files are not hashed again.
-    if real.exists() {
-        std::fs::copy(&real, &index)
-            .map_err(|e| Error::Local(format!("copying the git index: {e}")))?;
-    }
-    let idx = Some(index.as_path());
-    // Look at every file, including ones flagged assume-unchanged or
-    // skip-worktree in the copy. One flag per call: given both, git applies
-    // only the first.
-    let paths = finish(run_git(&top, &["ls-files", "-z"], idx)?, &["ls-files"])?;
-    for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
-        git_with_input(
-            &top,
-            &["update-index", flag, "-z", "--stdin"],
-            idx,
-            paths.as_bytes(),
-        )?;
-    }
-    git_out(&top, &["add", "--all"], idx)?;
-    let tree = git_out(&top, &["write-tree"], idx)?;
+    let tools = Tools::for_files(&top)?;
+    let Snapshot { tree, ignored } = Repo::outer(&tools, &top).snapshot("")?;
     let object_format = git_out(&top, &["rev-parse", "--show-object-format"], None)?;
-
     if !prefix.is_empty() {
         let entry = git_out(
             &top,
@@ -542,72 +522,147 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
             )));
         }
     }
-    refuse_dirty_nested(&top, idx)?;
-    let ignored = finish(
-        run_git(
-            &top,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
-            idx,
-        )?,
-        &["ls-files"],
-    )?
-    .split('\0')
-    .filter(|p| !p.is_empty())
-    .map(str::to_owned)
-    .collect();
-
     Ok(git_tree_artifact(object_format, tree, top, ignored))
 }
 
-/// A nested repository or submodule counts at its checked-out commit, so
-/// uncommitted changes inside one would be invisible to the digest.
-fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
-    let tools = Tools::for_files(top);
-    let staged = finish(run_git(top, &["ls-files", "-s", "-z"], idx)?, &["ls-files"])?;
-    for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
-        let Some((_, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let nested = top.join(path);
-        if nested.join(".git").symlink_metadata().is_err() {
-            continue; // not checked out: there are no files to see
+/// A work tree as [`Repo::snapshot`] finds it.
+struct Snapshot {
+    /// The tree git would write with every change staged.
+    tree: String,
+    /// Ignored paths in it (directories collapsed), its nested repositories'
+    /// included.
+    ignored: Vec<String>,
+}
+
+/// A repository whose work tree is among the judged files: the judged one,
+/// or one nested in it.
+struct Repo<'a> {
+    tools: &'a Tools,
+    top: PathBuf,
+    /// Nested: the user's `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`
+    /// name the outer repository, so they are dropped.
+    nested: bool,
+}
+
+impl<'a> Repo<'a> {
+    fn outer(tools: &'a Tools, top: &Path) -> Self {
+        Self {
+            tools,
+            top: top.to_owned(),
+            nested: false,
         }
-        // Its own git, run like any other here: with programs from outside
-        // the outer files and GIT_SETTINGS, so its config cannot hide a change.
-        let nested_git = |args: &[&str]| -> Result<Command> {
-            let mut c = git_in(&tools, &nested, args, None)?;
+    }
+
+    fn git(&self, args: &[&str], index: Option<&Path>) -> Result<Command> {
+        let mut c = git_in(self.tools, &self.top, args)?;
+        if self.nested {
             c.env_remove("GIT_INDEX_FILE")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE");
-            Ok(c)
-        };
-        refuse_own_filters(nested_git(&FILTERS)?, &nested)?;
-        let args = [
-            "status",
-            "--porcelain",
-            "--ignore-submodules=none",
-            "--untracked-files=all",
-        ];
-        let status = nested_git(&args)?
-            .output()
-            .map_err(|e| spawn_error(&nested, &args, e))?;
-        let out = finish(status, &args)?;
-        if !out.trim().is_empty() {
-            return Err(Error::Usage(format!(
-                "{path} is a nested repository with uncommitted changes, which the digest \
-                 cannot see (it records only the nested commit). Commit them there, or \
-                 remove them, then run again."
-            )));
         }
+        if let Some(i) = index {
+            c.env("GIT_INDEX_FILE", i);
+        }
+        Ok(c)
     }
-    Ok(())
+
+    fn out(&self, args: &[&str], index: Option<&Path>) -> Result<String> {
+        let out = self.git(args, index)?.output();
+        finish(out.map_err(|e| spawn_error(&self.top, args, e))?, args)
+    }
+
+    /// Run git with `input` on stdin.
+    fn feed(&self, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
+        let mut child = self
+            .git(args, index)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| spawn_error(&self.top, args, e))?;
+        let failed = |e: std::io::Error| Error::Local(format!("git {}: {e}", args[0]));
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).map_err(failed)?;
+        }
+        finish(child.wait_with_output().map_err(failed)?, args)
+    }
+
+    /// The tree git would write for this work tree with every change
+    /// staged, and its ignored paths, named under `at` (this repository's
+    /// path in the judged one, with a trailing slash, or empty).
+    ///
+    /// Every file is hashed afresh, in a private index: the repository's own
+    /// index says only which paths are tracked, never what they hold (its
+    /// cache of sizes and times can be fooled by a restored time). A nested
+    /// repository counts at its checked-out commit, so one whose files
+    /// differ from that commit is refused, and its ignored files are named
+    /// with the others.
+    fn snapshot(&self, at: &str) -> Result<Snapshot> {
+        refuse_own_filters(self.git(&FILTERS, None)?, &self.top)?;
+        let tmp = crate::private_temp_dir("oss-verdict-index-")?;
+        let index = tmp.path().join("index");
+        let idx = Some(index.as_path());
+        let tracked = self.out(&["ls-files", "-s", "-z"], None)?;
+        self.feed(
+            &["update-index", "-z", "--index-info"],
+            idx,
+            tracked.as_bytes(),
+        )?;
+        // Look at every file, including ones flagged assume-unchanged or
+        // skip-worktree. One flag per call: given both, git applies only
+        // the first.
+        let paths = self.out(&["ls-files", "-z"], idx)?;
+        for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+            self.feed(
+                &["update-index", flag, "-z", "--stdin"],
+                idx,
+                paths.as_bytes(),
+            )?;
+        }
+        self.out(&["add", "--all"], idx)?;
+        let tree = self.out(&["write-tree"], idx)?.trim().to_owned();
+        let mut ignored: Vec<String> = self
+            .out(
+                &[
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--directory",
+                ],
+                idx,
+            )?
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("{at}{p}"))
+            .collect();
+        let staged = self.out(&["ls-files", "-s", "-z"], idx)?;
+        for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let nested = Repo {
+                tools: self.tools,
+                top: self.top.join(path),
+                nested: true,
+            };
+            if nested.top.join(".git").symlink_metadata().is_err() {
+                continue; // not checked out: there are no files to see
+            }
+            let inner = nested.snapshot(&format!("{at}{path}/"))?;
+            let commit = nested.out(&["rev-parse", "HEAD^{tree}"], None)?;
+            if inner.tree != commit.trim() {
+                return Err(Error::Usage(format!(
+                    "{at}{path} is a nested repository with uncommitted changes, which the \
+                     digest cannot see (it records only the nested commit). Commit them there, \
+                     or remove them, then run again."
+                )));
+            }
+            ignored.extend(inner.ignored);
+        }
+        Ok(Snapshot { tree, ignored })
+    }
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<()> {

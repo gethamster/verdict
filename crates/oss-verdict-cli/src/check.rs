@@ -97,11 +97,11 @@ impl Outcome {
     }
 }
 
-/// The `sh` that runs checks on the files at `files`: the first in a PATH
-/// directory outside them (see [`Tools`]).
+/// The `sh` that runs checks on the files `tools` was made for: the first in
+/// a PATH directory outside them.
 #[cfg(unix)]
-pub fn sh(files: &Path) -> crate::Result<PathBuf> {
-    Tools::for_files(files).find("sh").next().ok_or_else(|| {
+pub fn sh(tools: &Tools) -> crate::Result<PathBuf> {
+    tools.find("sh").next().ok_or_else(|| {
         crate::Error::Local(
             "checks run in sh, and there is none in an absolute directory on PATH outside the \
              files being judged. Add the folder that holds it, usually /bin. Nothing was \
@@ -111,12 +111,11 @@ pub fn sh(files: &Path) -> crate::Result<PathBuf> {
     })
 }
 
-/// The `sh` that runs checks on the files at `files`: the first `sh.exe` in a
-/// PATH directory outside them (see [`Tools`]), else `bin\sh.exe` in the Git
+/// The `sh` that runs checks on the files `tools` was made for: the first
+/// `sh.exe` in a PATH directory outside them, else `bin\sh.exe` in the Git
 /// for Windows install of a `git.exe` found the same way.
 #[cfg(windows)]
-pub fn sh(files: &Path) -> crate::Result<PathBuf> {
-    let tools = Tools::for_files(files);
+pub fn sh(tools: &Tools) -> crate::Result<PathBuf> {
     let found = tools.find("sh.exe").next().or_else(|| {
         tools
             .find("git.exe")
@@ -124,17 +123,19 @@ pub fn sh(files: &Path) -> crate::Result<PathBuf> {
     });
     found.ok_or_else(|| {
         crate::Error::Local(
-            "checks run in sh, and there is none on PATH or with git. Install Git for \
-             Windows, which includes it, or run oss-verdict in WSL. Nothing was recorded."
+            "checks run in sh, and there is none on PATH or with git outside the judged files. \
+             Install Git for Windows, which includes it, or run oss-verdict in WSL. Nothing \
+             was recorded."
                 .into(),
         )
     })
 }
 
 /// `bin\sh.exe` of the Git for Windows install that `git` is part of: `git`
-/// is in its `cmd\` or `bin\`, or in `mingw64\bin\` (`clangarm64\bin\` on
-/// Arm). The install must have the full sh in `usr\bin\`, so a stray
-/// `bin\sh.exe` above some other git is never taken for it.
+/// is in its `cmd\`, or in `mingw64\bin\` (`clangarm64\bin\` on Arm). (Its
+/// `bin\` holds sh too, so a git there is never reached here.) The install
+/// must have the full sh in `usr\bin\`, so a stray `bin\sh.exe` above some
+/// other git is never taken for it.
 #[cfg(windows)]
 fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
     let named = |p: &Path, names: &[&str]| {
@@ -143,15 +144,11 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
             .is_some_and(|n| names.iter().any(|m| n.eq_ignore_ascii_case(m)))
     };
     let dir = git.parent()?;
+    let up = dir.parent()?;
     let install = if named(dir, &["cmd"]) {
-        dir.parent()?
-    } else if named(dir, &["bin"]) {
-        let up = dir.parent()?;
-        if named(up, &["mingw64", "clangarm64"]) {
-            up.parent()?
-        } else {
-            up
-        }
+        up
+    } else if named(dir, &["bin"]) && named(up, &["mingw64", "clangarm64"]) {
+        up.parent()?
     } else {
         return None;
     };
@@ -159,10 +156,16 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
     (sh.is_file() && install.join(r"usr\bin\sh.exe").is_file()).then_some(sh)
 }
 
-/// Run `check` in `dir` with `sh` (from [`sh`]), with a PATH of only the
-/// absolute directories on PATH (see [`Tools::check_path`]). With `echo`,
-/// its output is copied to stderr as it arrives.
-pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
+/// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
+/// checks (see [`Tools::check_path`]). With `echo`, its output is copied to
+/// stderr as it arrives.
+pub async fn run(
+    tools: &Tools,
+    sh: &Path,
+    check: &Check,
+    dir: &Path,
+    echo: bool,
+) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
     let mut cmd = tokio::process::Command::new(sh);
@@ -183,7 +186,7 @@ pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Out
             cmd.env("MSYS", kept.join(" "));
         }
     }
-    cmd.env("PATH", Tools::for_files(dir).check_path());
+    cmd.env("PATH", tools.check_path());
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -268,7 +271,14 @@ pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Out
         Ok(found) => found,
         Err(e) => return could_not_run(format!("reading its output failed: {e}")),
     };
-    classify(sh, status, found, start.elapsed().as_millis() as u64)
+    let dropped = tools.dropped();
+    classify(
+        sh,
+        status,
+        found,
+        start.elapsed().as_millis() as u64,
+        dropped.as_deref(),
+    )
 }
 
 /// `arg` in double quotes, with a backslash before each `"` and `\`: inside
@@ -286,11 +296,14 @@ fn quoted(arg: &str) -> String {
     out
 }
 
+/// What sh's `status` means. `dropped` says which PATH entries the check
+/// did not get (see [`Tools::dropped`]), for a command that was not found.
 fn classify(
     sh: &Path,
     status: ExitStatus,
     found: bool,
     duration_ms: u64,
+    dropped: Option<&str>,
 ) -> Result<Outcome, CouldNotRun> {
     let fail = |exit_code, note: Option<String>| {
         Ok(Outcome::Fail {
@@ -304,8 +317,9 @@ fn classify(
         Ended::Code(0) if found => Ok(Outcome::Pass { duration_ms }),
         Ended::Code(0) => fail(Some(0), Some("expected output missing".into())),
         Ended::Code(c @ (126 | 127)) => could_not_run(format!(
-            "command not found or not executable{} (exit {c})",
-            if c == 127 { ALSO_127 } else { "" }
+            "command not found or not executable{} (exit {c}){}",
+            if c == 127 { ALSO_127 } else { "" },
+            dropped.map(|d| format!("; {d}")).unwrap_or_default()
         )),
         Ended::Code(c) => match c.checked_sub(128).and_then(stopped_from_outside) {
             Some(name) => could_not_run(format!("stopped by {name} (exit {c})")),
@@ -609,8 +623,10 @@ mod tests {
         expect: Option<&str>,
         timeout_secs: u64,
     ) -> Result<Outcome, CouldNotRun> {
-        let sh = sh(Path::new(".")).unwrap();
+        let tools = Tools::for_files(Path::new(".")).unwrap();
+        let sh = sh(&tools).unwrap();
         super::run(
+            &tools,
             &sh,
             &check(run, expect, timeout_secs),
             Path::new("."),
@@ -731,8 +747,9 @@ mod tests {
             std::fs::set_permissions(&t1, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.path().join("t2"), "").unwrap();
-        let sh = sh(dir.path()).unwrap();
-        let o = super::run(&sh, &check("./t*", None, 10), dir.path(), false).await;
+        let tools = Tools::for_files(dir.path()).unwrap();
+        let sh = sh(&tools).unwrap();
+        let o = super::run(&tools, &sh, &check("./t*", None, 10), dir.path(), false).await;
         assert_eq!(kind(&o), "pass", "{o:?}");
     }
 
@@ -743,7 +760,8 @@ mod tests {
         // check: when sh exits (while the loop holds stdout open), and when
         // the check times out.
         let dir = crate::private_temp_dir("ov-check-").unwrap();
-        let sh = sh(dir.path()).unwrap();
+        let tools = Tools::for_files(dir.path()).unwrap();
+        let sh = sh(&tools).unwrap();
         let beating = |file: &str| {
             format!(
                 "(while :; do echo >> {file}; sleep 0.2; done) & \
@@ -753,8 +771,8 @@ mod tests {
         let exits = check(&format!("{} echo done", beating("exits")), Some("done"), 20);
         let hangs = check(&format!("{} sleep 30", beating("hangs")), None, 3);
         let (exits, hangs) = tokio::join!(
-            super::run(&sh, &exits, dir.path(), false),
-            super::run(&sh, &hangs, dir.path(), false),
+            super::run(&tools, &sh, &exits, dir.path(), false),
+            super::run(&tools, &sh, &hangs, dir.path(), false),
         );
         assert_eq!(kind(&exits), "pass", "{exits:?}");
         assert!(
@@ -780,7 +798,7 @@ mod tests {
         use std::os::windows::process::ExitStatusExt;
         let read = |code: u32| {
             let status = ExitStatus::from_raw(code);
-            kind(&classify(Path::new("sh"), status, true, 0))
+            kind(&classify(Path::new("sh"), status, true, 0, None))
         };
         for (code, want) in [
             (0, "pass"),

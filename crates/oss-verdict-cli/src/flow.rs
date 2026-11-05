@@ -204,7 +204,11 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let mut could_not_run = Vec::new();
-    let sh = check::sh(&p.dir)?;
+    // One view of PATH for the whole run: the sh, the checks' PATH and the
+    // limitation naming the folders inside the files all come from it.
+    let tools = Tools::for_files(&p.dir)?;
+    let path_limitation = tools.limitation();
+    let sh = check::sh(&tools)?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
@@ -217,7 +221,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 o.id
             ),
         })?;
-        match check::run(&sh, check, &p.dir, opts.echo).await {
+        match check::run(&tools, &sh, check, &p.dir, opts.echo).await {
             Ok(outcome) => {
                 outcomes.insert(id, outcome);
             }
@@ -325,7 +329,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         limitations: artifact
             .limitation()
             .into_iter()
-            .chain(Tools::for_files(&p.dir).limitation())
+            .chain(path_limitation)
             .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run

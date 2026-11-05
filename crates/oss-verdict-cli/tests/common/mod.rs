@@ -21,12 +21,52 @@ impl std::ops::Deref for Dir {
 }
 
 pub fn temp(tag: &str) -> Dir {
+    isolate();
     let d = tempfile::Builder::new()
         .prefix(&format!("ov-cli-{tag}-"))
         .tempdir()
         .unwrap();
+    let real = d.path().canonicalize().unwrap();
+    assert!(
+        !real.ancestors().any(|a| a.join(".git").exists()),
+        "{} is inside a git repository; set TMPDIR to a folder outside any",
+        real.display()
+    );
     std::fs::create_dir_all(d.path().join(".oss-verdict")).unwrap();
     Dir(d)
+}
+
+/// Variables that would point git at a repository other than the one it
+/// finds itself, or add config from outside the test.
+const GIT_STEERING: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+/// The temp root, as written and resolved, where git stops looking for an
+/// enclosing repository, so no test can reach one outside its own folders.
+pub fn ceiling() -> std::ffi::OsString {
+    let tmp = std::env::temp_dir();
+    let real = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
+    std::env::join_paths([tmp, real]).unwrap()
+}
+
+/// This test process's own git calls (the in-process digest runs git with
+/// its environment) see only the test's folders, once per process.
+pub fn isolate() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in GIT_STEERING {
+            std::env::remove_var(var);
+        }
+        std::env::set_var("GIT_CEILING_DIRECTORIES", ceiling());
+    });
 }
 
 /// A contract with two obligations sharing one check; `o2` is optional.
@@ -94,14 +134,16 @@ pub async fn get(api: &Api, path: &str) -> Option<serde_json::Value> {
 /// Run git for test setup, isolated from the machine's git config and from
 /// any repository the tests themselves run in.
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut c = Command::new("git");
+    for var in GIT_STEERING {
+        c.env_remove(var);
+    }
+    let out = c
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CEILING_DIRECTORIES", ceiling())
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(["-c", "init.defaultBranch=main", "-c", "core.autocrlf=false"])
         .args(["-c", "protocol.file.allow=always"])
@@ -150,13 +192,15 @@ pub fn bin() -> tokio::process::Command {
         "OSS_VERDICT_TENANT",
         "OSS_VERDICT_TRACE_THREAD",
         "XDG_DATA_HOME",
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-    ] {
+    ]
+    .into_iter()
+    .chain(GIT_STEERING)
+    {
         c.env_remove(var);
     }
-    c.env("HOME", NO_HOME).env("LOCALAPPDATA", NO_HOME);
+    c.env("HOME", NO_HOME)
+        .env("LOCALAPPDATA", NO_HOME)
+        .env("GIT_CEILING_DIRECTORIES", ceiling());
     c
 }
 
@@ -208,7 +252,8 @@ pub fn path_with_only_sh() -> std::path::PathBuf {
 
 /// The sh the CLI runs checks with, for files outside any project.
 pub fn sh() -> std::path::PathBuf {
-    oss_verdict_cli::check::sh(&std::env::temp_dir()).unwrap()
+    let tools = oss_verdict_cli::tools::Tools::for_files(&std::env::temp_dir()).unwrap();
+    oss_verdict_cli::check::sh(&tools).unwrap()
 }
 
 /// The Git for Windows install the checks' sh comes from.
