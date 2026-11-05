@@ -159,11 +159,16 @@ const MODEL_OPERATIONS: [&str; 3] = ["chat", "text_completion", "generate_conten
 impl SpanFact {
     pub fn from_raw(s: &RawSpan) -> Self {
         let a = &s.attributes;
-        // GenAI inference operations, by the conventions' operation name, or
-        // a `chat {model}` span name from instrumentations that set no name.
+        // GenAI inference operations, by the conventions' operation name. A
+        // span with no operation name is a model call when its name is the
+        // conventions' `chat {model}` or it names the model it requested
+        // (Claude Code's `claude_code.llm_request`, for example).
         let is_model_call = match get(a, gen_ai::OPERATION_NAME).as_deref() {
             Some(op) => MODEL_OPERATIONS.contains(&op),
-            None => s.span_name.starts_with(span::CHAT_PREFIX),
+            None => {
+                s.span_name.starts_with(span::CHAT_PREFIX)
+                    || get(a, gen_ai::REQUEST_MODEL).is_some()
+            }
         };
         let model = get(a, gen_ai::RESPONSE_MODEL)
             .or_else(|| get(a, gen_ai::REQUEST_MODEL))
@@ -190,9 +195,14 @@ impl SpanFact {
             team_id: get(a, verdict::TEAM_ID),
             project_id: get(a, verdict::PROJECT_ID),
             model,
-            input_tokens: get_i64(a, gen_ai::USAGE_INPUT_TOKENS),
-            output_tokens: get_i64(a, gen_ai::USAGE_OUTPUT_TOKENS),
-            cached_tokens: get_i64(a, gen_ai::USAGE_CACHED_TOKENS_OPEN),
+            // The GenAI usage names, else the plain names some
+            // instrumentations use instead.
+            input_tokens: get_i64(a, gen_ai::USAGE_INPUT_TOKENS)
+                .or_else(|| get_i64(a, local::INPUT_TOKENS)),
+            output_tokens: get_i64(a, gen_ai::USAGE_OUTPUT_TOKENS)
+                .or_else(|| get_i64(a, local::OUTPUT_TOKENS)),
+            cached_tokens: get_i64(a, gen_ai::USAGE_CACHED_TOKENS_OPEN)
+                .or_else(|| get_i64(a, local::CACHE_READ_TOKENS)),
             cost_usd: get_f64(a, verdict::COST_USD),
             cost_source: get(a, verdict::COST_SOURCE),
             contract_id: get(a, verdict::CONTRACT_ID).or_else(|| get(a, local::CONTRACT_ID)),
@@ -265,6 +275,56 @@ impl EventFact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spans shaped like Claude Code's: no operation name on the model call,
+    /// plain token names, and the session as `gen_ai.conversation.id`.
+    #[test]
+    fn claude_code_spans_count_their_model_calls() {
+        let cc = |name: &str, extra: &[(&str, &str)]| {
+            let mut attributes = BTreeMap::new();
+            attributes.insert(gen_ai::CONVERSATION_ID.into(), "sess-1".into());
+            for (k, v) in extra {
+                attributes.insert((*k).into(), (*v).into());
+            }
+            SpanFact::from_raw(&RawSpan {
+                trace_id: "t1".into(),
+                span_id: name.into(),
+                parent_span_id: String::new(),
+                span_name: name.into(),
+                service_name: "claude-code".into(),
+                start_unix_nano: 1,
+                end_unix_nano: 2,
+                attributes,
+                events: vec![],
+            })
+        };
+        let call = cc(
+            "claude_code.llm_request",
+            &[
+                (gen_ai::REQUEST_MODEL, "claude-haiku-5-5"),
+                (local::INPUT_TOKENS, "164"),
+                (local::OUTPUT_TOKENS, "2"),
+                (local::CACHE_READ_TOKENS, "11382"),
+            ],
+        );
+        assert!(call.is_model_call);
+        assert_eq!(call.thread_id.as_deref(), Some("sess-1"));
+        assert_eq!(call.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            (call.input_tokens, call.output_tokens, call.cached_tokens),
+            (Some(164), Some(2), Some(11382))
+        );
+        let agent = cc(
+            "claude_code.interaction",
+            &[(gen_ai::OPERATION_NAME, "invoke_agent")],
+        );
+        let tool = cc(
+            "claude_code.tool",
+            &[(gen_ai::OPERATION_NAME, "execute_tool")],
+        );
+        let wait = cc("claude_code.tool.blocked_on_user", &[]);
+        assert!(!agent.is_model_call && !tool.is_model_call && !wait.is_model_call);
+    }
 
     fn span(cost: &str) -> RawSpan {
         let mut attributes = BTreeMap::new();

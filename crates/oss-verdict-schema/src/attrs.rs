@@ -108,6 +108,13 @@ pub mod local {
     pub const SHIMS: &str = "shims";
     /// String. The configuration version applied.
     pub const CONFIG_VERSION: &str = "config_version";
+    /// Integer. Input tokens of a model call, for instrumentations that do not
+    /// use the GenAI usage names (Claude Code, for example).
+    pub const INPUT_TOKENS: &str = "input_tokens";
+    /// Integer. Output tokens of a model call, as [`INPUT_TOKENS`].
+    pub const OUTPUT_TOKENS: &str = "output_tokens";
+    /// Integer. Cache-read input tokens of a model call, as [`INPUT_TOKENS`].
+    pub const CACHE_READ_TOKENS: &str = "cache_read_tokens";
 }
 
 /// OTel GenAI semantic convention names, pinned by

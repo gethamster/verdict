@@ -17,7 +17,7 @@ The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-
 
 ## Model calls
 
-A span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content`, or, with no operation name, a span named `chat {model}`.
+A span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content`. A span with no operation name is a model call when it is named `chat {model}` or carries `gen_ai.request.model`, as Claude Code's `claude_code.llm_request` does.
 
 GenAI semantic conventions, version pinned in `oss-verdict-schema`:
 
@@ -26,6 +26,7 @@ GenAI semantic conventions, version pinned in `oss-verdict-schema`:
 | `gen_ai.request.model`, `gen_ai.response.model` | string | one of them, or the span name |
 | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | integer | optional |
 | `gen_ai.usage.cache_read.input_tokens` | integer | optional |
+| `input_tokens`, `output_tokens`, `cache_read_tokens` | integer | optional; read when the `gen_ai.usage.*` names are absent (Claude Code uses these) |
 | `verdict.cost.usd` | double | optional |
 | `verdict.cost.source` | `estimate` or `invoice` | optional |
 

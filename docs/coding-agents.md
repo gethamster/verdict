@@ -66,7 +66,7 @@ if printf '%s' "$input" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*t
 fi
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 1
 [ -f .oss-verdict/contract.toml ] || exit 0    # no contract in this project
-oss-verdict run --quiet >&2
+oss-verdict run --quiet --trace-thread "${CLAUDE_CODE_SESSION_ID:-}" >&2
 case $? in
   0) exit 0 ;;       # accept
   1 | 2) exit 2 ;;   # reject or undecided: Claude reads the verdict and keeps working
@@ -105,6 +105,23 @@ How it behaves:
 - **It runs the checks after every change.** On unchanged files it only reprints the verdict. Set `timeout` (in seconds; the default is 600) above the time your checks take.
 
 Run `/hooks` in Claude Code to confirm it is registered. The [Claude Code hooks reference](https://code.claude.com/docs/en/hooks) has the details.
+
+## Traces from Claude Code
+
+Claude Code can export OpenTelemetry traces (a beta feature). Set these where Claude Code runs, in your shell or in the `env` block of `~/.claude/settings.json`; a project's own settings can't set them. The endpoint is the OTel Collector that feeds the ClickHouse a [service reading traces](how-it-works.md#traces) follows.
+
+```sh
+CLAUDE_CODE_ENABLE_TELEMETRY=1
+CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
+OTEL_TRACES_EXPORTER=otlp
+OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces
+```
+
+- **Thread:** every span carries the session id as `gen_ai.conversation.id`, and Claude Code gives each command it runs the same id as `$CLAUDE_CODE_SESSION_ID`. So `oss-verdict run --trace-thread "$CLAUDE_CODE_SESSION_ID"`, which the Stop hook above does, ties the verdict to that session's traces. `/clear` starts a new session id.
+- **What shows:** `oss-verdict traces <session id>` lists the session's model calls, models and tokens. Cost isn't on Claude Code's spans, so it shows as unknown.
+- **Boomerangs:** Claude Code sends no correction events, so record one on its accepted work with `oss-verdict outcome VERDICT boomerang`.
+- **Privacy:** Claude Code puts your account email and ids on every span, and they are stored with the span.
 
 ## Writing obligations with an agent
 
