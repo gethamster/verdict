@@ -6,7 +6,7 @@
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
-| `oss-verdict show` | Prints the verdict for the current files again. |
+| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). |
 | `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 

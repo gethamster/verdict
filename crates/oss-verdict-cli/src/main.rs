@@ -1,6 +1,6 @@
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use oss_verdict_cli::artifact::{self, Source};
-use oss_verdict_cli::contract::Project;
+use oss_verdict_cli::contract::{Project, FILE};
 use oss_verdict_cli::flow::{self, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
@@ -107,6 +107,16 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
+        /// Show the verdict for a commit's files instead of the files in
+        /// DIR, reading its contract from that commit. DIR may be a bare
+        /// repository; nothing is checked out
+        #[arg(
+            long,
+            value_name = "REV",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        commit: Option<String>,
     },
     /// Print a shell completion script
     ///
@@ -280,11 +290,28 @@ async fn run(command: Command) -> Result<i32> {
             api.close().await;
             print(&report?, format)
         }
-        Command::Show { at, format, env } => {
-            let p = at.project()?;
+        Command::Show {
+            at,
+            format,
+            env,
+            commit,
+        } => {
             let env = flow::env_or_default(env)?;
+            let (p, artifact) = match &commit {
+                None => (at.project()?, None),
+                Some(rev) => {
+                    let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
+                    let text = artifact::file_at_commit(&at.dir, rev, &path)?;
+                    let name = format!("{} in {rev}", path.display());
+                    let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
+                    (p, Some(artifact::at_commit(&at.dir, rev)?))
+                }
+            };
             let api = at.connect(&p).await?;
-            let shown = flow::show(&api, &p, Source::Auto, &env).await;
+            let shown = match artifact {
+                None => flow::show(&api, &p, Source::Auto, &env).await,
+                Some(a) => flow::show_artifact(&api, &p, a, &env).await,
+            };
             api.close().await;
             match shown? {
                 Some(report) => print(&report, format),

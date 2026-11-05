@@ -57,17 +57,16 @@ jobs:
 
 ## A merge gate on any git server
 
-Wherever a commit is promoted (a required check, a merge queue, or the job that pushes `main` to Walgit or a bare repository), check out that exact commit and read its verdict:
+Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to Walgit or a bare repository), read the verdict for that exact commit:
 
 ```sh
-git checkout --detach "$COMMIT"
-oss-verdict show --env ci-linux    # with $OSS_VERDICT_SERVER set
+oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_SERVER set
 # Promote only on exit 0.
 ```
 
-- `show` runs no checks. It reads the verdict for these files in that environment.
-- Exit 2 means these files have no verdict in that environment yet: run CI on the commit first.
-- `show` needs the files checked out. A server-side hook with no work tree has to check the commit out into a temporary directory first.
+- `REPO` is a work tree or a bare repository. Nothing is checked out: the commit's files are fingerprinted from git, and its contract is read from the commit.
+- `show` runs no checks. It reads the verdict that CI recorded for those files in that environment.
+- Exit 2 means the commit has no verdict in that environment yet: run CI on it first.
 
 ## What to trust
 
