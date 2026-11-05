@@ -597,6 +597,34 @@ mod tests {
     }
 
     #[test]
+    fn a_spans_own_value_wins_over_its_resource() {
+        let row = serde_json::json!({
+            "TraceId": "t", "SpanId": "s", "SpanName": "agent.turn", "ServiceName": "a",
+            "start_nanos": "1", "end_nanos": "2",
+            "ResourceAttributes": {"service.name": "a", "verdict.thread.id": "launcher"},
+            "SpanAttributes": {"verdict.thread.id": "span"},
+            "ev_ts": [], "ev_name": [], "ev_attrs": []
+        });
+        let otlp = serde_json::json!({ "resourceSpans": [{
+            "resource": { "attributes": [
+                {"key": "service.name", "value": {"stringValue": "a"}},
+                {"key": "verdict.thread.id", "value": {"stringValue": "launcher"}}]},
+            "scopeSpans": [{ "spans": [{
+                "traceId": "t", "spanId": "s", "name": "agent.turn",
+                "startTimeUnixNano": "1", "endTimeUnixNano": "2",
+                "attributes": [{"key": "verdict.thread.id", "value": {"stringValue": "span"}}]
+            }]}]
+        }]});
+        let from_ch = row_to_raw_span(&row).unwrap();
+        let from_otlp = crate::otlp::parse_traces(&otlp).unwrap().remove(0);
+        for s in [&from_ch, &from_otlp] {
+            let fact = crate::canon::SpanFact::from_raw(s);
+            assert_eq!(fact.thread_id.as_deref(), Some("span"));
+        }
+        assert_eq!(from_ch, from_otlp);
+    }
+
+    #[test]
     fn unreadable_rows_are_errors_not_zeros() {
         let mut row = serde_json::json!({
             "TraceId": "t", "SpanId": "s", "start_nanos": "1", "end_nanos": "2",
