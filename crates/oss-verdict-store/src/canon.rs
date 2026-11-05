@@ -172,7 +172,7 @@ impl SpanFact {
             span_name: s.span_name.clone(),
             parent_span_id: s.parent_span_id.clone(),
             is_model_call,
-            thread_id: get(a, supabuild::THREAD_ID),
+            thread_id: get(a, supabuild::THREAD_ID).or_else(|| get(a, gen_ai::CONVERSATION_ID)),
             run_id: get(a, supabuild::RUN_ID),
             step_id: get(a, supabuild::STEP_ID),
             agent_role: get(a, supabuild::AGENT_ROLE),

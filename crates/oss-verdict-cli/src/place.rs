@@ -113,8 +113,8 @@ impl Place {
                 })?;
             }
         }
-        match url.open(true).await {
-            Ok(store) => Ok(Api::local(store, &url.redacted())),
+        match url.open_with_facts(true).await {
+            Ok((store, facts)) => Ok(Api::local_with_facts(store, facts, &url.redacted())),
             Err(OpenError::Unreachable(at)) => Err(Error::StoreUnreachable(format!(
                 "nothing answers at {at}. Start it, or {FIX}."
             ))),

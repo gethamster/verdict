@@ -133,3 +133,60 @@ fn longest_run(s: &str, c: char) -> usize {
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
+
+/// A thread's trace summary (`GET /v1/traces/threads/{thread}`) for people.
+pub fn thread_summary(s: &Value) -> String {
+    let n = |k: &str| s[k].as_i64().unwrap_or(0);
+    let models: Vec<&str> = s["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut out = format!(
+        "## Traces: {}\n\n| | |\n|---|---|\n",
+        cell(s["thread_id"].as_str().unwrap_or("?"))
+    );
+    out += &format!("| Spans | {} |\n", n("spans"));
+    out += &format!(
+        "| Model calls | {}{} |\n",
+        n("model_calls"),
+        if models.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", cell(&models.join(", ")))
+        }
+    );
+    out += &format!(
+        "| Tokens | {} in, {} out, {} cached |\n",
+        n("input_tokens"),
+        n("output_tokens"),
+        n("cached_tokens")
+    );
+    out += &format!("| Cost | ${:.4} |\n", s["cost_usd"].as_f64().unwrap_or(0.0));
+    out += &format!(
+        "| Corrections after acceptance | {} |\n",
+        n("corrections_after_acceptance")
+    );
+    if let Some(checks) = s["checks"].as_array().filter(|c| !c.is_empty()) {
+        out += "\n| Check | Contract | Result | Confidence |\n|---|---|---|---|\n";
+        for c in checks {
+            let text = |k: &str| cell(c[k].as_str().unwrap_or("-"));
+            out += &format!(
+                "| {} | {} | {} | {} |\n",
+                text("check_id"),
+                text("contract_id"),
+                text("verdict"),
+                c["confidence"]
+                    .as_f64()
+                    .map(|f| format!("{f}"))
+                    .unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    if let Some(events) = s["events"].as_object().filter(|e| !e.is_empty()) {
+        out += "\n| Event | Count |\n|---|---|\n";
+        for (name, count) in events {
+            out += &format!("| {} | {} |\n", cell(name), count);
+        }
+    }
+    out
+}

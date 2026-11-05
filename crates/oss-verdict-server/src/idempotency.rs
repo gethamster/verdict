@@ -144,7 +144,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn app(store: Arc<MemStore>) -> Router {
-        let state = AppState { store };
+        let state = AppState { store, facts: None };
         Router::new()
             .route("/w", post(|| async { "ok" }))
             .route_layer(middleware::from_fn_with_state(state.clone(), layer))

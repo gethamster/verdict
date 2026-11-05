@@ -2,7 +2,9 @@
 //! crate builds without a live database.
 
 use crate::canon::{EventFact, SpanFact};
-use crate::fact::{Checkpoint, EventConflict, FactStore, SpanConflict, UpsertOutcome};
+use crate::fact::{
+    Checkpoint, EventConflict, FactStore, SpanConflict, ThreadSummary, TraceCheck, UpsertOutcome,
+};
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
     NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
@@ -923,5 +925,102 @@ impl FactStore for PgFactStore {
         .await
         .map_err(write_err)?;
         Ok(())
+    }
+    async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
+        let totals = sqlx::query(
+            "SELECT count(*) AS spans,
+                    min(start_unix_nano) AS first_nano,
+                    max(end_unix_nano) AS last_nano
+             FROM oss_verdict.span_facts WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        // One model call per key; the earliest span carries its usage.
+        let calls = sqlx::query(
+            "SELECT count(*) AS calls,
+                    coalesce(sum(input_tokens), 0)::BIGINT AS input_tokens,
+                    coalesce(sum(output_tokens), 0)::BIGINT AS output_tokens,
+                    coalesce(sum(cached_tokens), 0)::BIGINT AS cached_tokens,
+                    coalesce(sum(cost_usd), 0)::DOUBLE PRECISION AS cost_usd
+             FROM (
+                 SELECT DISTINCT ON (coalesce('key:' || idempotency_key,
+                                              'span:' || trace_id || ':' || span_id))
+                        input_tokens, output_tokens, cached_tokens, cost_usd
+                 FROM oss_verdict.span_facts
+                 WHERE thread_id = $1 AND is_model_call
+                 ORDER BY coalesce('key:' || idempotency_key,
+                                   'span:' || trace_id || ':' || span_id),
+                          start_unix_nano, span_id
+             ) AS one_per_call",
+        )
+        .bind(thread_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let models: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT model FROM oss_verdict.span_facts
+             WHERE thread_id = $1 AND is_model_call AND model IS NOT NULL ORDER BY model",
+        )
+        .bind(thread_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let checks = sqlx::query(
+            "SELECT contract_id, check_id, verdict, confidence, start_unix_nano
+             FROM oss_verdict.span_facts
+             WHERE thread_id = $1 AND check_id IS NOT NULL
+             ORDER BY start_unix_nano, span_id",
+        )
+        .bind(thread_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|r| TraceCheck {
+            contract_id: r.get("contract_id"),
+            check_id: r.get("check_id"),
+            verdict: r.get("verdict"),
+            confidence: r.get("confidence"),
+            start_unix_nano: r.get::<Option<i64>, _>("start_unix_nano").unwrap_or(0),
+        })
+        .collect();
+        let mut events = std::collections::BTreeMap::new();
+        for r in sqlx::query(
+            "SELECT event_name, count(*) AS n FROM oss_verdict.event_facts
+             WHERE thread_id = $1 GROUP BY event_name",
+        )
+        .bind(thread_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        {
+            events.insert(r.get::<String, _>("event_name"), r.get::<i64, _>("n"));
+        }
+        let corrections: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM oss_verdict.event_facts
+             WHERE thread_id = $1 AND event_name = $2 AND post_acceptance",
+        )
+        .bind(thread_id)
+        .bind(oss_verdict_schema::attrs::event::CORRECTION)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(ThreadSummary {
+            thread_id: thread_id.to_owned(),
+            spans: totals.get("spans"),
+            model_calls: calls.get("calls"),
+            input_tokens: calls.get("input_tokens"),
+            output_tokens: calls.get("output_tokens"),
+            cached_tokens: calls.get("cached_tokens"),
+            cost_usd: calls.get("cost_usd"),
+            models,
+            checks,
+            events,
+            corrections_after_acceptance: corrections,
+            first_unix_nano: totals.get("first_nano"),
+            last_unix_nano: totals.get("last_nano"),
+        })
     }
 }

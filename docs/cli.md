@@ -7,6 +7,7 @@
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
 | `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). |
+| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread, from a service or Postgres store that keeps them. Exits 2 when the thread has none. |
 | `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 

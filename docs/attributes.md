@@ -1,12 +1,13 @@
 # Attributes
 
-The OTel attributes the trace reader in `oss-verdict-store` understands. It is not wired up yet: no command or server route reads traces. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
+The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-works.md#traces)). Standard OpenTelemetry comes first: GenAI model calls, and `gen_ai.conversation.id` as the thread. The `supabuild.*` and unprefixed names below are oss-verdict's own, all optional, for what OpenTelemetry has no convention for yet. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
 
-## On every span
+## Thread, run and retry key (any span)
 
 | Attribute | Type |
 |---|---|
-| `supabuild.thread.id` | string |
+| `gen_ai.conversation.id` | string: the thread (OpenTelemetry GenAI convention) |
+| `supabuild.thread.id` | string: the thread, ahead of `gen_ai.conversation.id` when both are set |
 | `supabuild.run.id` | string |
 | `supabuild.step.id` | string |
 | `supabuild.agent.role` | string |

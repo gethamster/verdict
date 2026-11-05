@@ -4,6 +4,7 @@
 
 pub mod canon;
 pub mod fact;
+pub mod feed;
 pub mod mem;
 pub mod open;
 pub mod otel;
@@ -17,11 +18,12 @@ use serde::{Deserialize, Serialize};
 
 pub use fact::{
     ingest, Checkpoint, EventConflict, FactStore, IngestStats, MemFactStore, SpanConflict,
-    UpsertOutcome,
+    ThreadSummary, TraceCheck, UpsertOutcome,
 };
+pub use feed::{SpanSource, TraceFeed};
 pub use mem::MemStore;
 pub use open::{redact_url, OpenError, StoreUrl};
-pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};
+pub use otel::{ClickHouseOtelReader, OtelReader, SpanPosition, SpanRow};
 pub use pg::{PgFactStore, PgStore};
 pub use sqlite::SqliteStore;
 
