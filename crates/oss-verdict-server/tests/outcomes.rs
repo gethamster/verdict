@@ -599,3 +599,56 @@ async fn an_unlinked_correction_is_reported_once() {
         "reported once"
     );
 }
+
+/// A launcher sets the thread on the agent's process, so it arrives as a
+/// resource attribute, not on the span. Linking must use it, and the
+/// agent's own session id must still be kept with the span.
+#[tokio::test]
+async fn a_thread_set_on_the_resource_links_corrections() {
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, "launcher-thread").await;
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    let otlp = json!({ "resourceSpans": [{
+        "resource": { "attributes": [
+            {"key": "service.name", "value": {"stringValue": "some-agent"}},
+            {"key": "verdict.thread.id", "value": {"stringValue": "launcher-thread"}}
+        ]},
+        "scopeSpans": [{ "spans": [{
+            "traceId": "0af7651916cd43dd8448eb211c80319c",
+            "spanId": "b7ad6b7169203331",
+            "name": "agent.turn",
+            "startTimeUnixNano": later.to_string(),
+            "endTimeUnixNano": (later + 1).to_string(),
+            "attributes": [
+                {"key": "gen_ai.conversation.id", "value": {"stringValue": "session-42"}}
+            ],
+            "events": [{
+                "name": "verdict.correction",
+                "timeUnixNano": later.to_string(),
+                "attributes": [
+                    {"key": "post_acceptance", "value": {"boolValue": true}},
+                    {"key": "verdict.idempotency_key", "value": {"stringValue": "corr-1"}}
+                ]
+            }]
+        }]}]
+    }]});
+    let spans = parse_traces(&otlp).unwrap();
+    let fact = oss_verdict_store::canon::SpanFact::from_raw(&spans[0]);
+    assert_eq!(fact.thread_id.as_deref(), Some("launcher-thread"));
+    assert_eq!(
+        fact.payload["attributes"]["gen_ai.conversation.id"], "session-42",
+        "the agent's session id is kept with the span"
+    );
+    let facts = MemFactStore::new();
+    ingest(&facts, &spans).await.unwrap();
+    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!(r.recorded.len(), 1, "{:?}", r.unlinked);
+    assert_eq!(
+        s.outcomes_for_verdict("org", accepted.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
