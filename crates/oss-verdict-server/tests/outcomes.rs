@@ -283,7 +283,7 @@ fn correction_at(at_nanos: i64) -> Vec<oss_verdict_store::otlp::RawSpan> {
     let mut spans =
         parse_traces(&serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()).unwrap();
     for e in spans.iter_mut().flat_map(|s| s.events.iter_mut()) {
-        if e.event_name == "supabuild.correction" {
+        if e.event_name == "verdict.correction" {
             e.time_unix_nano = at_nanos;
         }
     }
@@ -350,7 +350,7 @@ async fn a_correction_links_nothing_it_cannot_place() {
     let mut spans = correction_at(later);
     for sp in &mut spans {
         sp.attributes
-            .insert("supabuild.thread.id".into(), "main".into());
+            .insert("verdict.thread.id".into(), "main".into());
     }
     ingest(&on_main, &spans).await.unwrap();
     let r = Linker::default().pass(s.as_ref(), &on_main).await.unwrap();
@@ -429,7 +429,7 @@ async fn postgres_links_a_trace_correction_once() {
     for sp in &mut spans {
         sp.trace_id = format!("{run}{}", sp.trace_id);
         sp.attributes
-            .insert("supabuild.thread.id".into(), thread.clone());
+            .insert("verdict.thread.id".into(), thread.clone());
         for e in &mut sp.events {
             e.trace_id = sp.trace_id.clone();
         }

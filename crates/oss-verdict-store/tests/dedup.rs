@@ -53,7 +53,7 @@ async fn conflict_is_quarantined_once(s: &impl FactStore) {
     let original = SpanFact::from_raw(&changed);
     changed
         .attributes
-        .insert("supabuild.cost.usd".into(), "9.99".into());
+        .insert("verdict.cost.usd".into(), "9.99".into());
     let fact = SpanFact::from_raw(&changed);
 
     assert_eq!(
@@ -82,7 +82,7 @@ async fn retry_counts_once_and_keyless_calls_count(s: &impl FactStore) {
     // A model call with no key still counts, once per span.
     let mut keyless = model_call(&spans);
     keyless.span_id = "keyless".into();
-    keyless.attributes.remove("supabuild.idempotency_key");
+    keyless.attributes.remove("verdict.idempotency_key");
     ingest(s, &[keyless]).await.unwrap();
     assert_eq!(s.model_call_count().await.unwrap(), 2);
 }
@@ -134,8 +134,8 @@ async fn thread_summary_counts_each_call_once(s: &impl FactStore) {
 
     let c = s.thread_summary("thr_correction").await.unwrap();
     assert_eq!(c.corrections_after_acceptance, 1);
-    assert_eq!(c.events.get("supabuild.acceptance"), Some(&1));
-    assert_eq!(c.events.get("supabuild.correction"), Some(&1));
+    assert_eq!(c.events.get("verdict.acceptance"), Some(&1));
+    assert_eq!(c.events.get("verdict.correction"), Some(&1));
     assert_eq!(c.checks.len(), 1);
     assert_eq!(
         (
@@ -413,7 +413,7 @@ async fn feed_reads_new_and_late_spans(s: &impl FactStore) {
     extra.span_id = with_event.span_id.clone();
     extra
         .attributes
-        .insert("supabuild.idempotency_key".into(), "extra-event".into());
+        .insert("verdict.idempotency_key".into(), "extra-event".into());
     with_event.events.push(extra);
     source.add(with_event.clone());
     assert_eq!(
@@ -428,7 +428,7 @@ async fn feed_reads_new_and_late_spans(s: &impl FactStore) {
 
     // A changed redelivery of a recent span is quarantined, not skipped.
     late.attributes
-        .insert("supabuild.step.id".into(), "changed".into());
+        .insert("verdict.step.id".into(), "changed".into());
     source.add(late);
     assert_eq!(
         feed.poll(&source, s, LATER)
@@ -584,7 +584,7 @@ async fn feed_reads_both_versions_of_a_span_across_a_page_boundary(s: &impl Fact
     let mut changed = spans[1].clone();
     changed
         .attributes
-        .insert("supabuild.step.id".into(), "changed".into());
+        .insert("verdict.step.id".into(), "changed".into());
     source.add(changed);
     // Pages of two end between the two versions, whichever sorts first.
     let mut feed = TraceFeed::new("boundary", 1_000, 2);
@@ -737,16 +737,16 @@ async fn feed_watermark_only_moves_forward(s: &impl FactStore) {
 async fn retried_call_takes_the_usage_it_reported(s: &impl FactStore) {
     let mut ok = model_call(&fixture("thread_happy"));
     ok.attributes
-        .insert("supabuild.thread.id".into(), "thr-retry".into());
+        .insert("verdict.thread.id".into(), "thr-retry".into());
     ok.attributes
-        .insert("supabuild.idempotency_key".into(), "call-1".into());
+        .insert("verdict.idempotency_key".into(), "call-1".into());
     // The first attempt failed and reported no usage; the retry did.
     let mut failed = ok.clone();
     failed.span_id = "attempt-1".into();
     failed.start_unix_nano -= 30_000_000_000;
     failed
         .attributes
-        .retain(|k, _| !k.starts_with("gen_ai.usage.") && k != "supabuild.cost.usd");
+        .retain(|k, _| !k.starts_with("gen_ai.usage.") && k != "verdict.cost.usd");
     ok.span_id = "attempt-2".into();
     ingest(s, &[failed, ok.clone()]).await.unwrap();
     let r = s.thread_summary("thr-retry").await.unwrap();
@@ -755,7 +755,7 @@ async fn retried_call_takes_the_usage_it_reported(s: &impl FactStore) {
         (r.input_tokens, r.cost_usd),
         (
             ok.attributes["gen_ai.usage.input_tokens"].parse().unwrap(),
-            Some(ok.attributes["supabuild.cost.usd"].parse().unwrap())
+            Some(ok.attributes["verdict.cost.usd"].parse().unwrap())
         )
     );
 }
@@ -773,15 +773,15 @@ fn call(
     s.span_id = span_id.into();
     s.span_name = format!("chat {model}");
     s.attributes.retain(|k, _| {
-        !k.starts_with("gen_ai.usage.") && k != "supabuild.cost.usd" && !k.ends_with(".model")
+        !k.starts_with("gen_ai.usage.") && k != "verdict.cost.usd" && !k.ends_with(".model")
     });
     s.attributes
-        .insert("supabuild.thread.id".into(), thread.into());
+        .insert("verdict.thread.id".into(), thread.into());
     match key {
         Some(k) => s
             .attributes
-            .insert("supabuild.idempotency_key".into(), k.into()),
-        None => s.attributes.remove("supabuild.idempotency_key"),
+            .insert("verdict.idempotency_key".into(), k.into()),
+        None => s.attributes.remove("verdict.idempotency_key"),
     };
     if let Some((input, output, cached, cost)) = usage {
         s.attributes
@@ -793,7 +793,7 @@ fn call(
             cached.to_string(),
         );
         s.attributes
-            .insert("supabuild.cost.usd".into(), cost.to_string());
+            .insert("verdict.cost.usd".into(), cost.to_string());
     }
     s.events.clear();
     s
@@ -835,7 +835,7 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
     let mut span = model_call(&fixture("thread_correction_day3"));
     span.span_id = "corrections".into();
     span.attributes
-        .insert("supabuild.thread.id".into(), "corr".into());
+        .insert("verdict.thread.id".into(), "corr".into());
     let event = |id: &str, post: Option<&str>| {
         let mut e = span.events.first().cloned().unwrap_or_else(|| RawEvent {
             trace_id: span.trace_id.clone(),
@@ -845,10 +845,10 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
             attributes: Default::default(),
         });
         e.span_id = span.span_id.clone();
-        e.event_name = "supabuild.correction".into();
+        e.event_name = "verdict.correction".into();
         e.attributes.clear();
         e.attributes
-            .insert("supabuild.idempotency_key".into(), id.into());
+            .insert("verdict.idempotency_key".into(), id.into());
         if let Some(p) = post {
             e.attributes.insert("post_acceptance".into(), p.into());
         }
@@ -869,7 +869,7 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
     // stop the others from being read.
     let mut threadless = span.clone();
     threadless.span_id = "no-thread".into();
-    threadless.attributes.remove("supabuild.thread.id");
+    threadless.attributes.remove("verdict.thread.id");
     threadless.attributes.remove("gen_ai.conversation.id");
     threadless.events = vec![orphan];
     for e in &mut threadless.events {
@@ -877,7 +877,7 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
     }
     ingest(s, &[span, threadless]).await.unwrap();
     let r = s.thread_summary("corr").await.unwrap();
-    assert_eq!(r.events.get("supabuild.correction"), Some(&4));
+    assert_eq!(r.events.get("verdict.correction"), Some(&4));
     assert_eq!(r.corrections_after_acceptance, 2);
     let all = s.corrections_after_acceptance(None).await.unwrap();
     let mut got: Vec<_> = all
@@ -911,7 +911,7 @@ fn span_time(all: &[oss_verdict_store::TraceCorrection], cites: Option<&str>) ->
         .unwrap()
 }
 
-async fn supabuild_thread_wins_over_conversation(s: &impl FactStore) {
+async fn verdict_thread_wins_over_conversation(s: &impl FactStore) {
     let mut span = call("named", "both-ids", None, "m", None);
     span.attributes
         .insert("gen_ai.conversation.id".into(), "conversation".into());
@@ -952,10 +952,10 @@ async fn operation_name_decides_a_model_call(s: &impl FactStore) {
 }
 
 async fn plain_genai_spans_group_by_conversation(s: &impl FactStore) {
-    // A model call from any GenAI instrumentation: no supabuild attributes,
+    // A model call from any GenAI instrumentation: no `verdict.*` attributes,
     // only the OTel conversation id.
     let mut call = model_call(&fixture("thread_happy"));
-    call.attributes.retain(|k, _| !k.starts_with("supabuild."));
+    call.attributes.retain(|k, _| !k.starts_with("verdict."));
     call.attributes
         .insert("gen_ai.conversation.id".into(), "conv-1".into());
     call.trace_id = "plain-trace".into();
@@ -970,7 +970,7 @@ async fn plain_genai_spans_group_by_conversation(s: &impl FactStore) {
     // the span name.
     let mut gen = model_call(&fixture("thread_happy"));
     gen.attributes
-        .retain(|k, _| !k.starts_with("supabuild.") && !k.ends_with(".model"));
+        .retain(|k, _| !k.starts_with("verdict.") && !k.ends_with(".model"));
     gen.attributes
         .insert("gen_ai.conversation.id".into(), "conv-2".into());
     gen.attributes
@@ -1025,7 +1025,7 @@ suite!(
     retried_call_takes_the_usage_it_reported,
     thread_summary_adds_each_calls_usage_once,
     only_post_acceptance_corrections_count,
-    supabuild_thread_wins_over_conversation,
+    verdict_thread_wins_over_conversation,
     models_sort_by_bytes,
     operation_name_decides_a_model_call,
     plain_genai_spans_group_by_conversation

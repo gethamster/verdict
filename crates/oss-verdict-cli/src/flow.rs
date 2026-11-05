@@ -62,7 +62,7 @@ pub struct Options {
     /// in-memory store.
     pub freeze: bool,
     /// The trace thread of the agent whose work this is (its
-    /// `gen_ai.conversation.id` or `supabuild.thread.id`), recorded on the
+    /// `gen_ai.conversation.id` or `verdict.thread.id`), recorded on the
     /// attempt so a later correction in that thread finds this verdict.
     /// `None` records the contract's thread.
     pub trace_thread: Option<String>,

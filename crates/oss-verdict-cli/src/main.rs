@@ -92,7 +92,7 @@ enum Command {
         )]
         env: Option<String>,
         /// The trace thread of the agent doing this work: its spans'
-        /// `supabuild.thread.id`, else their `gen_ai.conversation.id`. Record the
+        /// `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the
         /// run to the service that reads those traces; a correction marked as
         /// coming after acceptance in that thread then becomes a boomerang on
         /// this verdict. Default: $OSS_VERDICT_TRACE_THREAD
@@ -152,7 +152,7 @@ enum Command {
     /// Postgres database such a service writes to (`--store postgres://…`).
     #[command(after_help = TRACE_EXIT_CODES)]
     Traces {
-        /// The thread: its `gen_ai.conversation.id`, or `supabuild.thread.id`
+        /// The thread: its `gen_ai.conversation.id`, or `verdict.thread.id`
         /// where spans set it
         #[arg(value_name = "THREAD", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         thread: String,

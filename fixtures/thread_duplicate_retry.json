@@ -14,44 +14,44 @@
       "scopeSpans": [
         {
           "scope": {
-            "name": "supabuild.fixtures",
+            "name": "verdict.fixtures",
             "version": "0.1.0"
           },
           "spans": [
             {
               "traceId": "9eb6203435cb3e0033f544e3bf6f1b74",
               "spanId": "496ece6b92d11b7a",
-              "name": "supabuild.thread",
+              "name": "verdict.thread",
               "kind": 1,
               "startTimeUnixNano": "1793300000000000000",
               "endTimeUnixNano": "1793300005000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -66,7 +66,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_0"
                   }
@@ -84,9 +84,9 @@
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
-                    "stringValue": "dup:supabuild.thread:1"
+                    "stringValue": "dup:verdict.thread:1"
                   }
                 }
               ],
@@ -95,37 +95,37 @@
             {
               "traceId": "9eb6203435cb3e0033f544e3bf6f1b74",
               "spanId": "64dea6ce587eb07f",
-              "name": "supabuild.run",
+              "name": "verdict.run",
               "kind": 1,
               "startTimeUnixNano": "1793300000000000000",
               "endTimeUnixNano": "1793300005000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -140,7 +140,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_0"
                   }
@@ -152,9 +152,9 @@
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
-                    "stringValue": "dup:supabuild.run:2"
+                    "stringValue": "dup:verdict.run:2"
                   }
                 }
               ],
@@ -164,37 +164,37 @@
             {
               "traceId": "9eb6203435cb3e0033f544e3bf6f1b74",
               "spanId": "0f8b1fd13cc5c070",
-              "name": "supabuild.step",
+              "name": "verdict.step",
               "kind": 1,
               "startTimeUnixNano": "1793300000000000000",
               "endTimeUnixNano": "1793300005000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -209,15 +209,15 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_1"
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
-                    "stringValue": "dup:supabuild.step:3"
+                    "stringValue": "dup:verdict.step:3"
                   }
                 }
               ],
@@ -233,31 +233,31 @@
               "endTimeUnixNano": "1793300006000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -272,7 +272,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_1"
                   }
@@ -320,19 +320,19 @@
                   }
                 },
                 {
-                  "key": "supabuild.cost.usd",
+                  "key": "verdict.cost.usd",
                   "value": {
                     "doubleValue": 0.42
                   }
                 },
                 {
-                  "key": "supabuild.cost.source",
+                  "key": "verdict.cost.source",
                   "value": {
                     "stringValue": "estimate"
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
                     "stringValue": "dup:chat:1"
                   }
@@ -350,31 +350,31 @@
               "endTimeUnixNano": "1793300006000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -389,7 +389,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_1"
                   }
@@ -437,19 +437,19 @@
                   }
                 },
                 {
-                  "key": "supabuild.cost.usd",
+                  "key": "verdict.cost.usd",
                   "value": {
                     "doubleValue": 0.42
                   }
                 },
                 {
-                  "key": "supabuild.cost.source",
+                  "key": "verdict.cost.source",
                   "value": {
                     "stringValue": "estimate"
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
                     "stringValue": "dup:chat:1"
                   }
@@ -467,31 +467,31 @@
               "endTimeUnixNano": "1793300007000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -506,7 +506,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_1"
                   }
@@ -518,7 +518,7 @@
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
                     "stringValue": "dup:execute_tool bash:6"
                   }
@@ -530,37 +530,37 @@
             {
               "traceId": "9eb6203435cb3e0033f544e3bf6f1b74",
               "spanId": "672c1457dabb46c1",
-              "name": "supabuild.check",
+              "name": "verdict.check",
               "kind": 1,
               "startTimeUnixNano": "1793300003000000000",
               "endTimeUnixNano": "1793300008000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -575,13 +575,13 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_2"
                   }
                 },
                 {
-                  "key": "supabuild.contract.id",
+                  "key": "verdict.contract.id",
                   "value": {
                     "stringValue": "ctr_1"
                   }
@@ -593,7 +593,7 @@
                   }
                 },
                 {
-                  "key": "verdict",
+                  "key": "check.result",
                   "value": {
                     "stringValue": "pass"
                   }
@@ -605,16 +605,16 @@
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
-                    "stringValue": "dup:supabuild.check:7"
+                    "stringValue": "dup:verdict.check:7"
                   }
                 }
               ],
               "events": [
                 {
                   "timeUnixNano": "1793300004000000000",
-                  "name": "supabuild.contract.frozen",
+                  "name": "verdict.contract.frozen",
                   "attributes": [
                     {
                       "key": "contract.id",
@@ -635,9 +635,9 @@
                       }
                     },
                     {
-                      "key": "supabuild.idempotency_key",
+                      "key": "verdict.idempotency_key",
                       "value": {
-                        "stringValue": "dup:supabuild.contract.frozen:0"
+                        "stringValue": "dup:verdict.contract.frozen:0"
                       }
                     }
                   ]
@@ -648,37 +648,37 @@
             {
               "traceId": "9eb6203435cb3e0033f544e3bf6f1b74",
               "spanId": "6a04894de29abe8a",
-              "name": "supabuild.step",
+              "name": "verdict.step",
               "kind": 1,
               "startTimeUnixNano": "1793300004000000000",
               "endTimeUnixNano": "1793300009000000000",
               "attributes": [
                 {
-                  "key": "supabuild.thread.id",
+                  "key": "verdict.thread.id",
                   "value": {
                     "stringValue": "thr_dup"
                   }
                 },
                 {
-                  "key": "supabuild.run.id",
+                  "key": "verdict.run.id",
                   "value": {
                     "stringValue": "run_dup_1"
                   }
                 },
                 {
-                  "key": "supabuild.agent.role",
+                  "key": "verdict.agent.role",
                   "value": {
                     "stringValue": "delivery"
                   }
                 },
                 {
-                  "key": "supabuild.harness.config_version",
+                  "key": "verdict.harness.config_version",
                   "value": {
                     "stringValue": "hc_2026_10_28"
                   }
                 },
                 {
-                  "key": "supabuild.shims",
+                  "key": "verdict.shims",
                   "value": {
                     "arrayValue": {
                       "values": [
@@ -693,22 +693,22 @@
                   }
                 },
                 {
-                  "key": "supabuild.step.id",
+                  "key": "verdict.step.id",
                   "value": {
                     "stringValue": "step_3"
                   }
                 },
                 {
-                  "key": "supabuild.idempotency_key",
+                  "key": "verdict.idempotency_key",
                   "value": {
-                    "stringValue": "dup:supabuild.step:8"
+                    "stringValue": "dup:verdict.step:8"
                   }
                 }
               ],
               "events": [
                 {
                   "timeUnixNano": "1793300005000000000",
-                  "name": "supabuild.acceptance",
+                  "name": "verdict.acceptance",
                   "attributes": [
                     {
                       "key": "head_commit",
@@ -723,9 +723,9 @@
                       }
                     },
                     {
-                      "key": "supabuild.idempotency_key",
+                      "key": "verdict.idempotency_key",
                       "value": {
-                        "stringValue": "dup:supabuild.acceptance:0"
+                        "stringValue": "dup:verdict.acceptance:0"
                       }
                     }
                   ]

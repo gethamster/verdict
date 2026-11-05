@@ -30,4 +30,4 @@ CREATE TRIGGER outcomes_insert_only
 
 -- Linking reads the corrections first stored since its last pass.
 CREATE INDEX event_facts_corrections_idx ON oss_verdict.event_facts (first_seen_at)
-    WHERE event_name = 'supabuild.correction' AND post_acceptance;
+    WHERE event_name = 'verdict.correction' AND post_acceptance;

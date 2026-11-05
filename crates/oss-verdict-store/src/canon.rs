@@ -7,13 +7,15 @@
 //! silently picks a winner with `argMax`.
 
 use crate::otlp::{RawEvent, RawSpan};
-use oss_verdict_schema::attrs::{gen_ai, local, span, supabuild};
+use oss_verdict_schema::attrs::{gen_ai, local, span, verdict};
 use oss_verdict_schema::jcs;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Domain separators so a span hash can never collide with an event id.
+/// Domain separators so a span hash can never collide with an event id. They
+/// keep the project's original name: changing them would change every stored
+/// hash, so a re-read span would look like a conflicting copy.
 const SPAN_DOMAIN: &str = "supabuild.span-fact.v1";
 const EVENT_ID_DOMAIN: &str = "supabuild.event-id.v1";
 const EVENT_PAYLOAD_DOMAIN: &str = "supabuild.event-fact.v1";
@@ -79,12 +81,12 @@ pub fn event_payload_hash(e: &RawEvent) -> String {
 
 /// Stable id for a semantic event. OTel span events have no native id, so this
 /// is derived from the owning span, the event name and the event's
-/// `supabuild.idempotency_key`, independent of array position. An event
+/// `verdict.idempotency_key`, independent of array position. An event
 /// without a key is identified by its time instead, so two same-named events
 /// on one span stay two events.
 pub fn stable_event_id(e: &RawEvent) -> String {
     let time;
-    let (kind, disambiguator): (&[u8], &[u8]) = match e.attributes.get(supabuild::IDEMPOTENCY_KEY) {
+    let (kind, disambiguator): (&[u8], &[u8]) = match e.attributes.get(verdict::IDEMPOTENCY_KEY) {
         Some(k) => (b"key", k.as_bytes()),
         None => {
             time = e.time_unix_nano.to_string();
@@ -181,23 +183,23 @@ impl SpanFact {
             span_name: s.span_name.clone(),
             parent_span_id: s.parent_span_id.clone(),
             is_model_call,
-            thread_id: get(a, supabuild::THREAD_ID).or_else(|| get(a, gen_ai::CONVERSATION_ID)),
-            run_id: get(a, supabuild::RUN_ID),
-            step_id: get(a, supabuild::STEP_ID),
-            agent_role: get(a, supabuild::AGENT_ROLE),
-            team_id: get(a, supabuild::TEAM_ID),
-            project_id: get(a, supabuild::PROJECT_ID),
+            thread_id: get(a, verdict::THREAD_ID).or_else(|| get(a, gen_ai::CONVERSATION_ID)),
+            run_id: get(a, verdict::RUN_ID),
+            step_id: get(a, verdict::STEP_ID),
+            agent_role: get(a, verdict::AGENT_ROLE),
+            team_id: get(a, verdict::TEAM_ID),
+            project_id: get(a, verdict::PROJECT_ID),
             model,
             input_tokens: get_i64(a, gen_ai::USAGE_INPUT_TOKENS),
             output_tokens: get_i64(a, gen_ai::USAGE_OUTPUT_TOKENS),
             cached_tokens: get_i64(a, gen_ai::USAGE_CACHED_TOKENS_OPEN),
-            cost_usd: get_f64(a, supabuild::COST_USD),
-            cost_source: get(a, supabuild::COST_SOURCE),
-            contract_id: get(a, supabuild::CONTRACT_ID).or_else(|| get(a, local::CONTRACT_ID)),
+            cost_usd: get_f64(a, verdict::COST_USD),
+            cost_source: get(a, verdict::COST_SOURCE),
+            contract_id: get(a, verdict::CONTRACT_ID).or_else(|| get(a, local::CONTRACT_ID)),
             check_id: get(a, local::CHECK_ID),
-            verdict: get(a, local::VERDICT),
+            verdict: get(a, local::CHECK_RESULT),
             confidence: get_f64(a, local::CONFIDENCE),
-            idempotency_key: get(a, supabuild::IDEMPOTENCY_KEY),
+            idempotency_key: get(a, verdict::IDEMPOTENCY_KEY),
             start_unix_nano: s.start_unix_nano,
             end_unix_nano: s.end_unix_nano,
         }
@@ -243,18 +245,18 @@ impl EventFact {
             payload_hash: hash_body(EVENT_PAYLOAD_DOMAIN, &payload),
             payload,
             thread_id,
-            team_id: get(a, supabuild::TEAM_ID),
-            project_id: get(a, supabuild::PROJECT_ID),
+            team_id: get(a, verdict::TEAM_ID),
+            project_id: get(a, verdict::PROJECT_ID),
             episode_id: get(a, local::EPISODE_ID),
             event_type: get(a, local::TYPE),
             actor: get(a, local::ACTOR),
             head_commit: get(a, local::HEAD_COMMIT),
-            contract_id: get(a, local::CONTRACT_ID).or_else(|| get(a, supabuild::CONTRACT_ID)),
+            contract_id: get(a, local::CONTRACT_ID).or_else(|| get(a, verdict::CONTRACT_ID)),
             cites: get(a, local::CITES),
             post_acceptance: a.get(local::POST_ACCEPTANCE).and_then(|v| v.parse().ok()),
             digest: get(a, local::DIGEST),
             author_model: get(a, local::AUTHOR_MODEL),
-            idempotency_key: get(a, supabuild::IDEMPOTENCY_KEY),
+            idempotency_key: get(a, verdict::IDEMPOTENCY_KEY),
             time_unix_nano: e.time_unix_nano,
         }
     }
@@ -266,9 +268,9 @@ mod tests {
 
     fn span(cost: &str) -> RawSpan {
         let mut attributes = BTreeMap::new();
-        attributes.insert(supabuild::THREAD_ID.into(), "thr_1".into());
-        attributes.insert(supabuild::IDEMPOTENCY_KEY.into(), "k".into());
-        attributes.insert(supabuild::COST_USD.into(), cost.into());
+        attributes.insert(verdict::THREAD_ID.into(), "thr_1".into());
+        attributes.insert(verdict::IDEMPOTENCY_KEY.into(), "k".into());
+        attributes.insert(verdict::COST_USD.into(), cost.into());
         RawSpan {
             trace_id: "t1".into(),
             span_id: "s1".into(),
@@ -285,7 +287,7 @@ mod tests {
     fn event(key: Option<&str>, time: i64) -> RawEvent {
         let mut attributes = BTreeMap::new();
         if let Some(k) = key {
-            attributes.insert(supabuild::IDEMPOTENCY_KEY.into(), k.into());
+            attributes.insert(verdict::IDEMPOTENCY_KEY.into(), k.into());
         }
         RawEvent {
             trace_id: "t".into(),
@@ -318,7 +320,7 @@ mod tests {
         assert_eq!(f.model.as_deref(), Some("claude-opus-5.5"));
         assert_eq!(f.idempotency_key.as_deref(), Some("k"));
         assert_eq!(f.cost_usd, Some(0.42));
-        assert_eq!(f.payload["attributes"][supabuild::COST_USD], "0.42");
+        assert_eq!(f.payload["attributes"][verdict::COST_USD], "0.42");
         assert_eq!(f.payload["start_unix_nano"], "1793300000000000001");
     }
 

@@ -60,7 +60,7 @@ pub trait FactStore: Send + Sync {
 
     /// Count of distinct span identities stored.
     async fn span_count(&self) -> Result<i64, StoreError>;
-    /// Count of distinct model calls, deduped on `supabuild.idempotency_key`:
+    /// Count of distinct model calls, deduped on `verdict.idempotency_key`:
     /// a retried attempt arriving as two span ids counts once. A call without
     /// a key counts once per span.
     async fn model_call_count(&self) -> Result<i64, StoreError>;
@@ -75,7 +75,7 @@ pub trait FactStore: Send + Sync {
     /// What the traces say about one thread.
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
 
-    /// The `supabuild.correction` events marked `post_acceptance` that have a
+    /// The `verdict.correction` events marked `post_acceptance` that have a
     /// thread and a time, in the order this store first stored them; with
     /// `since`, only those first stored at or after it, by this store's clock.
     async fn corrections_after_acceptance(
@@ -95,9 +95,9 @@ pub struct TraceCorrection {
     pub seen_at: DateTime<Utc>,
 }
 
-/// What the traces say about one thread (`supabuild.thread.id`, else
+/// What the traces say about one thread (`verdict.thread.id`, else
 /// `gen_ai.conversation.id`): its spans, its model calls (each counted once,
-/// by `supabuild.idempotency_key` when spans carry one, with the usage of the
+/// by `verdict.idempotency_key` when spans carry one, with the usage of the
 /// attempt that reported it), the checks its spans report, and its events.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadSummary {
@@ -107,16 +107,16 @@ pub struct ThreadSummary {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
-    /// Total cost, when any call reported one (`supabuild.cost.usd`); no
+    /// Total cost, when any call reported one (`verdict.cost.usd`); no
     /// OpenTelemetry convention covers cost yet.
     pub cost_usd: Option<f64>,
     /// Every model the thread called, sorted.
     pub models: Vec<String>,
-    /// Spans that carry `check.id` (normally `supabuild.check`), in time order.
+    /// Spans that carry `check.id` (normally `verdict.check`), in time order.
     pub checks: Vec<TraceCheck>,
     /// How many of each event, by name.
     pub events: std::collections::BTreeMap<String, i64>,
-    /// `supabuild.correction` events marked `post_acceptance`: accepted work
+    /// `verdict.correction` events marked `post_acceptance`: accepted work
     /// that had to be corrected.
     pub corrections_after_acceptance: i64,
     pub first_unix_nano: Option<i64>,

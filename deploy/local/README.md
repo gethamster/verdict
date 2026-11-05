@@ -19,5 +19,5 @@ Notes:
 
 - Postgres keeps everything in schema `oss_verdict`.
 - The collector's ClickHouse exporter creates `otel_traces` and `otel_logs` itself (`create_schema: true`). Tested with otelcol-contrib v0.164.0 and ClickHouse 26.11.
-- Attributes are stored in `Map(String, String)`, so array attributes such as `supabuild.shims` arrive as JSON strings, and span events land in the `Events.*` nested columns of `otel_traces`.
+- Attributes are stored in `Map(String, String)`, so array attributes such as `verdict.shims` arrive as JSON strings, and span events land in the `Events.*` nested columns of `otel_traces`.
 - Credentials here are throwaway local values.

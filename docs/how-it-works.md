@@ -68,7 +68,7 @@ Accepted work can come back later as a revert, a reopened ticket or a follow-up 
 - A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. VERDICT is the number in the Verdict row (`1` for `#1`). Only accepted verdicts have outcomes; the stores refuse any other.
 - Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`; traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
 - A trace records one by itself, when the service [reads traces](#traces) on Postgres:
-  - The event is a `supabuild.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`supabuild.thread.id`, else `gen_ai.conversation.id`).
+  - The event is a `verdict.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`verdict.thread.id`, else `gen_ai.conversation.id`).
   - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
   - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres with `--store`). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
   - Without `--trace-thread`, the attempt records the contract's `thread`, which never matches a trace thread.
@@ -97,7 +97,7 @@ Nothing here needs a particular agent or platform:
 
 - Spans arrive over OTLP through any OTel Collector, using its standard ClickHouse exporter.
 - Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content` (or, with no operation name, a `chat {model}` span name), with `gen_ai.request.model` or `gen_ai.response.model` and `gen_ai.usage.*` tokens.
-- The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `supabuild.thread.id`.
+- The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `verdict.thread.id`.
 - A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call, cost shows as unknown, and no checks or corrections are listed.
 - A retried call counts once, with the usage of the attempt that reported it (a failed first attempt usually reports none).
 
@@ -119,8 +119,8 @@ ClickHouse holds the raw OTel data, and oss-verdict only reads it.
 The OTel Collector delivers at least once, so ClickHouse can hold the same span more than once. oss-verdict turns that into one fact per span:
 
 - Spans are identified by trace id and span id. A redelivery with the same canonical payload is a no-op. A different payload under the same identity is **quarantined**: the first fact stays, and the conflicting payload is kept for inspection, once.
-- Span events have no native id, so each gets a stable id from its span, its name and its `supabuild.idempotency_key`, or its time when there is no key.
-- Model calls are counted by `supabuild.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
+- Span events have no native id, so each gets a stable id from its span, its name and its `verdict.idempotency_key`, or its time when there is no key.
+- Model calls are counted by `verdict.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
 
 ## Requests
 

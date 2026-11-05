@@ -1,6 +1,6 @@
 # CI and merge gates
 
-oss-verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to fingerprint the files and, for `show --commit`, to read the contract from a commit, so this works the same with GitHub, Walgit, Gitea, a bare repository, or no git at all.
+oss-verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to fingerprint the files and, for `show --commit`, to read the contract from a commit, so this works the same with GitHub, Gitea, a self-hosted git server, a bare repository, or no git at all.
 
 ## Two setups
 
@@ -57,7 +57,7 @@ jobs:
 
 ## A merge gate on any git server
 
-Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to Walgit or a bare repository), read the verdict for that exact commit:
+Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to a self-hosted git server or a bare repository), read the verdict for that exact commit:
 
 ```sh
 # BASE is the protected branch's current commit. The contract must be the one on

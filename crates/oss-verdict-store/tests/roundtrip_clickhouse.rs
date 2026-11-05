@@ -53,7 +53,7 @@ fn load(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
 }
 
-/// Rewrite every span's `traceId` and `supabuild.thread.id` so a test run is
+/// Rewrite every span's `traceId` and `verdict.thread.id` so a test run is
 /// isolated from previous runs and from other fixtures. Span ids are kept, so
 /// the two deliveries in the dedup test share identities.
 fn retag(req: &mut Value, trace_id: &str, thread_id: &str) {
@@ -61,7 +61,7 @@ fn retag(req: &mut Value, trace_id: &str, thread_id: &str) {
         for ss in rs["scopeSpans"].as_array_mut().into_iter().flatten() {
             for sp in ss["spans"].as_array_mut().into_iter().flatten() {
                 sp["traceId"] = Value::String(trace_id.into());
-                set_attr(&mut sp["attributes"], "supabuild.thread.id", thread_id);
+                set_attr(&mut sp["attributes"], "verdict.thread.id", thread_id);
             }
         }
     }
@@ -163,7 +163,7 @@ async fn fixture_round_trip_through_collector_dedups_retry() {
         Some("12000")
     );
     assert_eq!(
-        chat.attributes.get("supabuild.shims").map(String::as_str),
+        chat.attributes.get("verdict.shims").map(String::as_str),
         Some(r#"["shim_a","shim_b"]"#)
     );
 
@@ -207,7 +207,7 @@ async fn conflicting_payload_round_trips_to_quarantine() {
         for ss in rs["scopeSpans"].as_array_mut().unwrap() {
             for sp in ss["spans"].as_array_mut().unwrap() {
                 if sp["name"].as_str().unwrap_or("").starts_with("chat ") {
-                    set_attr_double(&mut sp["attributes"], "supabuild.cost.usd", 9.99);
+                    set_attr_double(&mut sp["attributes"], "verdict.cost.usd", 9.99);
                 }
             }
         }
@@ -224,7 +224,7 @@ async fn conflicting_payload_round_trips_to_quarantine() {
         let costs: std::collections::HashSet<_> = rows
             .iter()
             .filter(|s| s.span_name.starts_with("chat "))
-            .filter_map(|s| s.attributes.get("supabuild.cost.usd").cloned())
+            .filter_map(|s| s.attributes.get("verdict.cost.usd").cloned())
             .collect();
         if costs.len() >= 2 || Instant::now() > deadline {
             break rows;
@@ -394,7 +394,7 @@ async fn both_versions_of_a_span_are_read_across_a_page_boundary() {
     let mut conflicting = body.clone();
     for s in spans_mut(&mut conflicting) {
         if s["name"].as_str().unwrap_or("").starts_with("chat ") {
-            set_attr_double(&mut s["attributes"], "supabuild.cost.usd", 9.99);
+            set_attr_double(&mut s["attributes"], "verdict.cost.usd", 9.99);
         }
     }
     post_traces(&env.otlp, &body).await;

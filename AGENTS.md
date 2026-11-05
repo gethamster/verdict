@@ -1,6 +1,6 @@
 # AGENTS.md: oss-verdict
 
-oss-verdict freezes what "done" means for a piece of agent work as a contract, runs the checks that prove it, and records a verdict for the exact files. Its server can also follow OpenTelemetry traces (GenAI conventions, plus optional `supabuild.*` attributes) from ClickHouse and summarize them per thread. It keeps its own records in a store you choose: a local SQLite file by default, or Postgres. Start with [README.md](README.md) and [docs/how-it-works.md](docs/how-it-works.md).
+oss-verdict freezes what "done" means for a piece of agent work as a contract, runs the checks that prove it, and records a verdict for the exact files. Its server can also follow OpenTelemetry traces (GenAI conventions, plus optional `verdict.*` attributes) from ClickHouse and summarize them per thread. It keeps its own records in a store you choose: a local SQLite file by default, or Postgres. Start with [README.md](README.md) and [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Stack conventions
 - Rust 2021 in a Cargo workspace; `rust-toolchain.toml` pins the toolchain.

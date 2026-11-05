@@ -167,13 +167,13 @@ impl ClickHouseOtelReader {
         page_rows(&self.query_json_each_row(&sql).await?)
     }
 
-    /// Raw spans (with events) for one `supabuild.thread.id`. May include
+    /// Raw spans (with events) for one `verdict.thread.id`. May include
     /// at-least-once duplicates; dedup is the [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_for_thread(&self, thread_id: &str) -> Result<Vec<RawSpan>, StoreError> {
         let esc = escape(thread_id);
         let sql = format!(
             "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE SpanAttributes['supabuild.thread.id'] = '{esc}' \
+             WHERE SpanAttributes['verdict.thread.id'] = '{esc}' \
              ORDER BY start_nanos, SpanId",
             db = self.database
         );
@@ -485,9 +485,9 @@ mod tests {
             "ServiceName": "adam", "start_nanos": "1793300000000000001",
             "end_nanos": "1793300000000000002",
             "ResourceAttributes": {"service.name": "adam", "team.id": "org_1"},
-            "SpanAttributes": {"supabuild.cost.usd": "1"},
-            "ev_ts": ["1793300000000000003"], "ev_name": ["supabuild.acceptance"],
-            "ev_attrs": [{"supabuild.idempotency_key": "k"}]
+            "SpanAttributes": {"verdict.cost.usd": "1"},
+            "ev_ts": ["1793300000000000003"], "ev_name": ["verdict.acceptance"],
+            "ev_attrs": [{"verdict.idempotency_key": "k"}]
         });
         let otlp = serde_json::json!({ "resourceSpans": [{
             "resource": { "attributes": [
@@ -496,9 +496,9 @@ mod tests {
             "scopeSpans": [{ "spans": [{
                 "traceId": "t", "spanId": "s", "name": "chat m",
                 "startTimeUnixNano": "1793300000000000001", "endTimeUnixNano": "1793300000000000002",
-                "attributes": [{"key": "supabuild.cost.usd", "value": {"doubleValue": 1.0}}],
-                "events": [{ "name": "supabuild.acceptance", "timeUnixNano": "1793300000000000003",
-                    "attributes": [{"key": "supabuild.idempotency_key", "value": {"stringValue": "k"}}]}]
+                "attributes": [{"key": "verdict.cost.usd", "value": {"doubleValue": 1.0}}],
+                "events": [{ "name": "verdict.acceptance", "timeUnixNano": "1793300000000000003",
+                    "attributes": [{"key": "verdict.idempotency_key", "value": {"stringValue": "k"}}]}]
             }]}]
         }]});
         let from_ch = row_to_raw_span(&row).unwrap();

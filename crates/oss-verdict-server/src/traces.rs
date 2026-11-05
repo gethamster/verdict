@@ -202,7 +202,7 @@ fn facts(st: &AppState, rid: &str) -> Result<Arc<dyn FactStore>, ApiError> {
 }
 
 /// `GET /v1/traces/threads/{thread_id}`: what the traces say about a thread
-/// (`supabuild.thread.id`, else `gen_ai.conversation.id`). A thread with no
+/// (`verdict.thread.id`, else `gen_ai.conversation.id`). A thread with no
 /// spans or events is a 404 while this service reads traces without
 /// trouble, and a 503 `traces_unavailable` while its reading is not working.
 pub async fn thread(
