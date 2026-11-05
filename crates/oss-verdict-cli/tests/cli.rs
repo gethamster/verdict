@@ -192,15 +192,26 @@ async fn the_judged_files_cannot_supply_sh() {
 #[tokio::test]
 async fn sh_is_found_beside_git() {
     // With only git's folder on PATH, the sh of its install runs the check:
-    // a reject, where no sh at all would be exit 3.
+    // a reject, where no sh at all would be exit 3. Installs differ in
+    // which of these folders hold git.exe.
     let dir = project_dir("beside-git", "false");
-    for folder in ["cmd", r"mingw64\bin"] {
+    let folders: Vec<_> = ["cmd", r"mingw64\bin"]
+        .into_iter()
+        .map(|f| git_root().join(f))
+        .filter(|f| f.join("git.exe").is_file())
+        .collect();
+    assert!(
+        !folders.is_empty(),
+        "no git.exe in {}",
+        git_root().display()
+    );
+    for folder in folders {
         let mut c = bin();
         c.args(["run", "--store", "memory", "--quiet"])
             .arg(&*dir)
-            .env("PATH", git_root().join(folder));
+            .env("PATH", &folder);
         let r = ran(c).await;
-        assert_eq!(r.code, 1, "{folder}: {}{}", r.stdout, r.stderr);
+        assert_eq!(r.code, 1, "{}: {}{}", folder.display(), r.stdout, r.stderr);
     }
 }
 

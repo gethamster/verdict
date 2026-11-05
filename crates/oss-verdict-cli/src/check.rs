@@ -25,9 +25,10 @@
 //! rest of its process group is killed.
 //!
 //! On Windows, sh is the first `sh.exe` on PATH, else the one in the Git for
-//! Windows install of the `git` on PATH. Each check runs in a job object of its own, with a hidden
-//! console of its own (so a check that reads the console waits until its
-//! timeout), and when sh exits the rest of the job is killed.
+//! Windows install of the `git` on PATH. Each check runs in a job object of
+//! its own, with a hidden console of its own (a Windows program that reads
+//! keys from it waits until the check's timeout), and when sh exits the rest
+//! of the job is killed.
 //!
 //! Output is scanned for `expect` as it arrives and is never kept.
 

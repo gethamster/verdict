@@ -116,7 +116,7 @@ Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a con
 
 - `sh` is the first `sh.exe` in an absolute directory on PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on PATH. Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
 - A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
-- A check that waits for keyboard input waits until its timeout.
+- A check's input is empty, and reading `/dev/tty` in sh ends at once, but a Windows program that reads keys from the console itself waits until the check's timeout.
 - Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
 - A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed.
 - Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
