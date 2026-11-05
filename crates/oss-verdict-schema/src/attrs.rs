@@ -123,6 +123,10 @@ pub mod gen_ai {
     /// between releases; this follows the pinned version.
     pub const USAGE_CACHED_TOKENS_OPEN: &str = "gen_ai.usage.cache_read.input_tokens";
     pub const TOOL_NAME: &str = "gen_ai.tool.name";
+    /// String. The conversation (session, thread) a span belongs to. Used as
+    /// the thread when `supabuild.thread.id` is absent, so any GenAI
+    /// instrumentation groups by thread without supabuild attributes.
+    pub const CONVERSATION_ID: &str = "gen_ai.conversation.id";
 }
 
 /// Attributes every span must carry.

@@ -68,8 +68,17 @@ impl Api {
     /// The service's own router over `store`, called in this process: the
     /// same rules as a running service, with no network in between.
     pub fn local(store: Arc<dyn oss_verdict_store::Store>, label: &str) -> Self {
+        Self::local_with_facts(store, None, label)
+    }
+
+    /// [`Self::local`] over a store that also keeps trace facts.
+    pub fn local_with_facts(
+        store: Arc<dyn oss_verdict_store::Store>,
+        facts: Option<Arc<dyn oss_verdict_store::FactStore>>,
+        label: &str,
+    ) -> Self {
         Self(Transport::Memory {
-            app: oss_verdict_server::app(store.clone()),
+            app: oss_verdict_server::app_with_facts(store.clone(), facts),
             store,
             label: label.to_owned(),
         })

@@ -15,6 +15,19 @@ curl localhost:8080/health
 | `OSS_VERDICT_ADDR` | The address to listen on. Default `0.0.0.0:8080`; set `127.0.0.1:8080` to keep it local |
 | `OSS_VERDICT_MIGRATE=0` | Do not apply migrations on start (they are applied by default) |
 
+### Traces
+
+With a Postgres store, the service can follow OpenTelemetry traces from ClickHouse, where an OTel Collector's ClickHouse exporter writes them ([how traces are used](how-it-works.md#traces)).
+
+| Variable | Meaning |
+|---|---|
+| `OSS_VERDICT_CLICKHOUSE_URL` | ClickHouse's HTTP endpoint, for example `http://otel:otel@localhost:8123`. Setting it turns traces on |
+| `OSS_VERDICT_CLICKHOUSE_DATABASE` | The database holding `otel_traces`. Default `otel` |
+| `OSS_VERDICT_TRACE_POLL_SECS` | How often to read new spans. Default 10 |
+| `OSS_VERDICT_TRACE_OVERLAP_SECS` | How far back each read starts, so spans that arrive late are still read. Default 600. A span that arrives later than this after its start is missed, so set it above your longest span plus export delay |
+
+The local stack in `deploy/local` runs ClickHouse and a Collector on these defaults (`docker compose -f deploy/local/docker-compose.yml up -d clickhouse otel-collector`, then send OTLP to `localhost:4318`).
+
 **The API has no authentication**, and the principal on each write is recorded as given. Keep the service on a private network, or bind it to `127.0.0.1:8080`.
 
 For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up -d postgres` and use `DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_verdict`.
@@ -33,6 +46,8 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `POST` | `/v1/verdicts` | Issue a verdict for an artifact |
 | `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read a verdict |
 | `GET` | `/v1/verdicts?tenant=&decision_ref=` | [List the verdicts that weighed a decision](how-it-works.md#verdicts-by-decision) |
+| `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread (404 when it has none) |
+| `GET` | `/v1/traces/status` | How far trace reading has got, and what it quarantined |
 
 - Every write requires an `Idempotency-Key` header (without one it is a 400): the first write returns 202, a replay returns 200, and a changed body returns 409, as does a replay while the first write is still in progress.
 - Records are insert-only.

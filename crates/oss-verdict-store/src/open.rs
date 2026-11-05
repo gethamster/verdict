@@ -8,7 +8,7 @@
 //!   so an existing database can host them beside its own.
 
 use crate::pg::MIGRATOR;
-use crate::{MemStore, PgStore, SqliteStore, Store};
+use crate::{FactStore, MemStore, PgFactStore, PgStore, SqliteStore, Store};
 use sqlx::migrate::MigrateError;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +73,15 @@ impl StoreUrl {
     /// Postgres URL is reached once here, so an unreachable database fails now
     /// rather than on the first record.
     pub async fn open(&self, migrate: bool) -> Result<Arc<dyn Store>, OpenError> {
+        Ok(self.open_with_facts(migrate).await?.0)
+    }
+
+    /// [`Self::open`], plus the store's trace facts where it keeps them: only
+    /// Postgres does, in the same database.
+    pub async fn open_with_facts(
+        &self,
+        migrate: bool,
+    ) -> Result<(Arc<dyn Store>, Option<Arc<dyn FactStore>>), OpenError> {
         let at = self.redacted();
         let refused = |reason: &str| OpenError::Refused {
             at: at.clone(),
@@ -88,7 +97,7 @@ impl StoreUrl {
             _ => refused("its tables could not be set up"),
         };
         match self {
-            Self::Memory => Ok(Arc::new(MemStore::new())),
+            Self::Memory => Ok((Arc::new(MemStore::new()), None)),
             Self::Sqlite(path) => {
                 let s = SqliteStore::open(path).await.map_err(|e| {
                     let busy = e
@@ -105,7 +114,7 @@ impl StoreUrl {
                 if migrate {
                     s.migrate().await.map_err(schema)?;
                 }
-                Ok(Arc::new(s))
+                Ok((Arc::new(s), None))
             }
             Self::Postgres(url) => {
                 let pool = sqlx::postgres::PgPoolOptions::new()
@@ -122,7 +131,10 @@ impl StoreUrl {
                 if migrate {
                     MIGRATOR.run(&pool).await.map_err(schema)?;
                 }
-                Ok(Arc::new(PgStore::from_pool(pool)))
+                Ok((
+                    Arc::new(PgStore::from_pool(pool.clone())),
+                    Some(Arc::new(PgFactStore::from_pool(pool))),
+                ))
             }
         }
     }
