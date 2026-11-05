@@ -1216,3 +1216,38 @@ async fn show_commit_reads_a_commits_verdict_without_a_checkout() {
     let r = call(bad, &dir).await;
     one_line_fix(&r, 3, &["no-such-rev is not a commit"], "bad rev");
 }
+
+#[tokio::test]
+async fn outcomes_feed_the_boomerang_rate() {
+    let dir = project_dir("outcome", "true");
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    fn at<'a>(cmd: &[&'a str], store: &'a str) -> Vec<&'a str> {
+        let mut v = cmd.to_vec();
+        v.extend(["--store", store]);
+        v
+    }
+    assert_eq!(cli(&at(&["freeze"], &store), Some(&dir)).await.code, 0);
+    assert_eq!(
+        cli(&at(&["run", "--quiet"], &store), Some(&dir)).await.code,
+        0
+    );
+
+    let r = cli(
+        &at(&["outcome", "1", "boomerang", "--cites", "D-7"], &store),
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = cli(&at(&["rate", "--json"], &store), None).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let rate: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(
+        (rate["observed"].as_i64(), rate["boomerangs"].as_i64()),
+        (Some(1), Some(1))
+    );
+
+    let r = cli(&at(&["outcome", "99", "clean"], &store), None).await;
+    one_line_fix(&r, 3, &["no verdict 99"], "unknown verdict");
+}

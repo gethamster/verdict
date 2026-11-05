@@ -11,7 +11,7 @@
 //! - `OSS_VERDICT_TRACE_OVERLAP_SECS`: how far back each read starts, to catch
 //!   spans that arrive late (default 600).
 
-use oss_verdict_store::{ClickHouseOtelReader, FactStore, StoreError, StoreUrl, TraceFeed};
+use oss_verdict_store::{ClickHouseOtelReader, FactStore, Store, StoreError, StoreUrl, TraceFeed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ async fn serve() -> Result<(), String> {
         let facts = facts.clone().ok_or_else(|| {
             "OSS_VERDICT_CLICKHOUSE_URL needs a Postgres store: traces are kept there".to_owned()
         })?;
-        tokio::spawn(follow(t, facts));
+        tokio::spawn(follow(t, store.clone(), facts));
     }
     let addr = std::env::var("OSS_VERDICT_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -109,24 +109,41 @@ impl TraceSettings {
     }
 }
 
-/// Read new spans into the fact store for as long as the server runs. An
-/// outage is retried on the next poll; nothing here stops the API.
-async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>) {
+/// Read new spans into the fact store for as long as the server runs, and
+/// turn new post-acceptance corrections into boomerang outcomes. An outage is
+/// retried on the next poll; nothing here stops the API.
+async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStore>) {
     tracing::info!(clickhouse = %t.at, "reading traces");
     let mut feed = TraceFeed::new(oss_verdict_server::traces::SOURCE, t.overlap_nanos, 1000);
+    // Link once at start, then whenever new events arrive.
+    let mut link = true;
     loop {
         match feed.poll(&t.reader, facts.as_ref()).await {
-            Ok(s) if s.spans_inserted + s.events_inserted + s.spans_quarantined > 0 => {
-                tracing::info!(
-                    spans = s.spans_inserted,
-                    events = s.events_inserted,
-                    quarantined = s.spans_quarantined + s.events_quarantined,
-                    "traces read"
-                );
+            Ok(s) => {
+                if s.spans_inserted + s.events_inserted + s.spans_quarantined > 0 {
+                    tracing::info!(
+                        spans = s.spans_inserted,
+                        events = s.events_inserted,
+                        quarantined = s.spans_quarantined + s.events_quarantined,
+                        "traces read"
+                    );
+                }
+                link |= s.events_inserted > 0;
             }
-            Ok(_) => {}
             Err(StoreError::Unavailable(m)) => tracing::warn!("traces: unavailable, retrying: {m}"),
             Err(e) => tracing::error!("traces: {e}"),
+        }
+        if link {
+            match oss_verdict_server::outcomes::link_corrections(store.as_ref(), facts.as_ref())
+                .await
+            {
+                Ok(0) => link = false,
+                Ok(n) => {
+                    tracing::info!(boomerangs = n, "corrections after acceptance recorded");
+                    link = false;
+                }
+                Err(e) => tracing::warn!("linking corrections, retrying: {e}"),
+            }
         }
         tokio::time::sleep(t.poll).await;
     }

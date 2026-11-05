@@ -292,7 +292,7 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     assert_eq!(before.len(), 2);
 
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(s.migration_version().await.unwrap(), Some(10));
+    assert_eq!(s.migration_version().await.unwrap(), Some(11));
     assert_eq!(
         rows(pool.clone()).await,
         before,

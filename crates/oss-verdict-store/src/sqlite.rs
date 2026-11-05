@@ -5,8 +5,9 @@
 
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredVerdict, VerdictObligationRow,
+    NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
+    OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredOutcome, StoredVerdict, VerdictObligationRow,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -649,6 +650,151 @@ impl Store for SqliteStore {
         .await
         .map_err(unavailable)?;
         self.verdicts_from_rows(rows).await
+    }
+
+    async fn get_verdict_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {VERDICT_COLUMNS} FROM verdicts v WHERE v.tenant_id = ? AND v.id = ?"
+        ))
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(self.verdicts_from_rows(rows).await?.pop())
+    }
+
+    async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError> {
+        let recorded_at = now();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO outcomes
+                 (tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                  principal_issuer, principal_subject, recorded_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        )
+        .bind(&o.tenant_id)
+        .bind(o.verdict_id)
+        .bind(o.label.as_str())
+        .bind(o.source.as_str())
+        .bind(&o.cites)
+        .bind(&o.note)
+        .bind(&o.trace_event_id)
+        .bind(&o.principal_issuer)
+        .bind(&o.principal_subject)
+        .bind(stamp(&recorded_at))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(write_err)?;
+        Ok(StoredOutcome {
+            id,
+            outcome: o,
+            recorded_at,
+        })
+    }
+
+    async fn outcomes_for_verdict(
+        &self,
+        tenant_id: &str,
+        verdict_id: i64,
+    ) -> Result<Vec<StoredOutcome>, StoreError> {
+        sqlx::query(
+            "SELECT id, tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                    principal_issuer, principal_subject, recorded_at
+             FROM outcomes WHERE tenant_id = ? AND verdict_id = ? ORDER BY id",
+        )
+        .bind(tenant_id)
+        .bind(verdict_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(StoredOutcome {
+                id: r.try_get("id").map_err(decode)?,
+                outcome: NewOutcome {
+                    tenant_id: r.try_get("tenant_id").map_err(decode)?,
+                    verdict_id: r.try_get("verdict_id").map_err(decode)?,
+                    label: OutcomeLabel::parse(r.try_get("label").map_err(decode)?)?,
+                    source: OutcomeSource::parse(r.try_get("source").map_err(decode)?)?,
+                    cites: r.try_get("cites").map_err(decode)?,
+                    note: r.try_get("note").map_err(decode)?,
+                    trace_event_id: r.try_get("trace_event_id").map_err(decode)?,
+                    principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+                    principal_subject: r.try_get("principal_subject").map_err(decode)?,
+                },
+                recorded_at: time(r, "recorded_at")?,
+            })
+        })
+        .collect()
+    }
+
+    async fn observed_accepts(
+        &self,
+        tenant_id: &str,
+        observed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<ObservedAccepts, StoreError> {
+        const ACC: &str = "WITH acc AS (
+                 SELECT v.id, v.issued_at,
+                        EXISTS (SELECT 1 FROM outcomes o
+                                WHERE o.tenant_id = v.tenant_id AND o.verdict_id = v.id) AS labelled,
+                        EXISTS (SELECT 1 FROM outcomes o
+                                WHERE o.tenant_id = v.tenant_id AND o.verdict_id = v.id
+                                  AND o.label = 'boomerang') AS boomerang
+                 FROM verdicts v
+                 WHERE v.tenant_id = ?1 AND v.decision = 'accept')";
+        let before = stamp(&observed_before);
+        let accepts = sqlx::query(&format!(
+            "{ACC} SELECT id, boomerang FROM acc WHERE labelled OR issued_at <= ?2
+             ORDER BY issued_at DESC, id DESC LIMIT ?3"
+        ))
+        .bind(tenant_id)
+        .bind(&before)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(ObservedAccept {
+                verdict_id: r.try_get("id").map_err(decode)?,
+                boomerang: r.try_get("boomerang").map_err(decode)?,
+            })
+        })
+        .collect::<Result<_, StoreError>>()?;
+        let pending: i64 = sqlx::query_scalar(&format!(
+            "{ACC} SELECT count(*) FROM acc WHERE NOT labelled AND issued_at > ?2"
+        ))
+        .bind(tenant_id)
+        .bind(&before)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(ObservedAccepts { accepts, pending })
+    }
+
+    async fn latest_accept_on_thread(
+        &self,
+        thread: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {VERDICT_COLUMNS}
+             FROM verdicts v JOIN eval_contracts c
+               ON c.tenant_id = v.tenant_id AND c.id = v.contract_id
+             WHERE c.thread_id = ? AND v.decision = 'accept' AND v.issued_at <= ?
+             ORDER BY v.issued_at DESC, v.id DESC LIMIT 1"
+        ))
+        .bind(thread)
+        .bind(stamp(&at))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(self.verdicts_from_rows(rows).await?.pop())
     }
 
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {

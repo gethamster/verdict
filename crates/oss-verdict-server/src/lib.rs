@@ -6,6 +6,7 @@ pub mod error;
 pub mod evidence;
 pub mod health;
 pub mod idempotency;
+pub mod outcomes;
 pub mod request_id;
 pub mod traces;
 pub mod verdicts;
@@ -38,6 +39,7 @@ pub fn app_with_facts(store: Arc<dyn Store>, facts: Option<Arc<dyn FactStore>>) 
         .route("/v1/attempts", post(attempts::record))
         .route("/v1/evidence", post(evidence::attach))
         .route("/v1/verdicts", post(verdicts::issue))
+        .route("/v1/outcomes", post(outcomes::record))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             idempotency::layer,
@@ -51,6 +53,8 @@ pub fn app_with_facts(store: Arc<dyn Store>, facts: Option<Arc<dyn FactStore>>) 
         .route("/v1/attempts/{tenant}/{id}", get(attempts::get))
         .route("/v1/evidence", get(evidence::list))
         .route("/v1/verdicts", get(verdicts::by_decision))
+        .route("/v1/outcomes", get(outcomes::list))
+        .route("/v1/metrics/boomerang-rate", get(outcomes::boomerang_rate))
         .route("/v1/traces/status", get(traces::status))
         .route("/v1/traces/threads/{thread_id}", get(traces::thread))
         .route(

@@ -8,6 +8,6 @@ async fn migrations_apply_from_empty_and_are_idempotent(pool: sqlx::PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     let s = PgStore::from_pool(pool);
-    assert_eq!(s.migration_version().await.unwrap(), Some(10));
+    assert_eq!(s.migration_version().await.unwrap(), Some(11));
     s.ping().await.unwrap();
 }

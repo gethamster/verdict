@@ -73,6 +73,19 @@ pub trait FactStore: Send + Sync + 'static {
 
     /// What the traces say about one `supabuild.thread.id`.
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
+
+    /// Every `supabuild.correction` event marked `post_acceptance` that has a
+    /// thread, oldest first.
+    async fn corrections_after_acceptance(&self) -> Result<Vec<TraceCorrection>, StoreError>;
+}
+
+/// Accepted work that a trace says had to be corrected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCorrection {
+    pub event_id: String,
+    pub thread_id: String,
+    pub cites: Option<String>,
+    pub time_unix_nano: i64,
 }
 
 /// What the traces say about one thread: its spans, its model calls (each
@@ -333,6 +346,35 @@ impl FactStore for MemFactStore {
             }
         }
         Ok(s)
+    }
+
+    async fn corrections_after_acceptance(&self) -> Result<Vec<TraceCorrection>, StoreError> {
+        Ok(self.corrections())
+    }
+}
+
+impl MemFactStore {
+    fn corrections(&self) -> Vec<TraceCorrection> {
+        let mut out: Vec<TraceCorrection> = self
+            .events
+            .lock()
+            .expect("lock")
+            .values()
+            .filter(|e| {
+                e.event_name == oss_verdict_schema::attrs::event::CORRECTION
+                    && e.post_acceptance == Some(true)
+            })
+            .filter_map(|e| {
+                Some(TraceCorrection {
+                    event_id: e.event_id.clone(),
+                    thread_id: e.thread_id.clone()?,
+                    cites: e.cites.clone(),
+                    time_unix_nano: e.time_unix_nano,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.time_unix_nano, &a.event_id).cmp(&(b.time_unix_nano, &b.event_id)));
+        out
     }
 }
 

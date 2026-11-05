@@ -272,6 +272,100 @@ pub struct StoredVerdict {
     pub issued_at: DateTime<Utc>,
 }
 
+/// What happened to accepted work afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeLabel {
+    /// It had to be corrected after acceptance.
+    Boomerang,
+    /// It was looked at later and held.
+    Clean,
+}
+
+/// Who said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeSource {
+    /// A person, through the API or CLI.
+    Manual,
+    /// A trace event, such as a correction after acceptance.
+    Trace,
+}
+
+impl OutcomeLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Boomerang => "boomerang",
+            Self::Clean => "clean",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "boomerang" => Ok(Self::Boomerang),
+            "clean" => Ok(Self::Clean),
+            _ => Err(StoreError::Internal(format!("unknown outcome label {s:?}"))),
+        }
+    }
+}
+
+impl OutcomeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Trace => "trace",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "manual" => Ok(Self::Manual),
+            "trace" => Ok(Self::Trace),
+            _ => Err(StoreError::Internal(format!(
+                "unknown outcome source {s:?}"
+            ))),
+        }
+    }
+}
+
+/// An outcome to record against an accepted verdict. A `Trace` outcome
+/// carries the trace event it came from, and only a `Trace` outcome does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewOutcome {
+    pub tenant_id: String,
+    pub verdict_id: i64,
+    pub label: OutcomeLabel,
+    pub source: OutcomeSource,
+    #[serde(default)]
+    pub cites: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub trace_event_id: Option<String>,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOutcome {
+    pub id: i64,
+    #[serde(flatten)]
+    pub outcome: NewOutcome,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Accepted verdicts that are fully observed, newest first, and how many are
+/// still being observed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedAccepts {
+    pub accepts: Vec<ObservedAccept>,
+    pub pending: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedAccept {
+    pub verdict_id: i64,
+    pub boomerang: bool,
+}
+
 /// Result of claiming an Idempotency-Key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdemClaim {
@@ -361,6 +455,39 @@ pub trait Store: Send + Sync + 'static {
         &self,
         f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError>;
+
+    /// The verdict with this id in this organization.
+    async fn get_verdict_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredVerdict>, StoreError>;
+    /// Record an outcome. Insert-only. A verdict outside the organization, or
+    /// a trace event already recorded, is a `Conflict`.
+    async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError>;
+    /// One verdict's outcomes, oldest first.
+    async fn outcomes_for_verdict(
+        &self,
+        tenant_id: &str,
+        verdict_id: i64,
+    ) -> Result<Vec<StoredOutcome>, StoreError>;
+    /// Accepted verdicts that are fully observed (they have an outcome, or
+    /// were issued at or before `observed_before`), newest first, at most
+    /// `limit`, each with whether it has a boomerang. `pending` counts the
+    /// accepted verdicts not yet fully observed.
+    async fn observed_accepts(
+        &self,
+        tenant_id: &str,
+        observed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<ObservedAccepts, StoreError>;
+    /// The latest accepted verdict, in any organization, whose contract's
+    /// `thread` is `thread` and that was issued at or before `at`.
+    async fn latest_accept_on_thread(
+        &self,
+        thread: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<StoredVerdict>, StoreError>;
 
     async fn idem_claim(
         &self,

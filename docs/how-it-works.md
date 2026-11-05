@@ -60,9 +60,16 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 
 `GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first: `limit` (1 to 1000, default 100) per page, and `before=<id>`, the smallest id of the previous page, for the next one. Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list; an unknown parameter is a 400.
 
-## Coming
+## Outcomes and the Boomerang Rate
 
-Tracking accepted work that later comes back as a revert, a reopened ticket or a follow-up fix (a **boomerang**), and reporting the Boomerang Rate: the share of accepted work that came back.
+Accepted work can come back later as a revert, a reopened ticket or a follow-up fix: a **boomerang**. An outcome records what happened to one accepted verdict:
+
+- `boomerang`: it had to be corrected. `clean`: it was looked at later and held.
+- A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. Only accepted verdicts have outcomes.
+- A trace records one by itself: a `supabuild.correction` event marked `post_acceptance` becomes a boomerang on the latest accepted verdict whose contract's `thread` is the trace's thread, issued at or before the event. Each event records once. This needs the service to [read traces](#traces).
+- Outcomes are insert-only and keep who recorded them and what they cite.
+
+The **Boomerang Rate** is the share of accepted work that came back. Accepted work is *fully observed* once it has an outcome or was accepted at least the window ago (default 7 days). The rate counts the latest fully observed accepts (default 50): those with at least one boomerang, divided by all of them. Accepts still inside the window with no outcome are reported as pending, not counted. With nothing fully observed yet, there is no rate rather than 0%. Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
 
 ## Compared with trace and eval tools
 

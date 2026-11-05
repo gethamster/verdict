@@ -6,8 +6,8 @@ use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewVerdict, OpenError, PgStore, SqliteStore, Store, StoreError,
-    StoreUrl, VerdictObligationRow,
+    NewContract, NewEvidence, NewOutcome, NewVerdict, ObservedAccept, OpenError, OutcomeLabel,
+    OutcomeSource, PgStore, SqliteStore, Store, StoreError, StoreUrl, VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -511,6 +511,137 @@ async fn decisions(s: &S) {
     assert!(read(c5.id).await.obligations_citing("D-4").is_empty());
 }
 
+async fn outcomes(s: &S) {
+    let org = "out-org";
+    let mut c = contract(org, 1);
+    c.key.thread = "out-thread".into();
+    let c = s.insert_contract(c).await.unwrap();
+    let accepted = s
+        .insert_verdict(verdict(org, c.id, "a", vec![]))
+        .await
+        .unwrap();
+    let mut rejected = verdict(org, c.id, "b", vec![]);
+    rejected.decision = "reject".into();
+    rejected.accepted_scope = None;
+    let rejected = s.insert_verdict(rejected).await.unwrap();
+    assert_eq!(
+        s.get_verdict_by_id(org, accepted.id).await.unwrap(),
+        Some(accepted.clone())
+    );
+    assert_eq!(
+        s.get_verdict_by_id("elsewhere", accepted.id).await.unwrap(),
+        None
+    );
+
+    let outcome = |label, source, event: Option<&str>| NewOutcome {
+        tenant_id: org.into(),
+        verdict_id: accepted.id,
+        label,
+        source,
+        cites: Some("D-1".into()),
+        note: None,
+        trace_event_id: event.map(Into::into),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    };
+    let manual = s
+        .insert_outcome(outcome(
+            OutcomeLabel::Boomerang,
+            OutcomeSource::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    s.insert_outcome(outcome(
+        OutcomeLabel::Boomerang,
+        OutcomeSource::Trace,
+        Some("ev1"),
+    ))
+    .await
+    .unwrap();
+    conflict(
+        s.insert_outcome(outcome(
+            OutcomeLabel::Boomerang,
+            OutcomeSource::Trace,
+            Some("ev1"),
+        ))
+        .await,
+        "the same trace event twice",
+    );
+    conflict(
+        s.insert_outcome(outcome(OutcomeLabel::Clean, OutcomeSource::Trace, None))
+            .await,
+        "a trace outcome without its event",
+    );
+    let mut foreign = outcome(OutcomeLabel::Clean, OutcomeSource::Manual, None);
+    foreign.tenant_id = "elsewhere".into();
+    conflict(
+        s.insert_outcome(foreign).await,
+        "a verdict in another organization",
+    );
+    let listed = s.outcomes_for_verdict(org, accepted.id).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0], manual, "oldest first, exactly as stored");
+
+    // A second accept with no outcome is still being observed, until the
+    // window passes; the reject never counts.
+    let mut later = verdict(org, c.id, "c", vec![]);
+    later.artifact_digest = "sha256:later".into();
+    let later = s.insert_verdict(later).await.unwrap();
+    let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
+    let o = s.observed_accepts(org, week_ago, 50).await.unwrap();
+    assert_eq!(
+        (o.accepts, o.pending),
+        (
+            vec![ObservedAccept {
+                verdict_id: accepted.id,
+                boomerang: true
+            }],
+            1
+        )
+    );
+    let soon = chrono::Utc::now() + chrono::Duration::hours(1);
+    let o = s.observed_accepts(org, soon, 50).await.unwrap();
+    let ids: Vec<(i64, bool)> = o
+        .accepts
+        .iter()
+        .map(|a| (a.verdict_id, a.boomerang))
+        .collect();
+    assert_eq!(
+        ids,
+        [(later.id, false), (accepted.id, true)],
+        "newest first"
+    );
+    assert!(!ids.iter().any(|(id, _)| *id == rejected.id));
+    assert_eq!(
+        s.observed_accepts(org, soon, 1)
+            .await
+            .unwrap()
+            .accepts
+            .len(),
+        1
+    );
+
+    // The trace link: the latest accept on a thread, at a time.
+    let on = |thread: &str, at| {
+        let s = s.clone();
+        let thread = thread.to_owned();
+        async move {
+            s.latest_accept_on_thread(&thread, at)
+                .await
+                .unwrap()
+                .map(|v| v.id)
+        }
+    };
+    assert_eq!(on("out-thread", soon).await, Some(later.id));
+    assert_eq!(
+        on("out-thread", week_ago).await,
+        None,
+        "nothing accepted yet"
+    );
+    assert_eq!(on("other-thread", soon).await, None);
+}
+
 async fn idempotency(s: &S) {
     assert_eq!(
         s.idem_claim("scope", "k", "h1").await.unwrap(),
@@ -547,6 +678,7 @@ async fn suite(s: S) {
     evidence_rules(&s).await;
     verdicts(&s).await;
     decisions(&s).await;
+    outcomes(&s).await;
     idempotency(&s).await;
 }
 
@@ -648,9 +780,23 @@ async fn sqlite_records_are_insert_only() {
     )
     .await
     .unwrap();
-    s.insert_verdict(verdict("i-org", c.id, "env", vec![]))
+    let v = s
+        .insert_verdict(verdict("i-org", c.id, "env", vec![]))
         .await
         .unwrap();
+    s.insert_outcome(NewOutcome {
+        tenant_id: "i-org".into(),
+        verdict_id: v.id,
+        label: OutcomeLabel::Clean,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
     for (table, column) in [
         ("eval_contracts", "digest"),
         ("attempts", "thread_id"),
@@ -658,6 +804,7 @@ async fn sqlite_records_are_insert_only() {
         ("evidence", "obligation_id"),
         ("verdicts", "runner_id"),
         ("verdict_obligations", "obligation_id"),
+        ("outcomes", "label"),
     ] {
         for statement in [
             format!("UPDATE {table} SET {column} = {column}"),

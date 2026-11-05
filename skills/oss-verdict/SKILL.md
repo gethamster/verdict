@@ -27,6 +27,8 @@ States are never averaged, and optional obligations never block. These rules are
    - `4` unavailable: the store or service could not be reached; retry.
 6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record.
 
+**When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<what it got wrong>"`, with the number `show` printed for that verdict. `oss-verdict rate` shows how much accepted work came back.
+
 **A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
 `oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.

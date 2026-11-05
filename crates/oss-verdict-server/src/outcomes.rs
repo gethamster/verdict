@@ -1,0 +1,241 @@
+//! What happened to accepted work afterwards, and the Boomerang Rate.
+//!
+//! An outcome labels an accepted verdict as a `boomerang` (the work had to be
+//! corrected) or `clean` (it was looked at later and held). People record
+//! them with `POST /v1/outcomes`; a trace correction marked as coming after
+//! acceptance records one by itself (see [`link_corrections`]).
+
+use crate::{error::ApiError, request_id::RequestId, AppState};
+use axum::extract::{Query, State};
+use axum::{Extension, Json};
+use chrono::{DateTime, Duration, Utc};
+use oss_verdict_store::{
+    FactStore, NewOutcome, OutcomeLabel, OutcomeSource, Store, StoreError, StoredOutcome,
+};
+use serde::{Deserialize, Serialize};
+
+/// The body of `POST /v1/outcomes`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordOutcome {
+    pub tenant: String,
+    pub verdict_id: i64,
+    pub label: OutcomeLabel,
+    #[serde(default)]
+    pub cites: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub principal_issuer: String,
+    pub principal_subject: String,
+}
+
+/// `POST /v1/outcomes`: label an accepted verdict. Only accepted work can
+/// come back, so a verdict that did not accept is a 400.
+pub async fn record(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    body: Result<Json<RecordOutcome>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<StoredOutcome>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
+    let err = |e| ApiError::from_store(e, &rid.0);
+    let Some(v) = st
+        .store
+        .get_verdict_by_id(&req.tenant, req.verdict_id)
+        .await
+        .map_err(err)?
+    else {
+        return Err(ApiError::bad_request(
+            format!("no verdict {} in {}", req.verdict_id, req.tenant),
+            &rid.0,
+        ));
+    };
+    if v.verdict.decision != "accept" {
+        return Err(ApiError::bad_request(
+            format!(
+                "verdict {} decided {}: only accepted work has outcomes",
+                v.id, v.verdict.decision
+            ),
+            &rid.0,
+        ));
+    }
+    let stored = st
+        .store
+        .insert_outcome(NewOutcome {
+            tenant_id: req.tenant,
+            verdict_id: req.verdict_id,
+            label: req.label,
+            source: OutcomeSource::Manual,
+            cites: req.cites,
+            note: req.note,
+            trace_event_id: None,
+            principal_issuer: req.principal_issuer,
+            principal_subject: req.principal_subject,
+        })
+        .await
+        .map_err(err)?;
+    Ok(Json(stored))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListQuery {
+    pub tenant: Option<String>,
+    pub verdict: Option<String>,
+}
+
+/// `GET /v1/outcomes?tenant=T&verdict=ID`: one verdict's outcomes, oldest
+/// first.
+pub async fn list(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Vec<StoredOutcome>>, ApiError> {
+    let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    let Query(q) = query.map_err(|e| bad(&e.body_text()))?;
+    let tenant = required(q.tenant, "tenant").map_err(|m| bad(&m))?;
+    let verdict = whole(q.verdict.as_deref(), "verdict")
+        .map_err(|m| bad(&m))?
+        .ok_or_else(|| bad("`verdict` is required"))?;
+    let out = st
+        .store
+        .outcomes_for_verdict(&tenant, verdict)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateQuery {
+    pub tenant: Option<String>,
+    pub last: Option<String>,
+    pub window_days: Option<String>,
+}
+
+/// How many fully observed accepts the rate covers, by default.
+const DEFAULT_LAST: i64 = 50;
+/// How long accepted work is watched before it counts as fully observed.
+const DEFAULT_WINDOW_DAYS: i64 = 7;
+
+/// The Boomerang Rate over the latest fully observed accepts.
+#[derive(Debug, Serialize)]
+pub struct BoomerangRate {
+    pub tenant: String,
+    pub last: i64,
+    pub window_days: i64,
+    /// Fully observed accepted verdicts counted (at most `last`).
+    pub observed: i64,
+    /// Of those, how many came back.
+    pub boomerangs: i64,
+    /// `boomerangs / observed`; null when nothing is fully observed yet.
+    pub rate: Option<f64>,
+    /// Accepted verdicts still inside their window, with no outcome yet.
+    pub pending: i64,
+    /// The verdicts that came back, newest first.
+    pub boomerang_verdict_ids: Vec<i64>,
+}
+
+/// `GET /v1/metrics/boomerang-rate?tenant=T[&last=50][&window_days=7]`: of
+/// the latest `last` accepted verdicts that are fully observed (they have an
+/// outcome, or were accepted at least `window_days` ago), the share with at
+/// least one boomerang.
+pub async fn boomerang_rate(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    query: Result<Query<RateQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<BoomerangRate>, ApiError> {
+    let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    let Query(q) = query.map_err(|e| bad(&e.body_text()))?;
+    let tenant = required(q.tenant, "tenant").map_err(|m| bad(&m))?;
+    let last = whole(q.last.as_deref(), "last")
+        .map_err(|m| bad(&m))?
+        .unwrap_or(DEFAULT_LAST);
+    if !(1..=1000).contains(&last) {
+        return Err(bad("`last` must be from 1 to 1000"));
+    }
+    let window_days = whole(q.window_days.as_deref(), "window_days")
+        .map_err(|m| bad(&m))?
+        .unwrap_or(DEFAULT_WINDOW_DAYS);
+    if window_days > 3650 {
+        return Err(bad("`window_days` must be at most 3650"));
+    }
+    let observed_before = Utc::now() - Duration::days(window_days);
+    let o = st
+        .store
+        .observed_accepts(&tenant, observed_before, last as u32)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    let observed = o.accepts.len() as i64;
+    let boomerang_verdict_ids: Vec<i64> = o
+        .accepts
+        .iter()
+        .filter(|a| a.boomerang)
+        .map(|a| a.verdict_id)
+        .collect();
+    let boomerangs = boomerang_verdict_ids.len() as i64;
+    Ok(Json(BoomerangRate {
+        tenant,
+        last,
+        window_days,
+        observed,
+        boomerangs,
+        rate: (observed > 0).then(|| boomerangs as f64 / observed as f64),
+        pending: o.pending,
+        boomerang_verdict_ids,
+    }))
+}
+
+fn required(v: Option<String>, name: &str) -> Result<String, String> {
+    v.filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| format!("`{name}` is required"))
+}
+
+/// A whole number written as plain digits, or `None` when absent.
+fn whole(v: Option<&str>, name: &str) -> Result<Option<i64>, String> {
+    match v {
+        None => Ok(None),
+        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("`{name}` is too large")),
+        Some(_) => Err(format!("`{name}` must be a whole number")),
+    }
+}
+
+/// Who records the outcomes that traces produce.
+pub const TRACE_PRINCIPAL: (&str, &str) = ("oss-verdict-server", "trace");
+
+/// Record a boomerang for every trace correction marked as coming after
+/// acceptance, against the latest accepted verdict on its thread at that
+/// time (a contract's `thread` is matched to the trace thread). A correction
+/// already recorded, or with no accepted verdict before it, is skipped.
+/// Returns how many were recorded.
+pub async fn link_corrections(
+    store: &dyn Store,
+    facts: &dyn FactStore,
+) -> Result<usize, StoreError> {
+    let mut recorded = 0;
+    for c in facts.corrections_after_acceptance().await? {
+        let at = DateTime::<Utc>::from_timestamp_nanos(c.time_unix_nano);
+        let Some(v) = store.latest_accept_on_thread(&c.thread_id, at).await? else {
+            continue;
+        };
+        let outcome = NewOutcome {
+            tenant_id: v.verdict.tenant_id.clone(),
+            verdict_id: v.id,
+            label: OutcomeLabel::Boomerang,
+            source: OutcomeSource::Trace,
+            cites: c.cites,
+            note: None,
+            trace_event_id: Some(c.event_id),
+            principal_issuer: TRACE_PRINCIPAL.0.into(),
+            principal_subject: TRACE_PRINCIPAL.1.into(),
+        };
+        match store.insert_outcome(outcome).await {
+            Ok(_) => recorded += 1,
+            Err(StoreError::Conflict(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(recorded)
+}

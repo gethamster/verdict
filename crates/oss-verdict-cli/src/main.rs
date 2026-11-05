@@ -141,6 +141,44 @@ enum Command {
         #[command(flatten)]
         records: Records,
     },
+    /// Record what happened to accepted work afterwards
+    ///
+    /// `boomerang`: it had to be corrected. `clean`: it was looked at later and
+    /// held. VERDICT is the number `show` prints. Only accepted verdicts have
+    /// outcomes.
+    Outcome {
+        /// The verdict's number
+        #[arg(value_name = "VERDICT")]
+        verdict: i64,
+        #[arg(value_enum)]
+        label: Label,
+        /// What it cites, for example a decision or an issue URL
+        #[arg(long, value_name = "TEXT")]
+        cites: Option<String>,
+        /// A short note
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        #[command(flatten)]
+        records: Records,
+    },
+    /// Show the Boomerang Rate: how much accepted work came back
+    ///
+    /// Of the latest accepted verdicts that are fully observed (they have an
+    /// outcome, or were accepted at least the window ago), the share with a
+    /// boomerang.
+    Rate {
+        /// How many fully observed accepts to count
+        #[arg(long, value_name = "N", default_value_t = 50)]
+        last: u32,
+        /// How long accepted work is watched, in days
+        #[arg(long, value_name = "DAYS", default_value_t = 7)]
+        window_days: u32,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        records: Records,
+    },
     /// Print the agent skill: how an agent uses oss-verdict
     ///
     /// The copy that matches this binary. Put it where your agent reads skills,
@@ -158,9 +196,25 @@ enum TraceFormat {
     Json,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Label {
+    Boomerang,
+    Clean,
+}
+
 /// Where the records are, for commands that judge no files.
 #[derive(clap::Args)]
 struct Records {
+    /// The organization
+    #[arg(
+        long,
+        env = "OSS_VERDICT_TENANT",
+        hide_env_values = true,
+        default_value = "local",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    tenant: String,
     /// Where records are kept: postgres://…, sqlite://PATH or memory.
     /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
     #[arg(
@@ -402,6 +456,64 @@ async fn run(command: Command) -> Result<i32> {
                 TraceFormat::Markdown => render::thread_summary(&summary),
             };
             emit(text.as_bytes(), "the traces")?;
+            Ok(0)
+        }
+        Command::Outcome {
+            verdict,
+            label,
+            cites,
+            note,
+            records,
+        } => {
+            let api = Place::choose(records.store, records.server)?
+                .connect()
+                .await?;
+            let body = oss_verdict_server::outcomes::RecordOutcome {
+                tenant: records.tenant,
+                verdict_id: verdict,
+                label: match label {
+                    Label::Boomerang => oss_verdict_store::OutcomeLabel::Boomerang,
+                    Label::Clean => oss_verdict_store::OutcomeLabel::Clean,
+                },
+                cites,
+                note,
+                principal_issuer: "local".into(),
+                principal_subject: "oss-verdict-cli".into(),
+            };
+            let written = api
+                .post("/v1/outcomes", &body, "recording the outcome")
+                .await;
+            api.close().await;
+            match written? {
+                oss_verdict_cli::api::Written::Done(_) => {
+                    println!("verdict {verdict}: {} recorded", body.label.as_str());
+                    Ok(0)
+                }
+                oss_verdict_cli::api::Written::Conflict(m) => Err(Error::Usage(m)),
+            }
+        }
+        Command::Rate {
+            last,
+            window_days,
+            json,
+            records,
+        } => {
+            let api = Place::choose(records.store, records.server)?
+                .connect()
+                .await?;
+            let path = format!(
+                "/v1/metrics/boomerang-rate?tenant={}&last={last}&window_days={window_days}",
+                oss_verdict_cli::api::segment(&records.tenant)
+            );
+            let got = api.get(&path, "reading the Boomerang Rate").await;
+            api.close().await;
+            let r = got?.ok_or_else(|| Error::Usage("the service has no Boomerang Rate".into()))?;
+            let text = if json {
+                format!("{r:#}\n")
+            } else {
+                render::boomerang_rate(&r)
+            };
+            emit(text.as_bytes(), "the Boomerang Rate")?;
             Ok(0)
         }
         Command::Skill => {

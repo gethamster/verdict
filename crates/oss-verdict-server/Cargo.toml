@@ -7,6 +7,7 @@ publish.workspace = true
 license-file.workspace = true
 
 [dependencies]
+chrono.workspace = true
 oss-verdict-schema.workspace = true
 oss-verdict-store.workspace = true
 axum.workspace = true

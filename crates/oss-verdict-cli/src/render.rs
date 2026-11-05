@@ -190,3 +190,31 @@ pub fn thread_summary(s: &Value) -> String {
     }
     out
 }
+
+/// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.
+pub fn boomerang_rate(r: &Value) -> String {
+    let n = |k: &str| r[k].as_i64().unwrap_or(0);
+    let rate = match r["rate"].as_f64() {
+        Some(f) => format!("{:.1}%", f * 100.0),
+        None => "none yet".into(),
+    };
+    let mut out = format!(
+        "## Boomerang Rate: {rate}\n\n| | |\n|---|---|\n\
+         | Came back | {} of {} fully observed accepts |\n\
+         | Still being observed | {} |\n\
+         | Counting | the latest {}, watched for {} days |\n",
+        n("boomerangs"),
+        n("observed"),
+        n("pending"),
+        n("last"),
+        n("window_days"),
+    );
+    if let Some(ids) = r["boomerang_verdict_ids"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let ids: Vec<String> = ids.iter().map(|v| format!("#{v}")).collect();
+        out += &format!("| Verdicts that came back | {} |\n", ids.join(", "));
+    }
+    out
+}
