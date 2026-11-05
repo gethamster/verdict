@@ -29,7 +29,7 @@ States are never averaged, and optional obligations never block. These rules are
 
 **When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
 
-**If your spans reach a service that reads traces**, record your runs to that service and pass your trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): your spans' `verdict.thread.id`, else their `gen_ai.conversation.id` (in Claude Code, `$CLAUDE_CODE_SESSION_ID`). A correction your traces later mark as after acceptance then counts against that verdict on its own.
+**If your spans reach a service that reads traces**, record your runs to that service and pass your trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): your spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. A correction your traces later mark as after acceptance then counts against that verdict on its own.
 
 **A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
