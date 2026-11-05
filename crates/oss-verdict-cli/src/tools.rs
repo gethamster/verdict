@@ -2,12 +2,14 @@
 //!
 //! sh and git, which decide what the files are and how a check ended, are
 //! found only in PATH directories that are absolute and lie outside the
-//! judged root: the top of the git work tree holding the files (the nearest
-//! ancestor with `.git`), else the project directory. A directory or program
-//! is inside when its path as written or its real path (links resolved) is
-//! under the root, so neither a link into the files nor a link from inside
-//! them to elsewhere counts as outside. git runs with a PATH of only the
-//! directories outside, so the files cannot supply a program it runs either.
+//! judged root: the outermost ancestor of the files with a `.git` entry (so
+//! a stray `.git` inside a work tree cannot move it in), else the project
+//! directory. A directory or program is inside when its path as written or
+//! its real path (links resolved) is under the root, so neither a link into
+//! the files nor a link from inside them to elsewhere counts as outside. git
+//! runs with a PATH of only the directories outside, so a program it looks
+//! up by name (a filter driver from your git config, say) is not one of the
+//! files.
 //!
 //! A check's own commands are the project's business: its PATH keeps every
 //! absolute directory, in order, so an activated `.venv` still works, and
@@ -20,8 +22,9 @@ use std::path::{Path, PathBuf};
 
 /// The PATH directories, seen from one set of judged files.
 pub struct Tools {
-    /// The judged root as written and with links resolved.
+    /// The judged root as written (absolute, links kept).
     root: PathBuf,
+    /// The judged root with links resolved.
     real_root: PathBuf,
     /// Every absolute directory on PATH, in order.
     dirs: Vec<PathBuf>,
@@ -33,21 +36,17 @@ impl Tools {
     /// For the files at `dir`. Fails if their root cannot be resolved, since
     /// then nothing could be told to be outside it.
     pub fn for_files(dir: &Path) -> Result<Self> {
-        let unresolved = || {
+        let unresolved = |e: std::io::Error| {
             Error::Local(format!(
-                "cannot resolve {} to tell the programs outside it apart",
+                "cannot resolve {} to tell the programs outside it apart: {e}",
                 dir.display()
             ))
         };
-        let written = std::path::absolute(dir).map_err(|_| unresolved())?;
-        let real = absolute(dir).ok_or_else(unresolved)?;
+        let written = std::path::absolute(dir).map_err(unresolved)?;
+        let real = absolute(dir).map_err(unresolved)?;
         let is_top = |d: &&Path| d.join(".git").symlink_metadata().is_ok();
-        let real_root = real.ancestors().find(is_top).unwrap_or(&real).to_owned();
-        let root = written
-            .ancestors()
-            .find(is_top)
-            .unwrap_or(&written)
-            .to_owned();
+        let outermost = |p: &Path| p.ancestors().filter(is_top).last().unwrap_or(p).to_owned();
+        let (root, real_root) = (outermost(&written), outermost(&real));
         let unset = if cfg!(unix) { "/usr/bin:/bin" } else { "" };
         let path = std::env::var_os("PATH").unwrap_or_else(|| unset.into());
         let (dirs, relative): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -98,9 +97,11 @@ impl Tools {
     /// the files, if any, named relative to the judged root.
     pub fn limitation(&self) -> Option<String> {
         let mut inside: Vec<String> = Vec::new();
-        for rel in self.dirs.iter().filter_map(|d| self.inside(d)) {
-            if !inside.contains(&rel) {
-                inside.push(rel);
+        for d in self.dirs.iter().filter(|d| !self.outside(d)) {
+            // Relative to the root, or as written when only a link leads in.
+            let name = self.inside(d).unwrap_or_else(|| d.display().to_string());
+            if !inside.contains(&name) {
+                inside.push(name);
             }
         }
         (!inside.is_empty()).then(|| {
@@ -119,17 +120,73 @@ impl Tools {
             .filter(|p| p.is_file() && self.outside(p))
     }
 
-    /// Whether `p` is outside the judged root, both as written and with
-    /// links resolved.
+    /// `exe` in the directories inside the files: never used, but worth
+    /// naming when it is the only one.
+    pub fn find_inside<'a>(&'a self, exe: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+        self.dirs
+            .iter()
+            .filter(|d| !self.outside(d))
+            .map(move |d| d.join(exe))
+            .filter(|p| p.is_file())
+    }
+
+    /// Whether `p` is outside the judged root: as written, and at every step
+    /// of following it, link by link (see [`Tools::passes_through`]).
     pub fn outside(&self, p: &Path) -> bool {
-        self.inside(p).is_none()
+        self.inside(p).is_none() && !self.passes_through(p)
+    }
+
+    /// Whether following `p` component by component, resolving each link as
+    /// it comes, ever reaches a path inside the judged root: through an alias
+    /// of the root, a link inside the files, or a link into them. A path that
+    /// cannot be followed counts as inside.
+    fn passes_through(&self, p: &Path) -> bool {
+        use std::path::Component;
+        let Ok(start) = std::path::absolute(p) else {
+            return true;
+        };
+        let under = |p: &Path| p.starts_with(&self.root) || p.starts_with(&self.real_root);
+        let mut pending: Vec<PathBuf> = start
+            .components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect();
+        let mut at = PathBuf::new();
+        let mut links = 0;
+        while let Some(next) = pending.pop() {
+            match next.components().next() {
+                Some(Component::ParentDir) => {
+                    at.pop();
+                    continue;
+                }
+                Some(Component::CurDir) => continue,
+                _ => at.push(&next),
+            }
+            if under(&at) {
+                return true;
+            }
+            if let Ok(target) = std::fs::read_link(&at) {
+                links += 1;
+                if links > 40 {
+                    return true;
+                }
+                at.pop();
+                pending.extend(
+                    target
+                        .components()
+                        .rev()
+                        .map(|c| PathBuf::from(c.as_os_str())),
+                );
+            }
+        }
+        under(&at)
     }
 
     /// `p` relative to the judged root (`.` for the root itself), if it is
     /// inside as written or with links resolved.
     fn inside(&self, p: &Path) -> Option<String> {
         let written = std::path::absolute(p).ok();
-        let real = absolute(p);
+        let real = absolute(p).ok();
         let rel = [
             (written.as_deref(), &self.root),
             (written.as_deref(), &self.real_root),
@@ -144,17 +201,18 @@ impl Tools {
 }
 
 /// `path` made absolute, resolving links in the part of it that exists.
-pub(crate) fn absolute(path: &Path) -> Option<PathBuf> {
-    let full = std::env::current_dir().ok()?.join(path);
+pub(crate) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let full = std::env::current_dir()?.join(path);
     let mut existing = full.as_path();
     let mut rest = Vec::new();
+    let unnamed = || std::io::Error::other("no part of it exists");
     while !existing.exists() {
-        rest.push(existing.file_name()?);
-        existing = existing.parent()?;
+        rest.push(existing.file_name().ok_or_else(unnamed)?);
+        existing = existing.parent().ok_or_else(unnamed)?;
     }
-    let mut out = existing.canonicalize().ok()?;
+    let mut out = existing.canonicalize()?;
     out.extend(rest.into_iter().rev());
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(test)]

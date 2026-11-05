@@ -38,7 +38,7 @@ pub fn temp(tag: &str) -> Dir {
 
 /// Variables that would point git at a repository other than the one it
 /// finds itself, or add config from outside the test.
-const GIT_STEERING: [&str; 8] = [
+const GIT_STEERING: [&str; 13] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -47,6 +47,11 @@ const GIT_STEERING: [&str; 8] = [
     "GIT_COMMON_DIR",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_ATTR_SOURCE",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
 ];
 
 /// The temp root, as written and resolved, where git stops looking for an
@@ -66,6 +71,9 @@ pub fn isolate() {
             std::env::remove_var(var);
         }
         std::env::set_var("GIT_CEILING_DIRECTORIES", ceiling());
+        // No config from this machine: only what a test sets.
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
     });
 }
 
@@ -192,6 +200,7 @@ pub fn bin() -> tokio::process::Command {
         "OSS_VERDICT_TENANT",
         "OSS_VERDICT_TRACE_THREAD",
         "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
     ]
     .into_iter()
     .chain(GIT_STEERING)

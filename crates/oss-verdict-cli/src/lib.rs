@@ -91,6 +91,7 @@ pub fn exit_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
         check::stop_all();
+        artifact::stop_all();
         std::process::exit(EXIT_ERROR);
     }));
 }

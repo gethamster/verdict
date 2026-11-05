@@ -319,7 +319,10 @@ fn classify(
         Ended::Code(c @ (126 | 127)) => could_not_run(format!(
             "command not found or not executable{} (exit {c}){}",
             if c == 127 { ALSO_127 } else { "" },
-            dropped.map(|d| format!("; {d}")).unwrap_or_default()
+            dropped
+                .filter(|_| c == 127)
+                .map(|d| format!("; {d}"))
+                .unwrap_or_default()
         )),
         Ended::Code(c) => match c.checked_sub(128).and_then(stopped_from_outside) {
             Some(name) => could_not_run(format!("stopped by {name} (exit {c})")),

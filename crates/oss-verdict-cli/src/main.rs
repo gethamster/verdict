@@ -325,7 +325,7 @@ impl At {
     /// Open the records for `p`, refusing a store among the judged files.
     async fn connect(&self, p: &Project) -> Result<oss_verdict_cli::api::Api> {
         let place = self.place()?;
-        place.check_outside(&artifact::root(&p.dir))?;
+        place.check_outside(&artifact::root(&p.dir)?)?;
         place.connect().await
     }
 }
@@ -347,6 +347,7 @@ async fn main() {
         r = run(cli.command) => r,
         name = stop_signal() => {
             check::stop_all();
+            artifact::stop_all();
             Err(Error::Local(format!("interrupted by {name}")))
         }
     };

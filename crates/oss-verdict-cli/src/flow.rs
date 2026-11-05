@@ -176,6 +176,15 @@ async fn digest(p: &Project, source: Source) -> Result<Artifact> {
         .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
 }
 
+/// What the checks changed in the files `artifact` was digested from, read
+/// off the async runtime too.
+async fn changed_since(p: &Project, artifact: &Artifact) -> Result<Vec<artifact::Change>> {
+    let (dir, before) = (p.dir.clone(), artifact.clone());
+    tokio::task::spawn_blocking(move || artifact::changed_since(&before, &dir))
+        .await
+        .map_err(|e| Error::Local(format!("comparing the files after the checks: {e}")))?
+}
+
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let (contract, contract_raw) = frozen(api, p, opts).await?;
     let artifact = digest(p, opts.source).await?;
@@ -207,7 +216,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     // One view of PATH for the whole run: the sh, the checks' PATH and the
     // limitation naming the folders inside the files all come from it.
     let tools = Tools::for_files(&p.dir)?;
-    let path_limitation = tools.limitation();
+    let path_limitations = [tools.limitation(), tools.dropped()];
     let sh = check::sh(&tools)?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
@@ -240,9 +249,8 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             list.join(", ")
         )));
     }
-    let after = digest(p, opts.source).await?;
-    if after.digest() != artifact.digest() {
-        let changes = artifact::changed(&artifact, &after);
+    let changes = changed_since(p, &artifact).await?;
+    if !changes.is_empty() {
         let list: Vec<String> = changes.iter().map(ToString::to_string).collect();
         let fix = if changes.iter().all(|c| c.how == artifact::How::Created) {
             "Commit the new files if they belong to the project (a lock file usually does), \
@@ -327,9 +335,9 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         principal_issuer: ISSUER.into(),
         principal_subject: RUNNER.into(),
         limitations: artifact
-            .limitation()
+            .limitations()
             .into_iter()
-            .chain(path_limitation)
+            .chain(path_limitations.into_iter().flatten())
             .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run
