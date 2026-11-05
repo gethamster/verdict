@@ -156,8 +156,7 @@ const POLL_DEADLINE: Duration = Duration::from_secs(300);
 async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStore>, health: Feed) {
     tracing::info!(clickhouse = %t.at, "reading traces");
     let mut feed = TraceFeed::new(oss_verdict_server::traces::SOURCE, t.overlap_nanos, 1000);
-    // Link once at start, then whenever new events arrive.
-    let mut link = true;
+    let mut linker = oss_verdict_server::outcomes::Linker::default();
     loop {
         let polled = tokio::time::timeout(
             POLL_DEADLINE,
@@ -191,7 +190,6 @@ async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStor
                         "trace span passed: it cannot be stored"
                     );
                 }
-                link |= s.events_inserted > 0;
                 let mut h = health.lock().expect("lock");
                 h.last_ok_unix = Some(now_nanos() / 1_000_000_000);
                 h.last_error = None;
@@ -210,17 +208,36 @@ async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStor
                 h.consecutive_failures += 1;
             }
         }
-        if link {
-            match oss_verdict_server::outcomes::link_corrections(store.as_ref(), facts.as_ref())
+        // Every pass reads only the corrections stored since the last one.
+        let linked =
+            tokio::time::timeout(POLL_DEADLINE, linker.pass(store.as_ref(), facts.as_ref()))
                 .await
-            {
-                Ok(0) => link = false,
-                Ok(n) => {
-                    tracing::info!(boomerangs = n, "corrections after acceptance recorded");
-                    link = false;
-                }
-                Err(e) => tracing::warn!("linking corrections, retrying: {e}"),
-            }
+                .unwrap_or_else(|_| {
+                    Err((
+                        Default::default(),
+                        StoreError::Unavailable("linking took over 5 minutes".into()),
+                    ))
+                });
+        let (report, failed) = match linked {
+            Ok(r) => (r, None),
+            Err((r, e)) => (r, Some(e)),
+        };
+        if report.recorded > 0 {
+            tracing::info!(
+                boomerangs = report.recorded,
+                "corrections after acceptance recorded"
+            );
+        }
+        for u in &report.unlinked {
+            tracing::warn!(
+                event_id = %u.event_id,
+                thread = %u.thread_id,
+                reason = %u.reason,
+                "correction after acceptance not linked"
+            );
+        }
+        if let Some(e) = failed {
+            tracing::warn!("linking corrections, retrying: {e}");
         }
         tokio::time::sleep(t.poll).await;
     }

@@ -1230,9 +1230,33 @@ async fn outcomes_feed_the_boomerang_rate() {
     }
     assert_eq!(cli(&at(&["freeze"], &store), Some(&dir)).await.code, 0);
     assert_eq!(
-        cli(&at(&["run", "--quiet"], &store), Some(&dir)).await.code,
+        cli(
+            &at(&["run", "--quiet", "--trace-thread", "conv-cli"], &store),
+            Some(&dir)
+        )
+        .await
+        .code,
         0
     );
+    // The run's attempt names the agent's trace thread, so a correction in
+    // that thread finds this verdict.
+    let kept = oss_verdict_store::StoreUrl::parse(&store)
+        .unwrap()
+        .open(false)
+        .await
+        .unwrap();
+    let soon = || serde_json::from_value(Value::from("2999-01-01T00:00:00Z")).unwrap();
+    let found = kept
+        .accepts_from_trace_thread("conv-cli", soon(), 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(kept
+        .accepts_from_trace_thread("main", soon(), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    kept.close().await;
 
     let r = cli(
         &at(&["outcome", "1", "boomerang", "--cites", "D-7"], &store),
@@ -1240,11 +1264,29 @@ async fn outcomes_feed_the_boomerang_rate() {
     )
     .await;
     assert_eq!(r.code, 0, "{}", r.stderr);
-    let r = cli(&at(&["rate", "--json"], &store), None).await;
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let rate: Value = serde_json::from_str(&r.stdout).unwrap();
+    let rate = |extra: &'static [&'static str]| {
+        let mut args = vec!["rate", "--json"];
+        args.extend_from_slice(extra);
+        let args = at(&args, &store);
+        async move {
+            let r = cli(&args, None).await;
+            assert_eq!(r.code, 0, "{}", r.stderr);
+            serde_json::from_str::<Value>(&r.stdout).unwrap()
+        }
+    };
+    // Still inside its window: not counted yet, but it already came back.
+    let r = rate(&[]).await;
     assert_eq!(
-        (rate["observed"].as_i64(), rate["boomerangs"].as_i64()),
+        (
+            r["observed"].as_i64(),
+            r["pending"].as_i64(),
+            r["came_back"].as_i64()
+        ),
+        (Some(0), Some(1), Some(1))
+    );
+    let r = rate(&["--window-days", "0"]).await;
+    assert_eq!(
+        (r["observed"].as_i64(), r["boomerangs"].as_i64()),
         (Some(1), Some(1))
     );
 

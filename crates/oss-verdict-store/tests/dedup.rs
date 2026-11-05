@@ -251,8 +251,9 @@ impl<S: FactStore> FactStore for Refusing<'_, S> {
     }
     async fn corrections_after_acceptance(
         &self,
+        since: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Vec<oss_verdict_store::TraceCorrection>, StoreError> {
-        self.inner.corrections_after_acceptance().await
+        self.inner.corrections_after_acceptance(since).await
     }
 }
 
@@ -561,16 +562,53 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
         }
         e
     };
-    span.events = vec![
+    let mut cited = event("c4", Some("true"));
+    cited.attributes.insert("cites".into(), "D-9".into());
+    cited.time_unix_nano = 7;
+    let events = vec![
         event("c1", Some("true")),
         event("c2", Some("false")),
         event("c3", None),
+        cited,
     ];
-    ingest(s, &[span]).await.unwrap();
+    let orphan = event("c5", Some("true"));
+    span.events = events;
+    // A correction on a span with no thread is never returned, and does not
+    // stop the others from being read.
+    let mut threadless = span.clone();
+    threadless.span_id = "no-thread".into();
+    threadless.attributes.remove("supabuild.thread.id");
+    threadless.attributes.remove("gen_ai.conversation.id");
+    threadless.events = vec![orphan];
+    for e in &mut threadless.events {
+        e.span_id = "no-thread".into();
+    }
+    ingest(s, &[span, threadless]).await.unwrap();
     let r = s.thread_summary("corr").await.unwrap();
-    assert_eq!(r.events.get("supabuild.correction"), Some(&3));
-    assert_eq!(r.corrections_after_acceptance, 1);
-    assert_eq!(s.corrections_after_acceptance().await.unwrap().len(), 1);
+    assert_eq!(r.events.get("supabuild.correction"), Some(&4));
+    assert_eq!(r.corrections_after_acceptance, 2);
+    let all = s.corrections_after_acceptance(None).await.unwrap();
+    let mut got: Vec<_> = all
+        .iter()
+        .map(|c| (c.thread_id.as_str(), c.cites.as_deref(), c.time_unix_nano))
+        .collect();
+    got.sort();
+    let first = span_time(&all, None);
+    assert_eq!(got, [("corr", None, first), ("corr", Some("D-9"), 7)]);
+    // A pass that starts where this correction was stored still sees it.
+    let again = s
+        .corrections_after_acceptance(Some(all[0].seen_at))
+        .await
+        .unwrap();
+    assert_eq!(again, all);
+}
+
+/// The time of the correction citing `cites`.
+fn span_time(all: &[oss_verdict_store::TraceCorrection], cites: Option<&str>) -> i64 {
+    all.iter()
+        .find(|c| c.cites.as_deref() == cites)
+        .map(|c| c.time_unix_nano)
+        .unwrap()
 }
 
 async fn supabuild_thread_wins_over_conversation(s: &impl FactStore) {

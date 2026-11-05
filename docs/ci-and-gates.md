@@ -60,12 +60,15 @@ jobs:
 Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to Walgit or a bare repository), read the verdict for that exact commit:
 
 ```sh
-# The contract must be the protected branch's; a change to it is reviewed and frozen on its own.
+# BASE is the protected branch's current commit. The contract must be the one on
+# that branch: a change to it is reviewed and frozen on its own (see below).
 git -C REPO diff --quiet "$BASE" "$COMMIT" -- .oss-verdict/contract.toml || exit 3
 oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_SERVER set
 # Promote only on exit 0.
 ```
 
+- A change to the contract fails this check by design. Freeze the new version, then merge that change through review without this gate; the next commit is judged under it.
+- For a project in a subdirectory, use its path (`sub/.oss-verdict/contract.toml`) and pass `--contract sub/.oss-verdict/contract.toml REPO`.
 - `REPO` is a work tree or a bare repository. Nothing is checked out: the commit's files are fingerprinted from git, and its contract is read from the commit.
 - `show` runs no checks. It reads the verdict that CI recorded for those files in that environment.
 - Exit 2 means no accept or reject for that commit in that environment: CI has not run on it, its contract version was never frozen, or the verdict needs more evidence.

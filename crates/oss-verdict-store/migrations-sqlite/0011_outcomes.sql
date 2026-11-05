@@ -13,7 +13,7 @@ CREATE TABLE outcomes (
     principal_subject TEXT    NOT NULL,
     recorded_at       TEXT    NOT NULL,
     CONSTRAINT outcomes_trace_needs_event CHECK ((source = 'trace') = (trace_event_id IS NOT NULL)),
-    CONSTRAINT outcomes_event_once UNIQUE (tenant_id, trace_event_id),
+    CONSTRAINT outcomes_event_once UNIQUE (trace_event_id),
     FOREIGN KEY (tenant_id, verdict_id) REFERENCES verdicts (tenant_id, id)
 );
 

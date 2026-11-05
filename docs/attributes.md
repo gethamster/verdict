@@ -33,11 +33,13 @@ GenAI semantic conventions, version pinned in `oss-verdict-schema`:
 
 | Attribute | Type |
 |---|---|
-| `supabuild.contract.id` | string |
+| `supabuild.contract.id` (or `contract.id`) | string |
 | `check.id` | string |
 | `verdict` | `pass`, `fail`, `error` or `skip` |
 | `confidence` | double from 0 to 1 |
 
 ## Events
 
-`supabuild.interruption`, `supabuild.acceptance`, `supabuild.correction`, `supabuild.contract.frozen` and `supabuild.shim_config.applied`, sent as span events. Their attributes are listed in `attrs.rs`. The unprefixed names (`check.id`, `verdict`, `episode.id` and others) may gain a `supabuild.` prefix.
+`supabuild.interruption`, `supabuild.acceptance`, `supabuild.correction`, `supabuild.contract.frozen` and `supabuild.shim_config.applied`, sent as span events. Their attributes are listed in `attrs.rs`.
+
+A `supabuild.correction` with `post_acceptance` set to boolean `true` (any other value means no) becomes a [boomerang](how-it-works.md#outcomes-and-the-boomerang-rate) on the accepted work its thread produced, citing its optional `cites`. The unprefixed names (`check.id`, `verdict`, `episode.id` and others) may gain a `supabuild.` prefix.

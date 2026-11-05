@@ -65,11 +65,22 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 Accepted work can come back later as a revert, a reopened ticket or a follow-up fix: a **boomerang**. An outcome records what happened to one accepted verdict:
 
 - `boomerang`: it had to be corrected. `clean`: it was looked at later and held.
-- A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. Only accepted verdicts have outcomes.
-- A trace records one by itself: a `supabuild.correction` event marked `post_acceptance` becomes a boomerang on the latest accepted verdict whose contract's `thread` is the trace's thread, issued at or before the event. Each event records once. This needs the service to [read traces](#traces).
-- Outcomes are insert-only and keep who recorded them and what they cite.
+- A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. VERDICT is the number in the Verdict row (`1` for `#1`). Only accepted verdicts have outcomes; the stores refuse any other.
+- Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`; traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
+- A trace records one by itself, when the service [reads traces](#traces) on Postgres:
+  - The event is a `supabuild.correction` with `post_acceptance` set to boolean `true`, in a span with a thread (`supabuild.thread.id`, else `gen_ai.conversation.id`).
+  - It becomes a boomerang on the latest accepted verdict, issued before the event, for files that an attempt recorded on that thread gave evidence for. A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`). A contract's own `thread` is not a trace thread.
+  - A thread that matches accepted work in more than one organization links nothing, and a correction with no match links nothing. Each such correction is logged once with the reason.
+  - Each event records at most once, in any organization.
 
-The **Boomerang Rate** is the share of accepted work that came back. Accepted work is *fully observed* once it has an outcome or was accepted at least the window ago (default 7 days). The rate counts the latest fully observed accepts (default 50): those with at least one boomerang, divided by all of them. Accepts still inside the window with no outcome are reported as pending, not counted. With nothing fully observed yet, there is no rate rather than 0%. Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
+The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract, however many environments accepted it, and it came back if any of those verdicts has a boomerang.
+
+- Work is *fully observed* once its first accept is older than the window (default 7 days), whatever was recorded before then. Counting work early because it already came back would make the rate read high.
+- The rate counts the latest fully observed work (default 50): the pieces with a boomerang, divided by all of them.
+- Work still inside its window is reported as pending, with how much of it already came back. With nothing fully observed yet, there is no rate rather than 0%.
+- Where the service does not link trace corrections, the rate says so: only outcomes recorded by hand count there.
+
+Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
 
 ## Compared with trace and eval tools
 

@@ -3,11 +3,12 @@
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
+use oss_verdict_server::outcomes::Linker;
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otlp::parse_traces;
 use oss_verdict_store::{
-    ContractKey, FactStore, MemFactStore, MemStore, NewContract, NewVerdict, Store, StoredVerdict,
-    VerdictObligationRow,
+    ContractKey, MemFactStore, MemStore, NewArtifact, NewAttempt, NewContract, NewEvidence,
+    NewVerdict, Store, StoredVerdict, VerdictObligationRow,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -36,18 +37,19 @@ async fn post(app: &axum::Router, key: &str, body: Value) -> (u16, Value) {
     call(app, req).await
 }
 
-/// A verdict on contract `project/thread v1` in organization `org`.
+/// A verdict on contract `p/main v1` in organization `org`, for the files
+/// `digest`.
 async fn verdict(
-    s: &MemStore,
+    s: &dyn Store,
     org: &str,
-    thread: &str,
+    digest: &str,
     env: &str,
     decision: &str,
 ) -> StoredVerdict {
     let key = ContractKey {
         tenant: org.into(),
         project: "p".into(),
-        thread: thread.into(),
+        thread: "main".into(),
         version: 1,
     };
     let contract = match s.get_contract(&key).await.unwrap() {
@@ -55,7 +57,7 @@ async fn verdict(
         None => s
             .insert_contract(NewContract {
                 key,
-                digest: format!("sha256:{org}{thread}"),
+                digest: format!("sha256:{org}"),
                 author_model: "m".into(),
                 checks: json!([]),
                 decision_refs: vec![],
@@ -67,7 +69,7 @@ async fn verdict(
     s.insert_verdict(NewVerdict {
         contract_id: contract.id,
         contract_version: 1,
-        artifact_digest: "sha256:a".into(),
+        artifact_digest: digest.into(),
         environment_id: env.into(),
         evaluator_version: "e1".into(),
         decision: decision.into(),
@@ -89,6 +91,64 @@ async fn verdict(
     .unwrap()
 }
 
+/// An attempt recorded on trace thread `thread` that gave evidence for `v`'s
+/// files, as `oss-verdict run --trace-thread` records it.
+async fn attempt_on(s: &dyn Store, v: &StoredVerdict, thread: &str) {
+    let org = v.verdict.tenant_id.clone();
+    let id = format!("at-{thread}-{}", v.id);
+    s.insert_attempt(NewAttempt {
+        id: id.clone(),
+        thread_id: thread.into(),
+        contract_id: v.verdict.contract_id,
+        tenant_id: org.clone(),
+        project_id: "p".into(),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+        model_provider: None,
+        model_version: None,
+        generation_settings: None,
+        toolset_version: None,
+        shim_policy_version: None,
+        active_shims: vec![],
+        environment_id: Some(v.verdict.environment_id.clone()),
+        input_artifact_digest: Some(v.verdict.artifact_digest.clone()),
+        budget: None,
+    })
+    .await
+    .unwrap();
+    s.attach_evidence(
+        NewArtifact {
+            artifact_digest: v.verdict.artifact_digest.clone(),
+            kind: "git_tree".into(),
+            reference: None,
+            thread_id: thread.into(),
+            tenant_id: org.clone(),
+            principal_issuer: "i".into(),
+            principal_subject: "s".into(),
+        },
+        NewEvidence {
+            contract_id: v.verdict.contract_id,
+            obligation_id: "o".into(),
+            attempt_id: id,
+            artifact_digest: v.verdict.artifact_digest.clone(),
+            environment_id: Some(v.verdict.environment_id.clone()),
+            procedure_id: Some("c".into()),
+            procedure_version: Some("1".into()),
+            producer_identity: Some("runner".into()),
+            tenant_id: org,
+            principal_issuer: "i".into(),
+            principal_subject: "s".into(),
+            check_run_id: None,
+            observation: json!({"result": "pass"}),
+            limitations: vec![],
+            collection_status: "complete".into(),
+            artifact_match: true,
+        },
+    )
+    .await
+    .unwrap();
+}
+
 fn label(org: &str, verdict_id: i64, label: &str) -> Value {
     json!({"tenant": org, "verdict_id": verdict_id, "label": label, "cites": "D-1",
            "principal_issuer": "i", "principal_subject": "s"})
@@ -97,12 +157,14 @@ fn label(org: &str, verdict_id: i64, label: &str) -> Value {
 #[tokio::test]
 async fn people_label_accepted_work_and_the_rate_counts_it() {
     let s = Arc::new(MemStore::new());
-    let a = verdict(&s, "org", "t", "a", "accept").await;
-    let b = verdict(&s, "org", "t", "b", "accept").await;
-    let r = verdict(&s, "org", "t", "c", "reject").await;
+    let a = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    // The same files accepted on another machine: the same piece of work.
+    let a_mac = verdict(s.as_ref(), "org", "sha256:a", "mac", "accept").await;
+    let b = verdict(s.as_ref(), "org", "sha256:b", "linux", "accept").await;
+    let r = verdict(s.as_ref(), "org", "sha256:c", "linux", "reject").await;
     let app = oss_verdict_server::app(s.clone());
 
-    let (code, body) = post(&app, "k1", label("org", a.id, "boomerang")).await;
+    let (code, body) = post(&app, "k1", label("org", a_mac.id, "boomerang")).await;
     assert_eq!(code, 202, "{body}");
     assert_eq!(
         (body["label"].as_str(), body["source"].as_str()),
@@ -125,23 +187,69 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
         );
     }
 
-    let (code, listed) = get(&app, &format!("/v1/outcomes?tenant=org&verdict={}", a.id)).await;
+    let (code, listed) = get(
+        &app,
+        &format!("/v1/outcomes?tenant=org&verdict={}", a_mac.id),
+    )
+    .await;
     assert_eq!(code, 200);
     assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (code, _) = get(&app, "/v1/outcomes?tenant=org&verdict=999").await;
+    assert_eq!(code, 404, "a verdict the organization does not have");
 
-    // Both accepts are labelled, so both are fully observed: one of two came back.
+    // Inside the window nothing counts yet, though one piece already came back.
     let (code, rate) = get(&app, "/v1/metrics/boomerang-rate?tenant=org").await;
     assert_eq!(code, 200, "{rate}");
     assert_eq!(
+        (
+            rate["observed"].as_i64(),
+            rate["pending"].as_i64(),
+            rate["came_back"].as_i64()
+        ),
+        (Some(0), Some(2), Some(1))
+    );
+    assert_eq!(rate["rate"], Value::Null);
+    assert_eq!(
+        rate["traces_linked"],
+        json!(false),
+        "this service reads no traces"
+    );
+
+    // Once the window has passed: two pieces of work, one came back. The two
+    // machines' accepts of the same files count once.
+    let (_, rate) = get(&app, "/v1/metrics/boomerang-rate?tenant=org&window_days=0").await;
+    assert_eq!(
         (rate["observed"].as_i64(), rate["boomerangs"].as_i64()),
-        (Some(2), Some(1))
+        (Some(2), Some(1)),
+        "{rate}"
     );
     assert_eq!(rate["rate"].as_f64(), Some(0.5));
-    assert_eq!(rate["boomerang_verdict_ids"], json!([a.id]));
+    assert_eq!(
+        rate["boomerang_verdict_ids"],
+        json!([a.id]),
+        "the work's first accept"
+    );
     assert_eq!(rate["pending"].as_i64(), Some(0));
+    let (_, rate) = get(
+        &app,
+        "/v1/metrics/boomerang-rate?tenant=org&window_days=0&last=1",
+    )
+    .await;
+    assert_eq!(
+        (
+            rate["observed"].as_i64(),
+            rate["boomerang_verdict_ids"].clone()
+        ),
+        (Some(1), json!([])),
+        "the newest piece of work, which held: {rate}"
+    );
 
     // An organization with no accepts yet has no rate, rather than 0%.
-    let (_, rate) = get(&app, "/v1/metrics/boomerang-rate?tenant=empty").await;
+    let (_, rate) = get(
+        &app,
+        "/v1/metrics/boomerang-rate?tenant=empty&window_days=0",
+    )
+    .await;
     assert_eq!(
         (rate["observed"].as_i64(), rate["rate"].clone()),
         (Some(0), Value::Null)
@@ -151,6 +259,7 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
         "?tenant=org&last=0",
         "?tenant=org&last=x",
         "?tenant=org&window=7",
+        "?tenant=org&window_days=3651",
         "?last=5",
     ] {
         let (code, _) = get(&app, &format!("/v1/metrics/boomerang-rate{bad}")).await;
@@ -158,35 +267,42 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
     }
 }
 
-#[tokio::test]
-async fn a_trace_correction_after_acceptance_is_a_boomerang_once() {
-    let s = Arc::new(MemStore::new());
-    let accepted = verdict(&s, "org", "thr_correction", "a", "accept").await;
-
-    // The correction fixture's thread, with its correction moved to after the
-    // acceptance above.
+/// The correction fixture's spans, with every correction at `at_nanos`.
+fn correction_at(at_nanos: i64) -> Vec<oss_verdict_store::otlp::RawSpan> {
     let p = format!(
         "{}/../../fixtures/thread_correction_day3.json",
         env!("CARGO_MANIFEST_DIR")
     );
     let mut spans =
         parse_traces(&serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()).unwrap();
-    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
     for e in spans.iter_mut().flat_map(|s| s.events.iter_mut()) {
         if e.event_name == "supabuild.correction" {
-            e.time_unix_nano = later;
+            e.time_unix_nano = at_nanos;
         }
     }
-    let facts = MemFactStore::new();
-    ingest(&facts, &spans).await.unwrap();
+    spans
+}
 
-    let link = oss_verdict_server::outcomes::link_corrections;
-    assert_eq!(link(s.as_ref(), &facts as &dyn FactStore).await.unwrap(), 1);
-    assert_eq!(
-        link(s.as_ref(), &facts as &dyn FactStore).await.unwrap(),
-        0,
-        "recorded once"
-    );
+/// The fixture's trace thread.
+const THREAD: &str = "thr_correction";
+
+#[tokio::test]
+async fn a_trace_correction_after_acceptance_is_a_boomerang_once() {
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, THREAD).await;
+    let facts = MemFactStore::new();
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    ingest(&facts, &correction_at(later)).await.unwrap();
+
+    let mut linker = Linker::default();
+    let r = linker.pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (1, 0), "{:?}", r.unlinked);
+    let r = linker.pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 0), "handled once");
+    // A fresh linker (a restarted service) finds it already recorded.
+    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 0));
 
     let outcomes = s.outcomes_for_verdict("org", accepted.id).await.unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -199,18 +315,124 @@ async fn a_trace_correction_after_acceptance_is_a_boomerang_once() {
             Some("D-022")
         )
     );
+}
 
-    // A correction from before anything was accepted on its thread links to nothing.
-    let s2 = Arc::new(MemStore::new());
-    let _ = verdict(&s2, "org", "thr_correction", "a", "accept").await;
+#[tokio::test]
+async fn a_correction_links_nothing_it_cannot_place() {
+    // Before anything was accepted from its thread.
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, THREAD).await;
     let early = MemFactStore::new();
-    let mut spans = spans.clone();
-    for e in spans.iter_mut().flat_map(|s| s.events.iter_mut()) {
-        e.time_unix_nano = 1;
+    ingest(&early, &correction_at(1)).await.unwrap();
+    let r = Linker::default().pass(s.as_ref(), &early).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
+
+    // Accepted work exists, but no attempt on the correction's thread made
+    // it: a contract's own thread is not a trace thread.
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, "main").await;
+    let facts = MemFactStore::new();
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    ingest(&facts, &correction_at(later)).await.unwrap();
+    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
+
+    // The thread matches accepted work in two organizations: neither is guessed.
+    let s = Arc::new(MemStore::new());
+    let ours = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    let theirs = verdict(s.as_ref(), "other", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &ours, THREAD).await;
+    attempt_on(s.as_ref(), &theirs, THREAD).await;
+    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 1), "{:?}", r.unlinked);
+    assert!(
+        r.unlinked[0].reason.contains("2 organizations"),
+        "{:?}",
+        r.unlinked
+    );
+    for (org, v) in [("org", ours.id), ("other", theirs.id)] {
+        assert!(s.outcomes_for_verdict(org, v).await.unwrap().is_empty());
     }
-    ingest(&early, &spans).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_outage_stops_a_pass_and_the_next_one_links() {
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, THREAD).await;
+    let facts = MemFactStore::new();
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    ingest(&facts, &correction_at(later)).await.unwrap();
+
+    let mut linker = Linker::default();
+    s.set_down(true);
+    assert!(linker.pass(s.as_ref(), &facts).await.is_err());
+    s.set_down(false);
+    let r = linker.pass(s.as_ref(), &facts).await.unwrap();
     assert_eq!(
-        link(s2.as_ref(), &early as &dyn FactStore).await.unwrap(),
-        0
+        r.recorded, 1,
+        "the correction was not marked handled by the failed pass"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_links_a_trace_correction_once() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let (s, facts) = oss_verdict_store::StoreUrl::parse(&url)
+        .unwrap()
+        .open_with_facts(true)
+        .await
+        .unwrap();
+    let facts = facts.expect("Postgres keeps trace facts");
+    // Its own organization, thread and trace ids, so runs share a database.
+    let run = format!(
+        "{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let org = format!("org-{run}");
+    let thread = format!("thr-{run}");
+    let accepted = verdict(s.as_ref(), &org, "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, &thread).await;
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    let mut spans = correction_at(later);
+    for sp in &mut spans {
+        sp.trace_id = format!("{run}{}", sp.trace_id);
+        sp.attributes
+            .insert("supabuild.thread.id".into(), thread.clone());
+        for e in &mut sp.events {
+            e.trace_id = sp.trace_id.clone();
+        }
+    }
+    ingest(facts.as_ref(), &spans).await.unwrap();
+
+    let mut linker = Linker::default();
+    let r = linker.pass(s.as_ref(), facts.as_ref()).await.unwrap();
+    assert_eq!(r.recorded, 1, "{:?}", r.unlinked);
+    let r = Linker::default()
+        .pass(s.as_ref(), facts.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 0, "a restarted service records it again: {r:?}");
+    let o = s.outcomes_for_verdict(&org, accepted.id).await.unwrap();
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0].outcome.cites.as_deref(), Some("D-022"));
+    // The rate counts it once its window has passed.
+    let rate = s
+        .observed_accepts(&org, chrono::Utc::now(), 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        rate.accepts,
+        [oss_verdict_store::ObservedAccept {
+            verdict_id: accepted.id,
+            boomerang: true
+        }]
     );
 }

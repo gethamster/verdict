@@ -10,9 +10,10 @@ use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
     NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
     OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredOutcome, StoredVerdict, VerdictObligationRow,
+    StoredEvidence, StoredOutcome, StoredVerdict, TraceAccept, VerdictObligationRow, ACCEPT,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 
 /// Embedded numbered migrations (`migrations/NNNN_*.sql`).
@@ -588,7 +589,11 @@ impl Store for PgStore {
             "INSERT INTO oss_verdict.outcomes
                  (tenant_id, verdict_id, label, source, cites, note, trace_event_id,
                   principal_issuer, principal_subject)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             SELECT $1::text, $2::bigint, $3::text, $4::text, $5::text, $6::text, $7::text,
+                    $8::text, $9::text
+             WHERE EXISTS (SELECT 1 FROM oss_verdict.verdicts
+                           WHERE tenant_id = $1 AND id = $2 AND decision = $10)
+             ON CONFLICT (trace_event_id) DO NOTHING
              RETURNING id, recorded_at",
         )
         .bind(&o.tenant_id)
@@ -600,9 +605,17 @@ impl Store for PgStore {
         .bind(&o.trace_event_id)
         .bind(&o.principal_issuer)
         .bind(&o.principal_subject)
-        .fetch_one(&self.pool)
+        .bind(ACCEPT)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(write_err)?;
+        .map_err(write_err)?
+        .ok_or_else(|| {
+            StoreError::Conflict(
+                "outcome references no accepted verdict in its organization, \
+                 or its trace event is already recorded"
+                    .into(),
+            )
+        })?;
         Ok(StoredOutcome {
             id: r.try_get("id").map_err(decode)?,
             recorded_at: r.try_get("recorded_at").map_err(decode)?,
@@ -652,20 +665,23 @@ impl Store for PgStore {
         observed_before: chrono::DateTime<chrono::Utc>,
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError> {
-        const ACC: &str = "WITH acc AS (
-                 SELECT v.id, v.issued_at,
-                        EXISTS (SELECT 1 FROM oss_verdict.outcomes o
-                                WHERE o.tenant_id = v.tenant_id AND o.verdict_id = v.id) AS labelled,
-                        EXISTS (SELECT 1 FROM oss_verdict.outcomes o
-                                WHERE o.tenant_id = v.tenant_id AND o.verdict_id = v.id
-                                  AND o.label = 'boomerang') AS boomerang
-                 FROM oss_verdict.verdicts v
-                 WHERE v.tenant_id = $1 AND v.decision = 'accept')";
+        // One piece of work per (contract, files): its first accept, and
+        // whether any of its accepts came back.
+        const WORK: &str = "WITH back AS (
+                 SELECT DISTINCT verdict_id FROM oss_verdict.outcomes
+                 WHERE tenant_id = $1 AND label = 'boomerang'),
+             work AS (
+                 SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
+                        bool_or(back.verdict_id IS NOT NULL) AS boomerang
+                 FROM oss_verdict.verdicts v LEFT JOIN back ON back.verdict_id = v.id
+                 WHERE v.tenant_id = $1 AND v.decision = $2
+                 GROUP BY v.contract_id, v.artifact_digest)";
         let accepts = sqlx::query(&format!(
-            "{ACC} SELECT id, boomerang FROM acc WHERE labelled OR issued_at <= $2
-             ORDER BY issued_at DESC, id DESC LIMIT $3"
+            "{WORK} SELECT first_id, boomerang FROM work WHERE first_at <= $3
+             ORDER BY first_at DESC, first_id DESC LIMIT $4"
         ))
         .bind(tenant_id)
+        .bind(ACCEPT)
         .bind(observed_before)
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
@@ -674,41 +690,61 @@ impl Store for PgStore {
         .iter()
         .map(|r| {
             Ok(ObservedAccept {
-                verdict_id: r.try_get("id").map_err(decode)?,
+                verdict_id: r.try_get("first_id").map_err(decode)?,
                 boomerang: r.try_get("boomerang").map_err(decode)?,
             })
         })
         .collect::<Result<_, StoreError>>()?;
-        let pending: i64 = sqlx::query_scalar(&format!(
-            "{ACC} SELECT count(*) FROM acc WHERE NOT labelled AND issued_at > $2"
+        let rest = sqlx::query(&format!(
+            "{WORK} SELECT count(*) AS pending,
+                    count(*) FILTER (WHERE boomerang) AS came_back
+             FROM work WHERE first_at > $3"
         ))
         .bind(tenant_id)
+        .bind(ACCEPT)
         .bind(observed_before)
         .fetch_one(&self.pool)
         .await
         .map_err(unavailable)?;
-        Ok(ObservedAccepts { accepts, pending })
+        Ok(ObservedAccepts {
+            accepts,
+            pending: rest.try_get("pending").map_err(decode)?,
+            came_back: rest.try_get("came_back").map_err(decode)?,
+        })
     }
 
-    async fn latest_accept_on_thread(
+    async fn accepts_from_trace_thread(
         &self,
         thread: &str,
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<StoredVerdict>, StoreError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {VERDICT_COLUMNS}
-             FROM oss_verdict.verdicts v
-             JOIN oss_verdict.eval_contracts c
-               ON c.tenant_id = v.tenant_id AND c.id = v.contract_id
-             WHERE c.thread_id = $1 AND v.decision = 'accept' AND v.issued_at <= $2
-             ORDER BY v.issued_at DESC, v.id DESC LIMIT 1"
-        ))
+        limit: u32,
+    ) -> Result<Vec<TraceAccept>, StoreError> {
+        sqlx::query(
+            "SELECT v.tenant_id, v.id FROM oss_verdict.verdicts v
+             WHERE v.decision = $3 AND v.issued_at <= $2
+               AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
+                   SELECT e.tenant_id, e.contract_id, e.artifact_digest
+                   FROM oss_verdict.attempts a
+                   JOIN oss_verdict.evidence e
+                     ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
+                   WHERE a.thread_id = $1)
+             ORDER BY v.issued_at DESC, v.id DESC LIMIT $4",
+        )
         .bind(thread)
         .bind(at)
+        .bind(ACCEPT)
+        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
-        Ok(self.verdicts_from_rows(rows).await?.pop())
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(TraceAccept {
+                tenant_id: r.try_get("tenant_id").map_err(decode)?,
+                verdict_id: r.try_get("id").map_err(decode)?,
+            })
+        })
+        .collect()
     }
 
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {
@@ -1179,14 +1215,20 @@ impl FactStore for PgFactStore {
         })
     }
 
-    async fn corrections_after_acceptance(&self) -> Result<Vec<TraceCorrection>, StoreError> {
+    async fn corrections_after_acceptance(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TraceCorrection>, StoreError> {
         sqlx::query(
-            "SELECT event_id, thread_id, cites, coalesce(time_unix_nano, 0) AS t
+            "SELECT event_id, thread_id, cites, time_unix_nano AS t, first_seen_at
              FROM oss_verdict.event_facts
-             WHERE event_name = $1 AND post_acceptance AND thread_id IS NOT NULL
-             ORDER BY t, event_id",
+             WHERE event_name = $1 AND post_acceptance
+               AND thread_id IS NOT NULL AND time_unix_nano IS NOT NULL
+               AND ($2::timestamptz IS NULL OR first_seen_at >= $2)
+             ORDER BY first_seen_at, event_id",
         )
         .bind(oss_verdict_schema::attrs::event::CORRECTION)
+        .bind(since)
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?
@@ -1197,6 +1239,7 @@ impl FactStore for PgFactStore {
                 thread_id: r.try_get("thread_id").map_err(decode)?,
                 cites: r.try_get("cites").map_err(decode)?,
                 time_unix_nano: r.try_get("t").map_err(decode)?,
+                seen_at: r.try_get("first_seen_at").map_err(decode)?,
             })
         })
         .collect()

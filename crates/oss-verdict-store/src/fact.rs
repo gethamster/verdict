@@ -10,6 +10,7 @@ use crate::canon::{EventFact, SpanFact};
 use crate::otlp::RawSpan;
 use crate::StoreError;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 /// What happened when a fact was offered to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +75,14 @@ pub trait FactStore: Send + Sync {
     /// What the traces say about one thread.
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
 
-    /// Every `supabuild.correction` event marked `post_acceptance` that has a
-    /// thread, oldest first.
-    async fn corrections_after_acceptance(&self) -> Result<Vec<TraceCorrection>, StoreError>;
+    /// The `supabuild.correction` events marked `post_acceptance` that have a
+    /// thread and a time, in the order they were first stored. With `since`,
+    /// at least those first stored at or after it; a store may return earlier
+    /// ones too, so callers skip what they have handled.
+    async fn corrections_after_acceptance(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TraceCorrection>, StoreError>;
 }
 
 /// Accepted work that a trace says had to be corrected.
@@ -86,6 +92,8 @@ pub struct TraceCorrection {
     pub thread_id: String,
     pub cites: Option<String>,
     pub time_unix_nano: i64,
+    /// When this store first stored the event, by the store's own clock.
+    pub seen_at: DateTime<Utc>,
 }
 
 /// What the traces say about one thread (`supabuild.thread.id`, else
@@ -353,7 +361,10 @@ impl FactStore for MemFactStore {
         Ok(s)
     }
 
-    async fn corrections_after_acceptance(&self) -> Result<Vec<TraceCorrection>, StoreError> {
+    async fn corrections_after_acceptance(
+        &self,
+        _since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TraceCorrection>, StoreError> {
         Ok(self.corrections())
     }
 }
@@ -375,6 +386,7 @@ impl MemFactStore {
                     thread_id: e.thread_id.clone()?,
                     cites: e.cites.clone(),
                     time_unix_nano: e.time_unix_nano,
+                    seen_at: DateTime::<Utc>::UNIX_EPOCH,
                 })
             })
             .collect();

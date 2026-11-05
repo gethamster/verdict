@@ -49,9 +49,9 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `POST` | `/v1/verdicts` | Issue a verdict for an artifact |
 | `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read a verdict |
 | `GET` | `/v1/verdicts?tenant=&decision_ref=` | [List the verdicts that weighed a decision](how-it-works.md#verdicts-by-decision) |
-| `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and the principal |
-| `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first |
-| `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (default 50) and `window_days` (default 7) |
+| `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and `principal_issuer` and `principal_subject`. An unknown verdict, or one that did not accept, is a 400 |
+| `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first; 404 for a verdict the organization does not have |
+| `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (1 to 1000, default 50) and `window_days` (at most 3650, default 7). It returns `observed`, `boomerangs`, `rate` (null when nothing is fully observed), `pending`, `came_back`, `boomerang_verdict_ids` and `traces_linked` |
 | `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread (404 when it has none) |
 | `GET` | `/v1/traces/status` | Whether the service reads traces and how that is going (last success, last error, rows passed), how far it has read, and how many spans, events and conflicts it keeps. A service on SQLite answers 404 `traces_not_kept` |
 

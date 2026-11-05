@@ -189,10 +189,10 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
         .map_or_else(|| "none yet".to_owned(), |f| format!("{:.1}%", f * 100.0));
     let mut out = format!(
         "## Boomerang Rate: {rate}\n\n| | |\n|---|---|\n\
-         | Came back | {} of {} fully observed accepts |\n\
-         | Still being observed | {} |\n\
+         | Came back | {} of {} pieces of fully observed work |\n\
+         | Still being observed | {} ({} already came back) |\n\
          | Counting | the latest {}, watched for {} days |\n",
-        r.boomerangs, r.observed, r.pending, r.last, r.window_days,
+        r.boomerangs, r.observed, r.pending, r.came_back, r.last, r.window_days,
     );
     if !r.boomerang_verdict_ids.is_empty() {
         let ids: Vec<String> = r
@@ -201,6 +201,10 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
             .map(|v| format!("#{v}"))
             .collect();
         out += &format!("| Verdicts that came back | {} |\n", ids.join(", "));
+    }
+    if !r.traces_linked {
+        out += "\nOnly outcomes recorded by hand count here: these records are not \
+                linked to trace corrections.\n";
     }
     out
 }

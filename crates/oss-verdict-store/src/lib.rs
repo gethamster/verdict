@@ -238,6 +238,16 @@ pub struct VerdictObligationRow {
     pub reason: Option<String>,
 }
 
+/// The decision text a verdict that accepted carries.
+pub const ACCEPT: &str = oss_verdict_schema::verdict::Decision::Accept.as_str();
+
+impl NewVerdict {
+    /// Whether this verdict accepted.
+    pub fn accepted(&self) -> bool {
+        self.decision == ACCEPT
+    }
+}
+
 /// Issue a Verdict. Unique per `(contract_id, contract_version,
 /// artifact_digest, evaluator_version, environment_id)`: a verdict judges one
 /// artifact in one environment.
@@ -352,18 +362,37 @@ pub struct StoredOutcome {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// Accepted verdicts that are fully observed, newest first, and how many are
-/// still being observed.
+/// Accepted work that is fully observed, newest first, and the work still
+/// being observed.
+///
+/// One piece of accepted work is one set of files accepted under one
+/// contract, in however many environments it was accepted. It is fully
+/// observed once its first accept is older than the observation window,
+/// whatever was recorded about it before then, so work that came back early
+/// and work that held are counted alike.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedAccepts {
     pub accepts: Vec<ObservedAccept>,
+    /// Accepted work still inside its window.
     pub pending: i64,
+    /// Of `pending`, the work that already came back.
+    pub came_back: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservedAccept {
+    /// The work's first accepted verdict.
     pub verdict_id: i64,
+    /// Whether any of the work's accepted verdicts has a boomerang.
     pub boomerang: bool,
+}
+
+/// An accepted verdict for files that an attempt on a trace thread produced
+/// evidence for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceAccept {
+    pub tenant_id: String,
+    pub verdict_id: i64,
 }
 
 /// Result of claiming an Idempotency-Key.
@@ -462,8 +491,9 @@ pub trait Store: Send + Sync + 'static {
         tenant_id: &str,
         id: i64,
     ) -> Result<Option<StoredVerdict>, StoreError>;
-    /// Record an outcome. Insert-only. A verdict outside the organization, or
-    /// a trace event already recorded, is a `Conflict`.
+    /// Record an outcome. Insert-only. Only an accepted verdict takes one: a
+    /// verdict outside the organization or one that did not accept is a
+    /// `Conflict`, and so is a trace event already recorded anywhere.
     async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError>;
     /// One verdict's outcomes, oldest first.
     async fn outcomes_for_verdict(
@@ -471,23 +501,26 @@ pub trait Store: Send + Sync + 'static {
         tenant_id: &str,
         verdict_id: i64,
     ) -> Result<Vec<StoredOutcome>, StoreError>;
-    /// Accepted verdicts that are fully observed (they have an outcome, or
-    /// were issued at or before `observed_before`), newest first, at most
-    /// `limit`, each with whether it has a boomerang. `pending` counts the
-    /// accepted verdicts not yet fully observed.
+    /// This organization's accepted work (see [`ObservedAccepts`]): the
+    /// newest `limit` pieces whose first accept was issued at or before
+    /// `observed_before`, newest first by that accept, and the count of the
+    /// rest.
     async fn observed_accepts(
         &self,
         tenant_id: &str,
         observed_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError>;
-    /// The latest accepted verdict, in any organization, whose contract's
-    /// `thread` is `thread` and that was issued at or before `at`.
-    async fn latest_accept_on_thread(
+    /// Accepted verdicts issued at or before `at` whose files an attempt
+    /// recorded on trace thread `thread` produced evidence for, in every
+    /// organization, newest first, at most `limit`. The caller decides what
+    /// an answer that spans organizations means.
+    async fn accepts_from_trace_thread(
         &self,
         thread: &str,
         at: DateTime<Utc>,
-    ) -> Result<Option<StoredVerdict>, StoreError>;
+        limit: u32,
+    ) -> Result<Vec<TraceAccept>, StoreError>;
 
     async fn idem_claim(
         &self,

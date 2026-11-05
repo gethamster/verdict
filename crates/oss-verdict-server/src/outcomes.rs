@@ -3,7 +3,7 @@
 //! An outcome labels an accepted verdict as a `boomerang` (the work had to be
 //! corrected) or `clean` (it was looked at later and held). People record
 //! them with `POST /v1/outcomes`; a trace correction marked as coming after
-//! acceptance records one by itself (see [`link_corrections`]).
+//! acceptance records one by itself (see [`Linker`]).
 
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::extract::{Query, State};
@@ -11,8 +11,10 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use oss_verdict_store::{
     FactStore, NewOutcome, OutcomeLabel, OutcomeSource, Store, StoreError, StoredOutcome,
+    TraceCorrection,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// The body of `POST /v1/outcomes`.
 #[derive(Debug, Deserialize, Serialize)]
@@ -49,7 +51,7 @@ pub async fn record(
             &rid.0,
         ));
     };
-    if v.verdict.decision != "accept" {
+    if !v.verdict.accepted() {
         return Err(ApiError::bad_request(
             format!(
                 "verdict {} decided {}: only accepted work has outcomes",
@@ -84,7 +86,7 @@ pub struct ListQuery {
 }
 
 /// `GET /v1/outcomes?tenant=T&verdict=ID`: one verdict's outcomes, oldest
-/// first.
+/// first. A verdict this organization does not have is a 404.
 pub async fn list(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -96,11 +98,24 @@ pub async fn list(
     let verdict = whole(q.verdict.as_deref(), "verdict")
         .map_err(|m| bad(&m))?
         .ok_or_else(|| bad("`verdict` is required"))?;
+    let err = |e| ApiError::from_store(e, &rid.0);
+    if st
+        .store
+        .get_verdict_by_id(&tenant, verdict)
+        .await
+        .map_err(err)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(
+            format!("no verdict {verdict} in {tenant}"),
+            &rid.0,
+        ));
+    }
     let out = st
         .store
         .outcomes_for_verdict(&tenant, verdict)
         .await
-        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+        .map_err(err)?;
     Ok(Json(out))
 }
 
@@ -112,33 +127,41 @@ pub struct RateQuery {
     pub window_days: Option<String>,
 }
 
-/// How many fully observed accepts the rate covers, by default.
+/// How many pieces of fully observed accepted work the rate covers, by
+/// default.
 const DEFAULT_LAST: i64 = 50;
 /// How long accepted work is watched before it counts as fully observed.
 const DEFAULT_WINDOW_DAYS: i64 = 7;
 
-/// The Boomerang Rate over the latest fully observed accepts.
+/// The Boomerang Rate over the latest fully observed accepted work. One piece
+/// of work is one set of files accepted under one contract, in however many
+/// environments.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BoomerangRate {
     pub tenant: String,
     pub last: i64,
     pub window_days: i64,
-    /// Fully observed accepted verdicts counted (at most `last`).
+    /// Fully observed pieces of work counted (at most `last`).
     pub observed: i64,
     /// Of those, how many came back.
     pub boomerangs: i64,
     /// `boomerangs / observed`; null when nothing is fully observed yet.
     pub rate: Option<f64>,
-    /// Accepted verdicts still inside their window, with no outcome yet.
+    /// Accepted work still inside its window.
     pub pending: i64,
-    /// The verdicts that came back, newest first.
+    /// Of `pending`, the work that already came back.
+    pub came_back: i64,
+    /// The first accepted verdict of each observed piece that came back,
+    /// newest first.
     pub boomerang_verdict_ids: Vec<i64>,
+    /// Whether this service turns trace corrections into boomerangs. When
+    /// false, only outcomes recorded by hand count.
+    pub traces_linked: bool,
 }
 
 /// `GET /v1/metrics/boomerang-rate?tenant=T[&last=50][&window_days=7]`: of
-/// the latest `last` accepted verdicts that are fully observed (they have an
-/// outcome, or were accepted at least `window_days` ago), the share with at
-/// least one boomerang.
+/// the latest `last` pieces of accepted work whose first accept is at least
+/// `window_days` old, the share with at least one boomerang.
 pub async fn boomerang_rate(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -181,7 +204,9 @@ pub async fn boomerang_rate(
         boomerangs,
         rate: (observed > 0).then(|| boomerangs as f64 / observed as f64),
         pending: o.pending,
+        came_back: o.came_back,
         boomerang_verdict_ids,
+        traces_linked: st.feed.is_some(),
     }))
 }
 
@@ -205,37 +230,128 @@ fn whole(v: Option<&str>, name: &str) -> Result<Option<i64>, String> {
 /// Who records the outcomes that traces produce.
 pub const TRACE_PRINCIPAL: (&str, &str) = ("oss-verdict-server", "trace");
 
-/// Record a boomerang for every trace correction marked as coming after
-/// acceptance, against the latest accepted verdict on its thread at that
-/// time (a contract's `thread` is matched to the trace thread). A correction
-/// already recorded, or with no accepted verdict before it, is skipped.
-/// Returns how many were recorded.
-pub async fn link_corrections(
-    store: &dyn Store,
-    facts: &dyn FactStore,
-) -> Result<usize, StoreError> {
-    let mut recorded = 0;
-    for c in facts.corrections_after_acceptance().await? {
-        let at = DateTime::<Utc>::from_timestamp_nanos(c.time_unix_nano);
-        let Some(v) = store.latest_accept_on_thread(&c.thread_id, at).await? else {
-            continue;
+/// How far back each pass re-reads corrections, by the store's clock, so an
+/// event committed just before the last pass's newest is not missed.
+const REREAD: Duration = Duration::seconds(60);
+/// Most accepted verdicts a correction's thread is matched against.
+const MATCH_LIMIT: u32 = 50;
+
+/// Turns trace corrections into boomerangs.
+///
+/// A correction marked as coming after acceptance is a boomerang on the
+/// latest accepted verdict, issued before the correction, for files that an
+/// attempt recorded on the correction's trace thread gave evidence for (see
+/// `oss-verdict run --trace-thread`). Each pass reads only the corrections
+/// stored since the last one, and handles each correction once: recorded, or
+/// reported as unlinked with the reason. A thread that matches accepted work
+/// in more than one organization links nothing.
+#[derive(Debug, Default)]
+pub struct Linker {
+    since: Option<DateTime<Utc>>,
+    /// Corrections already handled, with when the store first saw them.
+    handled: HashMap<String, DateTime<Utc>>,
+}
+
+/// What one pass did.
+#[derive(Debug, Default)]
+pub struct LinkReport {
+    pub recorded: usize,
+    pub unlinked: Vec<Unlinked>,
+}
+
+/// A correction that was handled without recording a boomerang.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unlinked {
+    pub event_id: String,
+    pub thread_id: String,
+    pub reason: String,
+}
+
+impl Linker {
+    /// One pass. An outage stops it, with what it did so far; the next pass
+    /// starts again from the same corrections.
+    pub async fn pass(
+        &mut self,
+        store: &dyn Store,
+        facts: &dyn FactStore,
+    ) -> Result<LinkReport, (LinkReport, StoreError)> {
+        let mut report = LinkReport::default();
+        let corrections = match facts.corrections_after_acceptance(self.since).await {
+            Ok(c) => c,
+            Err(e) => return Err((report, e)),
         };
-        let outcome = NewOutcome {
-            tenant_id: v.verdict.tenant_id.clone(),
-            verdict_id: v.id,
-            label: OutcomeLabel::Boomerang,
-            source: OutcomeSource::Trace,
-            cites: c.cites,
-            note: None,
-            trace_event_id: Some(c.event_id),
-            principal_issuer: TRACE_PRINCIPAL.0.into(),
-            principal_subject: TRACE_PRINCIPAL.1.into(),
-        };
-        match store.insert_outcome(outcome).await {
-            Ok(_) => recorded += 1,
-            Err(StoreError::Conflict(_)) => {}
-            Err(e) => return Err(e),
+        let mut newest = self.since;
+        for c in corrections {
+            newest = newest.max(Some(c.seen_at));
+            if self.handled.contains_key(&c.event_id) {
+                continue;
+            }
+            match link(store, &c).await {
+                Ok(true) => report.recorded += 1,
+                Ok(false) => {}
+                Err(Fault::Outage(e)) => return Err((report, e)),
+                Err(Fault::Unlinked(reason)) => report.unlinked.push(Unlinked {
+                    event_id: c.event_id.clone(),
+                    thread_id: c.thread_id.clone(),
+                    reason,
+                }),
+            }
+            self.handled.insert(c.event_id, c.seen_at);
         }
+        if let Some(n) = newest {
+            let since = n - REREAD;
+            self.handled.retain(|_, seen| *seen >= since);
+            self.since = Some(since);
+        }
+        Ok(report)
     }
-    Ok(recorded)
+}
+
+enum Fault {
+    Outage(StoreError),
+    Unlinked(String),
+}
+
+/// Record one correction. `Ok(false)` when it was already recorded.
+async fn link(store: &dyn Store, c: &TraceCorrection) -> Result<bool, Fault> {
+    let fault = |e: StoreError| match e {
+        StoreError::Unavailable(_) => Fault::Outage(e),
+        e => Fault::Unlinked(e.to_string()),
+    };
+    let at = DateTime::<Utc>::from_timestamp_nanos(c.time_unix_nano);
+    let found = store
+        .accepts_from_trace_thread(&c.thread_id, at, MATCH_LIMIT)
+        .await
+        .map_err(fault)?;
+    let orgs: HashSet<&str> = found.iter().map(|a| a.tenant_id.as_str()).collect();
+    let Some(v) = found.first() else {
+        return Err(Fault::Unlinked(format!(
+            "no accepted work from an attempt on thread {} before the correction",
+            c.thread_id
+        )));
+    };
+    if orgs.len() > 1 {
+        return Err(Fault::Unlinked(format!(
+            "thread {} has accepted work in {} organizations",
+            c.thread_id,
+            orgs.len()
+        )));
+    }
+    let outcome = NewOutcome {
+        tenant_id: v.tenant_id.clone(),
+        verdict_id: v.verdict_id,
+        label: OutcomeLabel::Boomerang,
+        source: OutcomeSource::Trace,
+        cites: c.cites.clone(),
+        note: None,
+        trace_event_id: Some(c.event_id.clone()),
+        principal_issuer: TRACE_PRINCIPAL.0.into(),
+        principal_subject: TRACE_PRINCIPAL.1.into(),
+    };
+    match store.insert_outcome(outcome).await {
+        Ok(_) => Ok(true),
+        // Recorded by an earlier pass or another service.
+        Err(StoreError::Conflict(_)) => Ok(false),
+        Err(e) => Err(fault(e)),
+    }
 }

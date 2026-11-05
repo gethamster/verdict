@@ -91,6 +91,19 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
+        /// The trace thread of the agent doing this work: the
+        /// `gen_ai.conversation.id` (or `supabuild.thread.id`) its spans carry.
+        /// A correction marked as coming after acceptance in that thread then
+        /// becomes a boomerang on this verdict. Default: $OSS_VERDICT_TRACE_THREAD
+        #[arg(
+            long,
+            value_name = "ID",
+            env = "OSS_VERDICT_TRACE_THREAD",
+            value_parser = clap::builder::NonEmptyStringValueParser::new(),
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        trace_thread: Option<String>,
     },
     /// Show the verdict for these files
     ///
@@ -146,13 +159,14 @@ enum Command {
         #[arg(long, value_enum, default_value_t = TraceFormat::Markdown)]
         format: TraceFormat,
         #[command(flatten)]
-        records: Records,
+        place: Where,
     },
     /// Record what happened to accepted work afterwards
     ///
     /// `boomerang`: it had to be corrected. `clean`: it was looked at later and
-    /// held. VERDICT is the number `show` prints. Only accepted verdicts have
-    /// outcomes.
+    /// held. VERDICT is the number in the Verdict row `run` and `show` print
+    /// (`1` for `#1`). Only accepted verdicts have outcomes, and an outcome
+    /// cannot be withdrawn.
     Outcome {
         /// The verdict's number
         #[arg(value_name = "VERDICT")]
@@ -170,15 +184,17 @@ enum Command {
     },
     /// Show the Boomerang Rate: how much accepted work came back
     ///
-    /// Of the latest accepted verdicts that are fully observed (they have an
-    /// outcome, or were accepted at least the window ago), the share with a
-    /// boomerang.
+    /// Of the latest accepted work whose first accept is at least the window
+    /// old, the share with a boomerang. One piece of work is one set of files
+    /// accepted under one contract, in however many environments.
     Rate {
-        /// How many fully observed accepts to count
-        #[arg(long, value_name = "N", default_value_t = 50)]
+        /// How many pieces of fully observed work to count
+        #[arg(long, value_name = "N", default_value_t = 50,
+              value_parser = clap::value_parser!(u32).range(1..=1000))]
         last: u32,
         /// How long accepted work is watched, in days
-        #[arg(long, value_name = "DAYS", default_value_t = 7)]
+        #[arg(long, value_name = "DAYS", default_value_t = 7,
+              value_parser = clap::value_parser!(u32).range(0..=3650))]
         window_days: u32,
         /// Print the result as JSON
         #[arg(long)]
@@ -209,7 +225,7 @@ enum Label {
     Clean,
 }
 
-/// Where the records are, for commands that judge no files.
+/// Whose records, and where, for commands that judge no files.
 #[derive(clap::Args)]
 struct Records {
     /// The organization
@@ -222,6 +238,13 @@ struct Records {
         help_heading = "Advanced"
     )]
     tenant: String,
+    #[command(flatten)]
+    place: Where,
+}
+
+/// Where the records are.
+#[derive(clap::Args)]
+struct Where {
     /// Where records are kept: postgres://…, sqlite://PATH or memory.
     /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
     #[arg(
@@ -384,6 +407,7 @@ async fn run(command: Command) -> Result<i32> {
             quiet,
             format,
             env,
+            trace_thread,
         } => {
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
@@ -394,6 +418,7 @@ async fn run(command: Command) -> Result<i32> {
                 echo: !quiet,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
+                trace_thread,
             };
             let report = flow::run(&api, &p, &opts).await;
             api.close().await;
@@ -445,11 +470,9 @@ async fn run(command: Command) -> Result<i32> {
         Command::Traces {
             thread,
             format,
-            records,
+            place,
         } => {
-            let api = Place::choose(records.store, records.server)?
-                .connect()
-                .await?;
+            let api = Place::choose(place.store, place.server)?.connect().await?;
             let path = format!(
                 "/v1/traces/threads/{}",
                 oss_verdict_cli::api::segment(&thread)
@@ -477,7 +500,7 @@ async fn run(command: Command) -> Result<i32> {
             note,
             records,
         } => {
-            let api = Place::choose(records.store, records.server)?
+            let api = Place::choose(records.place.store, records.place.server)?
                 .connect()
                 .await?;
             let body = oss_verdict_server::outcomes::RecordOutcome {
@@ -510,7 +533,7 @@ async fn run(command: Command) -> Result<i32> {
             json,
             records,
         } => {
-            let api = Place::choose(records.store, records.server)?
+            let api = Place::choose(records.place.store, records.place.server)?
                 .connect()
                 .await?;
             let path = format!(

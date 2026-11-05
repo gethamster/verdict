@@ -59,8 +59,8 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 - **Local by default.** One binary and one SQLite file, with nothing to start. Use Postgres or a shared server when a team needs one.
 - **Made for agents.** An agent skill, a Claude Code Stop hook, and exit codes that agents and CI can act on.
 - **Standard formats.** Markdown for people, JSON for tools, and in-toto statements ready to sign.
-- **Tracks what comes back.** Label accepted work that later needed fixing, or let a trace correction label it, and read the Boomerang Rate.
-- **Reads your OpenTelemetry traces.** Any OTel Collector feeding ClickHouse: per-thread model calls, tokens, cost, checks and corrections, using the GenAI conventions.
+- **Tracks what comes back.** Label accepted work that later needed fixing, or, with the service reading traces, let a trace correction label it. Read the Boomerang Rate.
+- **Reads your OpenTelemetry traces.** Run the service on Postgres to follow any OTel Collector that feeds ClickHouse. Per thread it shows model calls and tokens (GenAI conventions), plus cost, checks and corrections from a few optional attributes of its own.
 
 ## Install
 
