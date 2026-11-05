@@ -379,6 +379,24 @@ fn digest(dir: &Path) -> String {
 }
 
 #[tokio::test]
+async fn line_endings_follow_the_repository() {
+    // With core.autocrlf=true (Git for Windows' default) a checkout has CRLF
+    // files whose commit holds LF. Rewritten as such, they still hash to the
+    // commit's tree, as git would commit them.
+    let dir = temp("crlf");
+    std::fs::write(dir.join("a.txt"), "a\nb\n").unwrap();
+    git_repo(&dir);
+    git(&dir, &["config", "core.autocrlf", "true"]);
+    std::fs::write(dir.join("a.txt"), "a\r\nb\r\n").unwrap();
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+    assert!(
+        matches!(a.kind(), artifact::Kind::GitTree { tree, .. } if *tree == head),
+        "{a:?} is not {head}"
+    );
+}
+
+#[tokio::test]
 async fn digest_sees_every_edit() {
     let dir = temp("edits");
     std::fs::create_dir_all(dir.join("sub")).unwrap();

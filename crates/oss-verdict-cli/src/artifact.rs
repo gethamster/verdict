@@ -43,10 +43,12 @@ use std::process::{Command, Stdio};
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
-/// The `-c` settings every git call uses, so two machines hash the same tree
-/// and no cache can hide a change.
-pub const GIT_SETTINGS: [&str; 4] = [
-    "core.autocrlf=false",
+/// The `-c` settings every git call uses, so no cache can hide a change and
+/// a line-ending check never stops the hashing. Line endings themselves
+/// follow the repository's own settings (`core.autocrlf`, `.gitattributes`),
+/// so the tree is the one git would commit: a clean checkout hashes to its
+/// commit's tree on every machine, CRLF Windows checkouts included.
+pub const GIT_SETTINGS: [&str; 3] = [
     "core.safecrlf=false",
     "core.fsmonitor=false",
     "core.untrackedCache=false",
