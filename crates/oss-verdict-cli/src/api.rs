@@ -78,7 +78,7 @@ impl Api {
         label: &str,
     ) -> Self {
         Self(Transport::Memory {
-            app: oss_verdict_server::app_with_facts(store.clone(), facts),
+            app: oss_verdict_server::app_with_facts(store.clone(), facts, None),
             store,
             label: label.to_owned(),
         })
@@ -92,10 +92,15 @@ impl Api {
         }
     }
 
-    /// Release a local store, so its file is complete on its own.
-    pub async fn close(&self) {
-        if let Transport::Memory { store, .. } = &self.0 {
-            store.close().await;
+    /// Release a local store, so its file is complete on its own. An error
+    /// says why it is not; the records are kept either way.
+    pub async fn close(&self) -> Result<()> {
+        match &self.0 {
+            Transport::Memory { store, label, .. } => store
+                .close()
+                .await
+                .map_err(|e| Error::Local(format!("{label}: {e}"))),
+            Transport::Remote { .. } => Ok(()),
         }
     }
 

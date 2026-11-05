@@ -5,8 +5,9 @@
 
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredVerdict, VerdictObligationRow,
+    NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
+    OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredOutcome, StoredVerdict, TraceAccept, VerdictObligationRow, ACCEPT,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -347,10 +348,26 @@ impl Store for SqliteStore {
             .map_err(unavailable)
     }
 
-    async fn close(&self) {
-        // Closing the last connection checkpoints the write-ahead log into
-        // the database file, so the file alone holds every record.
+    async fn close(&self) -> Result<(), StoreError> {
+        // Fold the write-ahead log into the database file first, so the file
+        // alone holds every record whatever other connections do. Closing
+        // the last connection does it too, but connections closing at once,
+        // or one still reading, leave it undone. FULL waits (up to the busy
+        // timeout) only for a writer or a reader of an older snapshot;
+        // TRUNCATE would also wait out readers of the latest one. Still busy
+        // after that, another process holds the file and folds in the rest
+        // when it closes.
+        let checkpoint = sqlx::query("PRAGMA wal_checkpoint(FULL)")
+            .fetch_one(&self.pool)
+            .await;
         self.pool.close().await;
+        match checkpoint {
+            Ok(_) => Ok(()),
+            Err(e) if is_busy(&e) => Ok(()),
+            Err(e) => Err(StoreError::Internal(format!(
+                "the write-ahead log could not be folded into the file: {e}"
+            ))),
+        }
     }
 
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {
@@ -649,6 +666,194 @@ impl Store for SqliteStore {
         .await
         .map_err(unavailable)?;
         self.verdicts_from_rows(rows).await
+    }
+
+    async fn get_verdict_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {VERDICT_COLUMNS} FROM verdicts v WHERE v.tenant_id = ? AND v.id = ?"
+        ))
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(self.verdicts_from_rows(rows).await?.pop())
+    }
+
+    async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError> {
+        let recorded_at = now();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO outcomes
+                 (tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                  principal_issuer, principal_subject, recorded_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             WHERE EXISTS (SELECT 1 FROM verdicts
+                           WHERE tenant_id = ?1 AND id = ?2 AND decision = ?11)
+             ON CONFLICT (trace_event_id) DO NOTHING
+             RETURNING id",
+        )
+        .bind(&o.tenant_id)
+        .bind(o.verdict_id)
+        .bind(o.label.as_str())
+        .bind(o.source.as_str())
+        .bind(&o.cites)
+        .bind(&o.note)
+        .bind(&o.trace_event_id)
+        .bind(&o.principal_issuer)
+        .bind(&o.principal_subject)
+        .bind(stamp(&recorded_at))
+        .bind(ACCEPT)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| {
+            StoreError::Conflict(
+                "outcome references no accepted verdict in its organization, \
+                 or its trace event is already recorded"
+                    .into(),
+            )
+        })?;
+        Ok(StoredOutcome {
+            id,
+            outcome: o,
+            recorded_at,
+        })
+    }
+
+    async fn outcomes_for_verdict(
+        &self,
+        tenant_id: &str,
+        verdict_id: i64,
+    ) -> Result<Vec<StoredOutcome>, StoreError> {
+        sqlx::query(
+            "SELECT id, tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                    principal_issuer, principal_subject, recorded_at
+             FROM outcomes WHERE tenant_id = ? AND verdict_id = ? ORDER BY id",
+        )
+        .bind(tenant_id)
+        .bind(verdict_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(StoredOutcome {
+                id: r.try_get("id").map_err(decode)?,
+                outcome: NewOutcome {
+                    tenant_id: r.try_get("tenant_id").map_err(decode)?,
+                    verdict_id: r.try_get("verdict_id").map_err(decode)?,
+                    label: OutcomeLabel::parse(r.try_get("label").map_err(decode)?)?,
+                    source: OutcomeSource::parse(r.try_get("source").map_err(decode)?)?,
+                    cites: r.try_get("cites").map_err(decode)?,
+                    note: r.try_get("note").map_err(decode)?,
+                    trace_event_id: r.try_get("trace_event_id").map_err(decode)?,
+                    principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+                    principal_subject: r.try_get("principal_subject").map_err(decode)?,
+                },
+                recorded_at: time(r, "recorded_at")?,
+            })
+        })
+        .collect()
+    }
+
+    async fn observed_accepts(
+        &self,
+        tenant_id: &str,
+        observed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<ObservedAccepts, StoreError> {
+        // One piece of work per (contract, files): its first accept, and the
+        // first of its accepts that came back. Stamps compare as text.
+        const WORK: &str = "WITH back AS (
+                 SELECT DISTINCT verdict_id FROM outcomes
+                 WHERE tenant_id = ?1 AND label = 'boomerang'),
+             work AS (
+                 SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
+                        min(back.verdict_id) AS boomerang_id
+                 FROM verdicts v LEFT JOIN back ON back.verdict_id = v.id
+                 WHERE v.tenant_id = ?1 AND v.decision = ?2
+                 GROUP BY v.contract_id, v.artifact_digest)";
+        let before = stamp(&observed_before);
+        let accepts = sqlx::query(&format!(
+            "{WORK} SELECT first_id, boomerang_id FROM work WHERE first_at <= ?3
+             ORDER BY first_at DESC, first_id DESC LIMIT ?4"
+        ))
+        .bind(tenant_id)
+        .bind(ACCEPT)
+        .bind(&before)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(ObservedAccept {
+                first_verdict_id: r.try_get("first_id").map_err(decode)?,
+                boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
+            })
+        })
+        .collect::<Result<_, StoreError>>()?;
+        let rest = sqlx::query(&format!(
+            "{WORK} SELECT count(*) AS pending, count(boomerang_id) AS came_back
+             FROM work WHERE first_at > ?3"
+        ))
+        .bind(tenant_id)
+        .bind(ACCEPT)
+        .bind(&before)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(ObservedAccepts {
+            accepts,
+            pending: rest.try_get("pending").map_err(decode)?,
+            came_back: rest.try_get("came_back").map_err(decode)?,
+        })
+    }
+
+    async fn accepts_from_trace_thread(
+        &self,
+        thread: &str,
+        at: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<TraceAccept>, StoreError> {
+        // The newest per organization; an attempt on its contract's own
+        // thread is not on a trace thread.
+        sqlx::query(
+            "SELECT tenant_id, id FROM (
+                 SELECT v.tenant_id, v.id, v.issued_at,
+                        row_number() OVER (PARTITION BY v.tenant_id
+                                           ORDER BY v.issued_at DESC, v.id DESC) AS n
+                 FROM verdicts v
+                 WHERE v.decision = ?3 AND v.issued_at <= ?2
+                   AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
+                       SELECT e.tenant_id, e.contract_id, e.artifact_digest
+                       FROM attempts a
+                       JOIN eval_contracts c ON c.tenant_id = a.tenant_id AND c.id = a.contract_id
+                       JOIN evidence e ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
+                                       AND e.contract_id = a.contract_id
+                       WHERE a.thread_id = ?1 AND a.thread_id <> c.thread_id)
+             ) newest WHERE n = 1
+             ORDER BY issued_at DESC, id DESC LIMIT ?4",
+        )
+        .bind(thread)
+        .bind(stamp(&at))
+        .bind(ACCEPT)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(TraceAccept {
+                tenant_id: r.try_get("tenant_id").map_err(decode)?,
+                verdict_id: r.try_get("id").map_err(decode)?,
+            })
+        })
+        .collect()
     }
 
     async fn idem_claim(&self, s: &str, k: &str, h: &str) -> Result<IdemClaim, StoreError> {

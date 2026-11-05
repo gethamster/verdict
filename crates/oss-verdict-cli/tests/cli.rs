@@ -13,7 +13,7 @@ use oss_verdict_cli::contract::FILE;
 use oss_verdict_cli::exit_code;
 use oss_verdict_schema::verdict::Decision;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn is_empty(d: &Path) -> bool {
@@ -34,9 +34,13 @@ async fn demo_needs_nothing_and_shows_accept_then_reject() {
     c.arg("demo")
         .current_dir(&*cwd)
         .env_clear()
+        .envs(system_env())
         .env("PATH", &*only_sh)
         .env("HOME", &*home)
-        .env("TMPDIR", &*tmp);
+        .env("LOCALAPPDATA", &*home)
+        .env("TMPDIR", &*tmp)
+        .env("TMP", &*tmp)
+        .env("TEMP", &*tmp);
     let started = Instant::now();
     let r = ran(c).await;
     let took = started.elapsed();
@@ -135,6 +139,167 @@ async fn exit_codes_are_total() {
     assert_eq!(child.status.code(), Some(3), "a panic did not exit 3");
 }
 
+#[tokio::test]
+async fn without_sh_nothing_runs_and_nothing_is_recorded() {
+    let dir = project_dir("no-sh", "true");
+    let (records, no_tools) = (empty("no-sh-store"), empty("no-sh-path"));
+    let store = format!("sqlite://{}", records.join("v.db").display());
+    let freeze = cli(&["freeze", "--store", &store], Some(&dir)).await;
+    assert_eq!(freeze.code, 0, "{}", freeze.stderr);
+    let mut run = bin();
+    run.args(["run", "--quiet", "--store", &store])
+        .arg(&*dir)
+        .env("PATH", &*no_tools);
+    let r = ran(run).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    let show = cli(&["show", "--store", &store], Some(&dir)).await;
+    assert_eq!(show.code, 2, "a verdict was recorded: {}", show.stdout);
+}
+
+#[tokio::test]
+async fn the_judged_files_cannot_supply_sh() {
+    // An sh among the judged files, reachable through a relative PATH entry
+    // read in the project, would flip the verdict.
+    let dir = temp("planted-sh");
+    #[cfg(unix)]
+    let (run, path) = {
+        use std::os::unix::fs::PermissionsExt;
+        let planted = dir.join("sh");
+        std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ("false", std::ffi::OsString::from(":/usr/bin:/bin"))
+    };
+    // There the planted sh is this binary, which exits 3 on `-c`.
+    #[cfg(windows)]
+    let (run, path) = {
+        std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), dir.join("sh.exe")).unwrap();
+        let path = [".".into(), git_root().join("bin")];
+        ("true", std::env::join_paths(path).unwrap())
+    };
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", run)).unwrap();
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(&*dir)
+        .current_dir(&*dir)
+        .env("PATH", path);
+    let r = ran(c).await;
+    let real = if run == "true" { 0 } else { 1 };
+    assert_eq!(r.code, real, "{}{}", r.stdout, r.stderr);
+}
+
+#[tokio::test]
+async fn the_judged_files_cannot_supply_git() {
+    // A git among the judged files, reachable through a relative PATH entry
+    // read in the project, would describe the files as it pleased.
+    let dir = project_dir("planted-git", "true");
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::fs::PermissionsExt;
+        let planted = dir.join("git");
+        let fake_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        std::fs::write(&planted, format!("#!/bin/sh\necho {fake_tree}\n")).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::ffi::OsString::from(":/usr/bin:/bin")
+    };
+    // There the planted git is this binary, which exits 3 on `-c`.
+    #[cfg(windows)]
+    let path = {
+        std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), dir.join("git.exe")).unwrap();
+        std::env::join_paths([".".into(), git_root().join("cmd")]).unwrap()
+    };
+    git_repo(&dir);
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet", "--format", "in-toto"])
+        .arg(&*dir)
+        .current_dir(&*dir)
+        .env("PATH", path);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let statement: Value = serde_json::from_str(&r.stdout).unwrap();
+    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sh_is_found_beside_git() {
+    // With only git's folder on PATH, the sh of its install runs the check:
+    // a reject, where no sh at all would be exit 3. Installs differ in
+    // which of these folders hold git.exe.
+    let dir = project_dir("beside-git", "false");
+    let folders: Vec<_> = ["cmd", r"mingw64\bin"]
+        .into_iter()
+        .map(|f| git_root().join(f))
+        .filter(|f| f.join("git.exe").is_file())
+        .collect();
+    assert!(
+        !folders.is_empty(),
+        "no git.exe in {}",
+        git_root().display()
+    );
+    for folder in folders {
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet"])
+            .arg(&*dir)
+            .env("PATH", &folder);
+        let r = ran(c).await;
+        assert_eq!(r.code, 1, "{}: {}{}", folder.display(), r.stdout, r.stderr);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn checks_die_with_the_cli() {
+    // Stopped by Ctrl-Break (exit 3) or killed outright, the CLI leaves
+    // nothing of its check behind: here, a loop beating into a file.
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+    for ctrl_break in [true, false] {
+        let marks = temp("beat");
+        let run = format!(
+            "(while :; do echo >> {}; sleep 0.2; done) & sleep 60",
+            sh_path(&marks.join("beat"))
+        );
+        let dir = project_dir("dies-with-cli", &run);
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet"])
+            .arg(&*dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let beats = || std::fs::metadata(marks.join("beat")).map_or(0, |m| m.len());
+        let started = Instant::now();
+        while beats() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no beat");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if ctrl_break {
+            // SAFETY: sends Ctrl-Break to the CLI's own process group.
+            let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id().unwrap()) };
+            assert!(sent != 0, "{}", std::io::Error::last_os_error());
+            let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("the CLI did not stop")
+                .unwrap();
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+        } else {
+            child.start_kill().unwrap();
+            child.wait().await.unwrap();
+        }
+        // A write already under way may still land; then the beats stop.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = beats();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            beats(),
+            before,
+            "ctrl_break={ctrl_break}: the check lived on"
+        );
+    }
+}
+
 /// A failure ends the command with one line on stderr that names what failed
 /// and the flag or variable that changes it, in our words.
 fn one_line_fix(r: &Ran, code: i32, says: &[&str], what: &str) {
@@ -214,16 +379,22 @@ async fn errors_name_the_fix() {
     );
     assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
 
-    // A path or URL that is wrong: 3.
+    // A path or URL that is wrong: 3. (On Windows anyone may create a folder
+    // at the top of a drive.)
+    let unwritable = if cfg!(windows) {
+        format!("{NO_HOME}/oss-verdict")
+    } else {
+        "/nonexistent/oss-verdict".into()
+    };
     let r = run(
-        &["--store", "sqlite:///nonexistent/oss-verdict/verdicts.db"],
+        &["--store", &format!("sqlite://{unwritable}/verdicts.db")],
         &[],
     )
     .await;
     one_line_fix(
         &r,
         3,
-        &["/nonexistent/oss-verdict", "--store", "$OSS_VERDICT_STORE"],
+        &[&unwritable, "--store", "$OSS_VERDICT_STORE"],
         "unwritable",
     );
     let r = run(&["--store", "mysql://h/db"], &[]).await;
@@ -590,6 +761,7 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     );
 }
 
+#[cfg(unix)]
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill")
         .args(["-0", pid])
@@ -599,12 +771,13 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signals_stop_checks_and_exit_3() {
     for sig in ["TERM", "HUP", "INT"] {
         let dir = temp("signals");
         let pids = temp("signals-pids");
-        let pidfile: PathBuf = pids.join("check.pid");
+        let pidfile = pids.join("check.pid");
         std::fs::write(
             dir.join(FILE),
             contract_text(
@@ -816,6 +989,7 @@ async fn completions_for_every_shell() {
 
 /// The fenced block between `<!-- quickstart -->` and `<!-- /quickstart -->`
 /// in the README.
+#[cfg(unix)]
 fn readme_quickstart() -> String {
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
@@ -830,6 +1004,8 @@ fn readme_quickstart() -> String {
     body.split_once("```").expect("a closed block").0.to_owned()
 }
 
+/// Unix only: it builds its PATH from symlinks to the tools.
+#[cfg(unix)]
 #[tokio::test]
 async fn readme_quickstart_runs_verbatim() {
     let script = readme_quickstart();
@@ -866,7 +1042,7 @@ async fn readme_quickstart_runs_verbatim() {
             .args(["-c", &format!("command -v {tool}")])
             .output()
             .unwrap();
-        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+        std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
     };
     std::os::unix::fs::symlink(
         env!("CARGO_BIN_EXE_oss-verdict"),
@@ -989,7 +1165,7 @@ async fn a_store_among_the_judged_files_is_refused() {
 /// and return its exit code and stderr.
 async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
     // `true` exits at once; the sleep makes sure it has before we write.
-    let mut c = tokio::process::Command::new("sh");
+    let mut c = tokio::process::Command::new(oss_verdict_cli::check::sh().unwrap());
     c.arg("-c")
         .arg(r#"{ sleep 0.3; "$@"; echo "exit=$?" >&2; } | true"#)
         .arg("sh")
@@ -1003,7 +1179,7 @@ async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
     ] {
         c.env_remove(var);
     }
-    c.env("HOME", NO_HOME);
+    c.env("HOME", NO_HOME).env("LOCALAPPDATA", NO_HOME);
     let out = ran(c).await;
     let code = out
         .stderr
@@ -1045,7 +1221,9 @@ async fn closed_stdout_is_not_an_error() {
 /// `oss-verdict run` in `dir` with a throwaway store, and the toolchains a
 /// project's own test command needs (build output kept outside the project).
 async fn judge_with_toolchains(dir: &Path, scratch: &Path) -> Ran {
-    let real_home = std::env::var("HOME").unwrap();
+    let real_home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap();
     let toolchain =
         |var: &str, d: &str| std::env::var(var).unwrap_or_else(|_| format!("{real_home}/{d}"));
     let mut c = bin();
@@ -1215,4 +1393,182 @@ async fn show_commit_reads_a_commits_verdict_without_a_checkout() {
     bad.extend(at(&["--commit", "no-such-rev"]));
     let r = call(bad, &dir).await;
     one_line_fix(&r, 3, &["no-such-rev is not a commit"], "bad rev");
+}
+
+#[tokio::test]
+async fn outcomes_feed_the_boomerang_rate() {
+    let dir = project_dir("outcome", "true");
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    fn at<'a>(cmd: &[&'a str], store: &'a str) -> Vec<&'a str> {
+        let mut v = cmd.to_vec();
+        v.extend(["--store", store]);
+        v
+    }
+    assert_eq!(cli(&at(&["freeze"], &store), Some(&dir)).await.code, 0);
+    assert_eq!(
+        cli(
+            &at(&["run", "--quiet", "--trace-thread", "conv-cli"], &store),
+            Some(&dir)
+        )
+        .await
+        .code,
+        0
+    );
+    // The run's attempt names the agent's trace thread, so a correction in
+    // that thread finds this verdict.
+    let kept = oss_verdict_store::StoreUrl::parse(&store)
+        .unwrap()
+        .open(false)
+        .await
+        .unwrap();
+    let soon = || serde_json::from_value(Value::from("2999-01-01T00:00:00Z")).unwrap();
+    let found = kept
+        .accepts_from_trace_thread("conv-cli", soon(), 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    kept.close().await.expect("close the store");
+
+    let r = cli(
+        &at(&["outcome", "1", "boomerang", "--cites", "D-7"], &store),
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let rate = |extra: &'static [&'static str]| {
+        let mut args = vec!["rate", "--json"];
+        args.extend_from_slice(extra);
+        let args = at(&args, &store);
+        async move {
+            let r = cli(&args, None).await;
+            assert_eq!(r.code, 0, "{}", r.stderr);
+            serde_json::from_str::<Value>(&r.stdout).unwrap()
+        }
+    };
+    // Still inside its window: not counted yet, but it already came back.
+    let r = rate(&[]).await;
+    assert_eq!(
+        (
+            r["observed"].as_i64(),
+            r["pending"].as_i64(),
+            r["came_back"].as_i64()
+        ),
+        (Some(0), Some(1), Some(1))
+    );
+    let r = rate(&["--window-days", "0"]).await;
+    assert_eq!(
+        (r["observed"].as_i64(), r["boomerangs"].as_i64()),
+        (Some(1), Some(1))
+    );
+
+    let r = cli(&at(&["outcome", "99", "clean"], &store), None).await;
+    one_line_fix(&r, 3, &["no verdict 99"], "unknown verdict");
+}
+
+#[tokio::test]
+async fn the_trace_thread_can_come_from_the_environment() {
+    let dir = project_dir("trace-env", "true");
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    assert_eq!(
+        cli(&["freeze", "--store", &store], Some(&dir)).await.code,
+        0
+    );
+    let out = bin()
+        .args(["run", "--quiet", "--store", &store])
+        .arg(&*dir)
+        .env("OSS_VERDICT_TRACE_THREAD", "conv-env")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kept = oss_verdict_store::StoreUrl::parse(&store)
+        .unwrap()
+        .open(false)
+        .await
+        .unwrap();
+    let soon = serde_json::from_value(Value::from("2999-01-01T00:00:00Z")).unwrap();
+    let found = kept
+        .accepts_from_trace_thread("conv-env", soon, 2)
+        .await
+        .unwrap();
+    kept.close().await.expect("close the store");
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[tokio::test]
+async fn show_commit_finds_a_projects_contract_in_a_subdirectory() {
+    let repo = temp("subdir");
+    std::fs::remove_dir(repo.join(".oss-verdict")).unwrap();
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(sub.join(".oss-verdict")).unwrap();
+    std::fs::write(sub.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&repo);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    let s = store.as_str();
+    assert_eq!(cli(&["freeze", "--store", s], Some(&sub)).await.code, 0);
+    let ran = cli(
+        &[
+            "run", "--quiet", "--store", s, "--env", "ci", "--format", "json",
+        ],
+        Some(&sub),
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let id = |r: &Ran| serde_json::from_str::<Value>(&r.stdout).unwrap_or_default()["id"].clone();
+    let show = [
+        "show", "--store", s, "--env", "ci", "--format", "json", "--commit", "HEAD",
+    ];
+
+    // From the project's directory in a work tree.
+    let r = cli(&show, Some(&sub)).await;
+    assert_eq!((r.code, id(&r)), (0, id(&ran)), "{}", r.stderr);
+
+    // From a bare repository, naming the contract's path in the commit.
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        bare.path(),
+        &["clone", "-q", "--bare", repo.to_str().unwrap(), "p.git"],
+    );
+    let mut args = show.to_vec();
+    args.extend(["--contract", "sub/.oss-verdict/contract.toml"]);
+    let r = cli(&args, Some(&bare.path().join("p.git"))).await;
+    assert_eq!((r.code, id(&r)), (0, id(&ran)), "{}", r.stderr);
+
+    // A commit without the contract, a path outside the commit, and a
+    // directory that is not a repository are errors that say so.
+    let r = cli(&show, Some(&bare.path().join("p.git"))).await;
+    one_line_fix(&r, 3, &["has no .oss-verdict/contract.toml"], "no contract");
+    let mut args = show.to_vec();
+    args.extend(["--contract", "/etc/passwd"]);
+    one_line_fix(
+        &cli(&args, Some(&sub)).await,
+        3,
+        &["inside the commit"],
+        "absolute",
+    );
+    let plain = tempfile::tempdir().unwrap();
+    let r = cli(&show, Some(plain.path())).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("not a git repository"),
+        "git's own reason: {}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn traces_from_a_store_that_keeps_none_is_an_error() {
+    let r = cli(&["traces", "some-thread", "--store", "memory"], None).await;
+    one_line_fix(&r, 3, &["traces_not_kept"], "memory store");
+    assert!(r.stdout.is_empty());
 }

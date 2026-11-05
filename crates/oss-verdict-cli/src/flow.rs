@@ -61,6 +61,11 @@ pub struct Options {
     /// Freeze the contract if it is not frozen yet. Only for a throwaway
     /// in-memory store.
     pub freeze: bool,
+    /// The trace thread of the agent whose work this is (its
+    /// `gen_ai.conversation.id` or `verdict.thread.id`), recorded on the
+    /// attempt so a later correction in that thread finds this verdict.
+    /// `None` records the contract's thread.
+    pub trace_thread: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +184,13 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             "these files were already judged in {}; nothing was rerun",
             opts.env
         ));
+        if let Some(t) = &opts.trace_thread {
+            r.notes.push(format!(
+                "trace thread {t} was not recorded: the verdict was made by an earlier run. \
+                 If this work comes back, record it with `oss-verdict outcome {} boomerang`",
+                r.record["id"]
+            ));
+        }
         settle(&mut r, &BTreeSet::new());
         return Ok(r);
     }
@@ -191,6 +203,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let mut could_not_run = Vec::new();
+    let sh = check::sh()?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
@@ -203,7 +216,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 o.id
             ),
         })?;
-        match check::run(check, &p.dir, opts.echo).await {
+        match check::run(&sh, check, &p.dir, opts.echo).await {
             Ok(outcome) => {
                 outcomes.insert(id, outcome);
             }
@@ -243,7 +256,10 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let attempt_id = fresh_attempt_id(artifact.digest(), &opts.env);
     let attempt = NewAttempt {
         id: attempt_id.clone(),
-        thread_id: c.thread.clone(),
+        thread_id: opts
+            .trace_thread
+            .clone()
+            .unwrap_or_else(|| c.thread.clone()),
         contract_id: contract.id,
         tenant_id: p.tenant.clone(),
         project_id: c.project.clone(),
@@ -364,7 +380,7 @@ pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<O
 }
 
 /// The verdict for `artifact` in `env`, if there is one: for example the
-/// files of a commit, from [`artifact::at_commit`].
+/// files of a commit, from [`artifact::at_tree`].
 pub async fn show_artifact(
     api: &Api,
     p: &Project,

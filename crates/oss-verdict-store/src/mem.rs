@@ -2,8 +2,9 @@
 
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewVerdict, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredVerdict,
+    NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
+    OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    StoredEvidence, StoredOutcome, StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ pub struct MemStore {
     artifacts: Mutex<Vec<StoredArtifact>>,
     evidence: Mutex<Vec<StoredEvidence>>,
     verdicts: Mutex<Vec<StoredVerdict>>,
+    outcomes: Mutex<Vec<StoredOutcome>>,
     idem: Mutex<IdemMap>,
 }
 
@@ -260,7 +262,7 @@ impl Store for MemStore {
             || v.obligations
                 .iter()
                 .any(|o| !states.contains(&o.state.as_str()))
-            || (v.decision == "accept") != v.accepted_scope.is_some()
+            || v.accepted() != v.accepted_scope.is_some()
         {
             return Err(StoreError::Conflict(
                 "a verdict needs a known decision and states, and a scope exactly on accept".into(),
@@ -341,6 +343,197 @@ impl Store for MemStore {
             })
             .take(f.limit as usize)
             .cloned()
+            .collect())
+    }
+
+    async fn get_verdict_by_id(
+        &self,
+        tenant_id: &str,
+        id: i64,
+    ) -> Result<Option<StoredVerdict>, StoreError> {
+        self.up()?;
+        Ok(self
+            .verdicts
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|v| v.id == id && v.verdict.tenant_id == tenant_id)
+            .cloned())
+    }
+
+    async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError> {
+        self.up()?;
+        if (o.source == OutcomeSource::Trace) != o.trace_event_id.is_some() {
+            return Err(StoreError::Conflict(
+                "a trace outcome, and only one, names its trace event".into(),
+            ));
+        }
+        let accepted = self.verdicts.lock().expect("lock").iter().any(|v| {
+            v.id == o.verdict_id && v.verdict.tenant_id == o.tenant_id && v.verdict.accepted()
+        });
+        if !accepted {
+            return Err(StoreError::Conflict(
+                "outcome references no accepted verdict in its organization".into(),
+            ));
+        }
+        let mut all = self.outcomes.lock().expect("lock");
+        if let Some(ev) = &o.trace_event_id {
+            if all
+                .iter()
+                .any(|s| s.outcome.trace_event_id.as_ref() == Some(ev))
+            {
+                return Err(StoreError::Conflict("trace event already recorded".into()));
+            }
+        }
+        let s = StoredOutcome {
+            id: all.len() as i64 + 1,
+            outcome: o,
+            recorded_at: chrono::Utc::now(),
+        };
+        all.push(s.clone());
+        Ok(s)
+    }
+
+    async fn outcomes_for_verdict(
+        &self,
+        tenant_id: &str,
+        verdict_id: i64,
+    ) -> Result<Vec<StoredOutcome>, StoreError> {
+        self.up()?;
+        Ok(self
+            .outcomes
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|s| s.outcome.tenant_id == tenant_id && s.outcome.verdict_id == verdict_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn observed_accepts(
+        &self,
+        tenant_id: &str,
+        observed_before: chrono::DateTime<chrono::Utc>,
+        limit: u32,
+    ) -> Result<ObservedAccepts, StoreError> {
+        self.up()?;
+        let boomerangs: std::collections::HashSet<i64> = self
+            .outcomes
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|o| {
+                o.outcome.tenant_id == tenant_id && o.outcome.label == OutcomeLabel::Boomerang
+            })
+            .map(|o| o.outcome.verdict_id)
+            .collect();
+        // One piece of work per (contract, files): its first accept, and the
+        // first of its accepts that came back.
+        type Work = (chrono::DateTime<chrono::Utc>, i64, Option<i64>);
+        let mut work: HashMap<(i64, String), Work> = HashMap::new();
+        for v in self.verdicts.lock().expect("lock").iter() {
+            if v.verdict.tenant_id != tenant_id || !v.verdict.accepted() {
+                continue;
+            }
+            let back = boomerangs.contains(&v.id).then_some(v.id);
+            let e = work
+                .entry((v.verdict.contract_id, v.verdict.artifact_digest.clone()))
+                .or_insert((v.issued_at, v.id, back));
+            e.0 = e.0.min(v.issued_at);
+            e.1 = e.1.min(v.id);
+            e.2 = match (e.2, back) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        let mut work: Vec<Work> = work.into_values().collect();
+        work.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        let mut out = ObservedAccepts::default();
+        for (first_at, first_verdict_id, boomerang_verdict_id) in work {
+            if first_at > observed_before {
+                out.pending += 1;
+                out.came_back += i64::from(boomerang_verdict_id.is_some());
+            } else if out.accepts.len() < limit as usize {
+                out.accepts.push(ObservedAccept {
+                    first_verdict_id,
+                    boomerang_verdict_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn accepts_from_trace_thread(
+        &self,
+        thread: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        limit: u32,
+    ) -> Result<Vec<TraceAccept>, StoreError> {
+        self.up()?;
+        // An attempt whose thread is its contract's own is not on a trace thread.
+        let contract_threads: HashMap<(String, i64), String> = self
+            .contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|c| {
+                (
+                    (c.contract.key.tenant.clone(), c.id),
+                    c.contract.key.thread.clone(),
+                )
+            })
+            .collect();
+        let on_thread: std::collections::HashSet<(String, String)> = self
+            .attempts
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|a| a.attempt.thread_id == thread)
+            .filter(|a| {
+                contract_threads.get(&(a.attempt.tenant_id.clone(), a.attempt.contract_id))
+                    != Some(&a.attempt.thread_id)
+            })
+            .map(|a| (a.attempt.tenant_id.clone(), a.attempt.id.clone()))
+            .collect();
+        // The (organization, contract, files) those attempts gave evidence for.
+        let work: std::collections::HashSet<(String, i64, String)> = self
+            .evidence
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|e| {
+                on_thread.contains(&(e.evidence.tenant_id.clone(), e.evidence.attempt_id.clone()))
+            })
+            .map(|e| {
+                (
+                    e.evidence.tenant_id.clone(),
+                    e.evidence.contract_id,
+                    e.evidence.artifact_digest.clone(),
+                )
+            })
+            .collect();
+        let mut found: Vec<&StoredVerdict> = Vec::new();
+        let verdicts = self.verdicts.lock().expect("lock");
+        found.extend(verdicts.iter().filter(|v| {
+            v.verdict.accepted()
+                && v.issued_at <= at
+                && work.contains(&(
+                    v.verdict.tenant_id.clone(),
+                    v.verdict.contract_id,
+                    v.verdict.artifact_digest.clone(),
+                ))
+        }));
+        found.sort_by(|a, b| (b.issued_at, b.id).cmp(&(a.issued_at, a.id)));
+        // The newest per organization.
+        let mut seen = std::collections::HashSet::new();
+        Ok(found
+            .into_iter()
+            .filter(|v| seen.insert(v.verdict.tenant_id.clone()))
+            .take(limit as usize)
+            .map(|v| TraceAccept {
+                tenant_id: v.verdict.tenant_id.clone(),
+                verdict_id: v.id,
+            })
             .collect())
     }
 

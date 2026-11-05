@@ -8,10 +8,16 @@
 //! - `OSS_VERDICT_CLICKHOUSE_DATABASE`: the database holding `otel_traces`
 //!   (default `otel`).
 //! - `OSS_VERDICT_TRACE_POLL_SECS`: how often to read new spans (default 10).
-//! - `OSS_VERDICT_TRACE_OVERLAP_SECS`: how far back each read starts, to catch
-//!   spans that arrive late (default 600).
+//! - `OSS_VERDICT_TRACE_OVERLAP_SECS`: the overlap, how far before the last
+//!   span read each read starts, to catch spans that reach ClickHouse late
+//!   (default 600).
+//! - `OSS_VERDICT_TRACE_MAX_SPAN_SECS`: how long a span may last and still be
+//!   sure to be read (default 86400); a longer one may be missed.
 
-use oss_verdict_store::{ClickHouseOtelReader, FactStore, StoreError, StoreUrl, TraceFeed};
+use oss_verdict_server::traces::{self, Feed, FeedHealth};
+use oss_verdict_store::{
+    ClickHouseOtelReader, FactStore, PollReport, ProbeCause, Store, StoreUrl, TraceFeed,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,23 +54,79 @@ async fn serve() -> Result<(), String> {
         .open_with_facts(migrate)
         .await
         .map_err(|e| e.to_string())?;
+    let mut feed = None;
     if let Some(t) = traces {
         let facts = facts.clone().ok_or_else(|| {
             "OSS_VERDICT_CLICKHOUSE_URL needs a Postgres store: traces are kept there".to_owned()
         })?;
-        tokio::spawn(follow(t, facts));
+        // Refused credentials stop the service now. Anything else (a host
+        // that is not up yet, a table the Collector has not created yet,
+        // columns the reader does not expect) is logged, and the loop retries.
+        match t.reader.probe().await {
+            Ok(()) => {}
+            Err(e) if e.access_refused() => {
+                return Err(format!(
+                    "cannot read traces from {}: {e}\ncheck the user and password in \
+                     OSS_VERDICT_CLICKHOUSE_URL, and that the user may read otel_traces",
+                    t.at
+                ))
+            }
+            Err(e) => {
+                let check = match e.cause() {
+                    ProbeCause::Unreachable => {
+                        "; check the host and port in OSS_VERDICT_CLICKHOUSE_URL"
+                    }
+                    ProbeCause::NoDatabase => "; check OSS_VERDICT_CLICKHOUSE_DATABASE",
+                    ProbeCause::NoTable => {
+                        "; the Collector creates otel_traces when it first writes, or check \
+                         OSS_VERDICT_CLICKHOUSE_DATABASE"
+                    }
+                    ProbeCause::ColumnsDiffer => {
+                        "; otel_traces does not have the columns of the Collector's ClickHouse \
+                         exporter that this service reads"
+                    }
+                    ProbeCause::AccessRefused | ProbeCause::Other => "",
+                };
+                tracing::warn!(
+                    clickhouse = %t.at,
+                    "cannot read traces yet, retrying: {e}{check}"
+                )
+            }
+        }
+        let health: Feed = Arc::new(std::sync::Mutex::new(FeedHealth::new(
+            t.poll.as_secs(),
+            POLL_DEADLINE.as_secs(),
+            now_nanos() / 1_000_000_000,
+        )));
+        feed = Some(health.clone());
+        let poll = t.poll;
+        let looping = tokio::spawn(follow(t, facts.clone(), health.clone()));
+        // Linking runs on its own, so a slow store cannot hold up reading.
+        let linking = tokio::spawn(link(poll, store.clone(), facts.clone(), health.clone()));
+        tokio::spawn(async move {
+            let why = match looping.await {
+                Ok(()) => "trace reading stopped".to_owned(),
+                Err(e) => format!("trace reading stopped: {e}"),
+            };
+            tracing::error!("{why}");
+            linking.abort();
+            traces::health(&health).stop(why);
+        });
     }
     let addr = std::env::var("OSS_VERDICT_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {}", e.kind()))?;
     tracing::info!(%addr, store = %url.redacted(), "listening");
-    axum::serve(listener, oss_verdict_server::app_with_facts(store, facts))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| e.to_string())
+    axum::serve(
+        listener,
+        oss_verdict_server::app_with_facts(store, facts, feed),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 struct TraceSettings {
@@ -80,6 +142,13 @@ impl TraceSettings {
         let Ok(url) = std::env::var("OSS_VERDICT_CLICKHOUSE_URL") else {
             return Ok(None);
         };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(
+                "OSS_VERDICT_CLICKHOUSE_URL must be ClickHouse's HTTP endpoint, starting with \
+                 http:// or https://"
+                    .into(),
+            );
+        }
         let db = std::env::var("OSS_VERDICT_CLICKHOUSE_DATABASE").unwrap_or_else(|_| "otel".into());
         if db.is_empty() || !db.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(format!(
@@ -96,7 +165,10 @@ impl TraceSettings {
         };
         let poll = secs("OSS_VERDICT_TRACE_POLL_SECS", 10)?.max(1);
         let overlap = secs("OSS_VERDICT_TRACE_OVERLAP_SECS", 600)?;
-        let reader = ClickHouseOtelReader::from_url(&url, &db).map_err(|e| e.to_string())?;
+        let max_span = secs("OSS_VERDICT_TRACE_MAX_SPAN_SECS", 86_400)?;
+        let reader = ClickHouseOtelReader::from_url(&url, &db)
+            .map_err(|e| format!("OSS_VERDICT_CLICKHOUSE_URL: {e}"))?
+            .with_max_span(nanos(max_span));
         Ok(Some(Self {
             reader,
             at: format!(
@@ -104,30 +176,136 @@ impl TraceSettings {
                 oss_verdict_store::redact_url(&url).trim_end_matches('/')
             ),
             poll: Duration::from_secs(poll),
-            overlap_nanos: i64::try_from(overlap.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX),
+            overlap_nanos: nanos(overlap),
         }))
     }
 }
 
-/// Read new spans into the fact store for as long as the server runs. An
-/// outage is retried on the next poll; nothing here stops the API.
-async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>) {
+fn nanos(secs: u64) -> i64 {
+    i64::try_from(secs.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX)
+}
+
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// The most one poll may take before it counts as failed and starts again.
+const POLL_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Read new spans into the fact store for as long as the server runs. A
+/// failed poll is retried on the next; nothing here stops the API. How it is
+/// going is kept in `health`, which `/v1/traces/status` shows.
+async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>, health: Feed) {
     tracing::info!(clickhouse = %t.at, "reading traces");
-    let mut feed = TraceFeed::new(oss_verdict_server::traces::SOURCE, t.overlap_nanos, 1000);
+    let mut feed = TraceFeed::new(traces::SOURCE, t.overlap_nanos, 1000);
     loop {
-        match feed.poll(&t.reader, facts.as_ref()).await {
-            Ok(s) if s.spans_inserted + s.events_inserted + s.spans_quarantined > 0 => {
-                tracing::info!(
-                    spans = s.spans_inserted,
-                    events = s.events_inserted,
-                    quarantined = s.spans_quarantined + s.events_quarantined,
-                    "traces read"
-                );
+        // What a poll did is reported even when it stopped part way.
+        let (r, polled) = traces::poll_once(
+            &mut feed,
+            &t.reader,
+            facts.as_ref(),
+            now_nanos(),
+            POLL_DEADLINE,
+            &health,
+        )
+        .await;
+        log_report(&r);
+        // An outage is a warning until it has lasted a while.
+        if let traces::Polled::Failed { failure: f, .. } = polled {
+            if f.alarming {
+                tracing::error!("reading traces, retrying: {}", f.message)
+            } else {
+                tracing::warn!("reading traces, retrying: {}", f.message)
             }
-            Ok(_) => {}
-            Err(StoreError::Unavailable(m)) => tracing::warn!("traces: unavailable, retrying: {m}"),
-            Err(e) => tracing::error!("traces: {e}"),
         }
         tokio::time::sleep(t.poll).await;
+    }
+}
+
+/// Turn new post-acceptance corrections into boomerang outcomes, once every
+/// `every`, for as long as the server runs. Each pass reads only the
+/// corrections stored since the last one. A pass that fails is logged and
+/// retried; what it did before failing is still logged and counted.
+async fn link(every: Duration, store: Arc<dyn Store>, facts: Arc<dyn FactStore>, health: Feed) {
+    let mut linker = oss_verdict_server::outcomes::Linker::default();
+    loop {
+        let passed =
+            tokio::time::timeout(POLL_DEADLINE, linker.pass(store.as_ref(), facts.as_ref())).await;
+        let (report, failed) = match passed {
+            Ok(Ok(r)) => (r, None),
+            Ok(Err(e)) => (linker.take_report(), Some(e)),
+            Err(_) => (
+                linker.take_report(),
+                Some(oss_verdict_store::StoreError::Unavailable(format!(
+                    "a linking pass took over {} seconds and was stopped",
+                    POLL_DEADLINE.as_secs()
+                ))),
+            ),
+        };
+        for l in &report.recorded {
+            tracing::info!(
+                event_id = %l.event_id,
+                tenant = %l.tenant_id,
+                verdict = l.verdict_id,
+                "correction after acceptance recorded as a boomerang"
+            );
+        }
+        for u in &report.unlinked {
+            tracing::warn!(
+                event_id = %u.event_id,
+                thread = %u.thread_id,
+                reason = %u.reason,
+                "correction after acceptance not linked"
+            );
+        }
+        match &failed {
+            Some(e @ oss_verdict_store::StoreError::Unavailable(_)) => {
+                tracing::warn!("linking corrections, retrying: {e}")
+            }
+            Some(e) => tracing::error!("linking corrections, retrying: {e}"),
+            None => {}
+        }
+        traces::health(&health).linking.record(
+            report.recorded.len(),
+            report.unlinked.len(),
+            failed.map(|e| e.to_string()),
+            now_nanos() / 1_000_000_000,
+        );
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Log what a poll stored, and each row it passed.
+fn log_report(r: &PollReport) {
+    let s = r.stats;
+    if s.spans_inserted + s.events_inserted + s.spans_quarantined + s.events_quarantined > 0 {
+        tracing::info!(
+            spans = s.spans_inserted,
+            events = s.events_inserted,
+            quarantined = s.spans_quarantined + s.events_quarantined,
+            "traces read"
+        );
+    }
+    for x in &r.rejected {
+        match &x.event {
+            Some(event) => tracing::error!(
+                trace_id = %x.position.trace_id,
+                span_id = %x.position.span_id,
+                event_name = %event.name,
+                event_id = %event.id,
+                reason = %x.reason,
+                "trace event not stored; the rest of its span is"
+            ),
+            None => tracing::error!(
+                trace_id = %x.position.trace_id,
+                span_id = %x.position.span_id,
+                end_unix_nano = x.position.end_unix_nano,
+                reason = %x.reason,
+                "trace span not stored"
+            ),
+        }
     }
 }

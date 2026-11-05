@@ -15,17 +15,17 @@ The person decides what "done" means; the agent proves it. The obligations are f
 
 A verdict is final for its files in its environment: running again on unchanged files reprints it. The agent gets a new verdict by changing the files, not by retrying.
 
-To keep freezing in your hands, deny it to Claude in `.claude/settings.json`:
+To keep freezing contracts and marking accepted work `clean` in your hands, deny both to Claude in `.claude/settings.json`:
 
 ```json
 {
   "permissions": {
-    "deny": ["Bash(oss-verdict freeze *)"]
+    "deny": ["Bash(oss-verdict freeze *)", "Bash(oss-verdict outcome * clean*)"]
   }
 }
 ```
 
-This stops Claude's Bash tool from running `oss-verdict freeze`, including inside a compound command. It is not a security boundary: the same command run from a script, through `sh -c` or by its full path is not matched ([Claude Code permissions](https://code.claude.com/docs/en/permissions)).
+This stops Claude's Bash tool from running `oss-verdict freeze` or recording a `clean` outcome, including inside a compound command; it can still record a `boomerang` on work it had to fix. A boomerang whose note contains " clean" is denied too, and a quoted `'clean'` is not matched. It is not a security boundary: the same command run from a script, through `sh -c` or by its full path is not matched ([Claude Code permissions](https://code.claude.com/docs/en/permissions)).
 
 ## The next task
 

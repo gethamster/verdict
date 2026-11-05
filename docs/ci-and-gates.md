@@ -1,10 +1,10 @@
 # CI and merge gates
 
-oss-verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to fingerprint the files, so this works the same with GitHub, Walgit, Gitea, a bare repository, or no git at all.
+oss-verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to fingerprint the files and, for `show --commit`, to read the contract from a commit, so this works the same with GitHub, Gitea, a self-hosted git server, a bare repository, or no git at all.
 
 ## Two setups
 
-- **A shared service (a real gate).** An [`oss-verdict-server`](server.md) keeps contracts frozen before the work. CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So the change cannot rewrite what "done" means.
+- **A shared service (a real gate).** An [`oss-verdict-server`](server.md) keeps contracts frozen before the work. CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So a change cannot write a new definition of "done". It could still point its contract file at a different frozen one, such as an older version, so a gate also checks that the contract file is the one on the protected branch (below).
 - **No service (a report).** `oss-verdict run --store memory` freezes the contract from the checkout and runs it. Nothing is kept, and a change can edit its own contract, so treat the result as a report, not a gate.
 
 ## Any CI
@@ -57,18 +57,24 @@ jobs:
 
 ## A merge gate on any git server
 
-Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to Walgit or a bare repository), read the verdict for that exact commit:
+Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to a self-hosted git server or a bare repository), read the verdict for that exact commit:
 
 ```sh
+# BASE is the protected branch's current commit. The contract must be the one on
+# that branch: a change to it is reviewed and frozen on its own (see below).
+git -C REPO diff --quiet "$BASE" "$COMMIT" -- .oss-verdict/contract.toml || exit 3
 oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_SERVER set
 # Promote only on exit 0.
 ```
 
+- A change to the contract fails this check by design. Freeze the new version, then merge that change through review without this gate; the next commit is judged under it.
+- For a project in a subdirectory, use its path (`sub/.oss-verdict/contract.toml`) and pass `--contract sub/.oss-verdict/contract.toml REPO`.
 - `REPO` is a work tree or a bare repository. Nothing is checked out: the commit's files are fingerprinted from git, and its contract is read from the commit.
 - `show` runs no checks. It reads the verdict that CI recorded for those files in that environment.
-- Exit 2 means the commit has no verdict in that environment yet: run CI on it first.
+- Exit 2 means no accept or reject for that commit in that environment: CI has not run on it, its contract version was never frozen, or the verdict needs more evidence.
 
 ## What to trust
 
 - The service has no authentication. Anyone who can reach it can freeze a contract, so keep it on a private network and keep freezing to the people or job you trust. [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
 - With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.
+- A job that runs the change's own workflow file can reach the service, so it could freeze a contract of its own. For a gate, freeze from a job the change cannot edit, and gate on the protected branch's contract as above.

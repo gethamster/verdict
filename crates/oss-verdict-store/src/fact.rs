@@ -10,6 +10,7 @@ use crate::canon::{EventFact, SpanFact};
 use crate::otlp::RawSpan;
 use crate::StoreError;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 /// What happened when a fact was offered to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +54,13 @@ pub struct EventConflict {
 /// Canonical state built from raw OTel. Implementations must be idempotent:
 /// offering the same fact twice is `DuplicateIdentical`, never a second row.
 #[async_trait]
-pub trait FactStore: Send + Sync + 'static {
+pub trait FactStore: Send + Sync {
     async fn upsert_span(&self, fact: &SpanFact) -> Result<UpsertOutcome, StoreError>;
     async fn upsert_event(&self, fact: &EventFact) -> Result<UpsertOutcome, StoreError>;
 
     /// Count of distinct span identities stored.
     async fn span_count(&self) -> Result<i64, StoreError>;
-    /// Count of distinct model calls, deduped on `supabuild.idempotency_key`:
+    /// Count of distinct model calls, deduped on `verdict.idempotency_key`:
     /// a retried attempt arriving as two span ids counts once. A call without
     /// a key counts once per span.
     async fn model_call_count(&self) -> Result<i64, StoreError>;
@@ -71,14 +72,34 @@ pub trait FactStore: Send + Sync + 'static {
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError>;
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError>;
 
-    /// What the traces say about one `supabuild.thread.id`.
+    /// What the traces say about one thread.
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
+
+    /// The `verdict.correction` events marked `post_acceptance` that have a
+    /// thread and a time, in the order this store first stored them; with
+    /// `since`, only those first stored at or after it, by this store's clock.
+    async fn corrections_after_acceptance(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TraceCorrection>, StoreError>;
 }
 
-/// What the traces say about one thread: its spans, its model calls (each
-/// counted once, by `supabuild.idempotency_key`, with that call's tokens and
-/// cost), the checks its spans report, and its events.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+/// Accepted work that a trace says had to be corrected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCorrection {
+    pub event_id: String,
+    pub thread_id: String,
+    pub cites: Option<String>,
+    pub time_unix_nano: i64,
+    /// When this store first stored the event, by the store's own clock.
+    pub seen_at: DateTime<Utc>,
+}
+
+/// What the traces say about one thread (`verdict.thread.id`, else
+/// `gen_ai.conversation.id`): its spans, its model calls (each counted once,
+/// by `verdict.idempotency_key` when spans carry one, with the usage of the
+/// attempt that reported it), the checks its spans report, and its events.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadSummary {
     pub thread_id: String,
     pub spans: i64,
@@ -86,14 +107,16 @@ pub struct ThreadSummary {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
-    pub cost_usd: f64,
+    /// Total cost, when any call reported one (`verdict.cost.usd`); no
+    /// OpenTelemetry convention covers cost yet.
+    pub cost_usd: Option<f64>,
     /// Every model the thread called, sorted.
     pub models: Vec<String>,
-    /// `supabuild.check` spans, in time order.
+    /// Spans that carry `check.id` (normally `verdict.check`), in time order.
     pub checks: Vec<TraceCheck>,
     /// How many of each event, by name.
     pub events: std::collections::BTreeMap<String, i64>,
-    /// `supabuild.correction` events marked `post_acceptance`: accepted work
+    /// `verdict.correction` events marked `post_acceptance`: accepted work
     /// that had to be corrected.
     pub corrections_after_acceptance: i64,
     pub first_unix_nano: Option<i64>,
@@ -101,7 +124,7 @@ pub struct ThreadSummary {
 }
 
 /// A check result reported by a span.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TraceCheck {
     pub contract_id: Option<String>,
     pub check_id: String,
@@ -122,14 +145,14 @@ pub struct IngestStats {
 }
 
 impl IngestStats {
-    fn record_span(&mut self, o: UpsertOutcome) {
+    pub(crate) fn record_span(&mut self, o: UpsertOutcome) {
         match o {
             UpsertOutcome::Inserted => self.spans_inserted += 1,
             UpsertOutcome::DuplicateIdentical => self.spans_duplicate += 1,
             UpsertOutcome::Quarantined => self.spans_quarantined += 1,
         }
     }
-    fn record_event(&mut self, o: UpsertOutcome) {
+    pub(crate) fn record_event(&mut self, o: UpsertOutcome) {
         match o {
             UpsertOutcome::Inserted => self.events_inserted += 1,
             UpsertOutcome::DuplicateIdentical => self.events_duplicate += 1,
@@ -173,6 +196,8 @@ fn record_once<T: PartialEq>(list: &mut Vec<T>, conflict: T) -> UpsertOutcome {
 pub struct MemFactStore {
     spans: std::sync::Mutex<std::collections::HashMap<(String, String), SpanFact>>,
     events: std::sync::Mutex<std::collections::HashMap<String, EventFact>>,
+    /// When each event was first stored.
+    seen: std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
     conflicts: std::sync::Mutex<Vec<SpanConflict>>,
     event_conflicts: std::sync::Mutex<Vec<EventConflict>>,
     checkpoints: std::sync::Mutex<std::collections::HashMap<String, Checkpoint>>,
@@ -214,6 +239,10 @@ impl FactStore for MemFactStore {
         match events.get(&fact.event_id) {
             None => {
                 events.insert(fact.event_id.clone(), fact.clone());
+                self.seen
+                    .lock()
+                    .expect("lock")
+                    .insert(fact.event_id.clone(), Utc::now());
                 Ok(UpsertOutcome::Inserted)
             }
             Some(existing) if existing.payload_hash == fact.payload_hash => {
@@ -239,10 +268,7 @@ impl FactStore for MemFactStore {
         let keys: std::collections::HashSet<String> = spans
             .values()
             .filter(|f| f.is_model_call)
-            .map(|f| match &f.idempotency_key {
-                Some(k) => format!("key:{k}"),
-                None => format!("span:{}:{}", f.trace_id, f.span_id),
-            })
+            .map(call_key)
             .collect();
         Ok(keys.len() as i64)
     }
@@ -291,9 +317,12 @@ impl FactStore for MemFactStore {
             last_unix_nano: spans.iter().map(|f| f.end_unix_nano).max(),
             ..Default::default()
         };
-        // One model call per key: the earliest span carries its usage.
+        // One model call per key. Its usage is the earliest attempt that
+        // reported any: a failed first attempt usually reports none.
         let mut calls = std::collections::BTreeSet::new();
-        for f in spans.iter().filter(|f| f.is_model_call) {
+        let mut by_usage: Vec<&SpanFact> = spans.iter().filter(|f| f.is_model_call).collect();
+        by_usage.sort_by_key(|f| !has_usage(f));
+        for f in by_usage {
             if !calls.insert(call_key(f)) {
                 continue;
             }
@@ -301,7 +330,9 @@ impl FactStore for MemFactStore {
             s.input_tokens += f.input_tokens.unwrap_or(0);
             s.output_tokens += f.output_tokens.unwrap_or(0);
             s.cached_tokens += f.cached_tokens.unwrap_or(0);
-            s.cost_usd += f.cost_usd.unwrap_or(0.0);
+            if let Some(c) = f.cost_usd {
+                *s.cost_usd.get_or_insert(0.0) += c;
+            }
         }
         let models: std::collections::BTreeSet<String> = spans
             .iter()
@@ -334,6 +365,48 @@ impl FactStore for MemFactStore {
         }
         Ok(s)
     }
+
+    async fn corrections_after_acceptance(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TraceCorrection>, StoreError> {
+        let mut out: Vec<TraceCorrection> = self
+            .corrections()
+            .into_iter()
+            .filter(|c| since.is_none_or(|t| c.seen_at >= t))
+            .collect();
+        out.sort_by(|a, b| (a.seen_at, &a.event_id).cmp(&(b.seen_at, &b.event_id)));
+        Ok(out)
+    }
+}
+
+impl MemFactStore {
+    fn corrections(&self) -> Vec<TraceCorrection> {
+        let seen = self.seen.lock().expect("lock");
+        self.events
+            .lock()
+            .expect("lock")
+            .values()
+            .filter(|e| {
+                e.event_name == oss_verdict_schema::attrs::event::CORRECTION
+                    && e.post_acceptance == Some(true)
+            })
+            .filter_map(|e| {
+                Some(TraceCorrection {
+                    event_id: e.event_id.clone(),
+                    thread_id: e.thread_id.clone()?,
+                    cites: e.cites.clone(),
+                    time_unix_nano: e.time_unix_nano,
+                    seen_at: seen[&e.event_id],
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether a span reports any usage.
+fn has_usage(f: &SpanFact) -> bool {
+    f.input_tokens.is_some() || f.output_tokens.is_some() || f.cost_usd.is_some()
 }
 
 /// What makes two model-call spans the same call: the idempotency key, else

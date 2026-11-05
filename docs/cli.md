@@ -6,8 +6,10 @@
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
-| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). |
-| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread, from a service or Postgres store that keeps them. Exits 2 when the thread has none. |
+| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. |
+| `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
+| `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
+| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
 | `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 
@@ -51,12 +53,12 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ## Checks
 
-- A check runs as `sh -c <run>` in the project directory, in a session of its own.
+- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in an absolute directory on PATH, so the files being judged cannot supply it.
 - **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
 - A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
 - Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
-- When a check's shell exits, its process group is killed.
+- When a check's shell exits, its process group is killed. [On Windows](#on-windows) it is a job object.
 - Checks must not write into the files they judge. If they do, the run stops with exit 3 and names what changed: commit lock files and git-ignore build output.
 
 ## The artifact
@@ -64,6 +66,8 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 The verdict judges the project's files, identified by a digest:
 
 - **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
+- Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
+- `git` is the first one in an absolute directory on PATH, like `sh`, so the files being judged cannot supply it.
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
@@ -76,11 +80,13 @@ A verdict is for one contract, one set of files and one environment. Once files 
 
 The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`). If two runs race and the verdict did not weigh this run's own evidence, the run exits 2 and says why.
 
+When an agent does the work and its spans reach a service that [reads traces](how-it-works.md#traces), pass its trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): its spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the run to that service (`--server`, or its Postgres with `--store`). A correction that agent's traces later mark as coming after acceptance then becomes a boomerang on this verdict. The thread is recorded only when the run records an attempt; a reprinted verdict keeps the thread of the run that made it.
+
 ## Where records are kept
 
 | Store | How to choose it |
 |---|---|
-| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux |
+| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux; `%LOCALAPPDATA%\oss-verdict` on Windows |
 | Another SQLite file | `--store sqlite://PATH` |
 | A Postgres database | `--store postgres://…`. Tables live in the `oss_verdict` schema, so a project's existing database can host them |
 | Nothing kept | `--store memory` |
@@ -88,7 +94,7 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 
 - Nothing is written into the project, and a store inside the judged files is refused.
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
-- In `sqlite://~/…`, `~` is your home directory.
+- In `sqlite://~/…`, `~` is your home directory: `$HOME`, else `%USERPROFILE%` on Windows. Without either, it is refused.
 - `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
 - Errors name what failed and how to fix it, never a password.
@@ -108,3 +114,17 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 | 4 | the store or service is unavailable | Retry. |
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted. Unknown and inconclusive states come from evidence posted through the [service's API](server.md).
+
+## On Windows
+
+Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a contract means the same as on macOS and Linux. The differences:
+
+- `sh` is the first `sh.exe` in an absolute directory on PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on PATH. Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
+- A check's input is empty, and reading `/dev/tty` in sh ends at once, but a Windows program that reads keys from the console itself waits until the check's timeout.
+- Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
+- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed.
+- Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
+- sh rewrites arguments that look like Unix paths (`/x`) when it starts a Windows program. Set `MSYS_NO_PATHCONV=1` in the check to pass them as written.
+- Files have no executable bit. Outside git every file's mode in the manifest is `100644`, so a project with executable files gets a different digest than on macOS or Linux. Under git, modes come from the index.
+- The default store is in `%LOCALAPPDATA%\oss-verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.

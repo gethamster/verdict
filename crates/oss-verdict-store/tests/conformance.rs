@@ -6,8 +6,8 @@ use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewVerdict, OpenError, PgStore, SqliteStore, Store, StoreError,
-    StoreUrl, VerdictObligationRow,
+    NewContract, NewEvidence, NewOutcome, NewVerdict, ObservedAccept, OpenError, OutcomeLabel,
+    OutcomeSource, PgStore, SqliteStore, Store, StoreError, StoreUrl, VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -511,6 +511,308 @@ async fn decisions(s: &S) {
     assert!(read(c5.id).await.obligations_citing("D-4").is_empty());
 }
 
+async fn outcomes(s: &S) {
+    let org = "out-org";
+    let c = s.insert_contract(contract(org, 1)).await.unwrap();
+    let accepted = s
+        .insert_verdict(verdict(org, c.id, "a", vec![]))
+        .await
+        .unwrap();
+    // The same files accepted in a second environment: the same work.
+    let accepted_elsewhere = s
+        .insert_verdict(verdict(org, c.id, "a2", vec![]))
+        .await
+        .unwrap();
+    let mut rejected = verdict(org, c.id, "b", vec![]);
+    rejected.decision = "reject".into();
+    rejected.accepted_scope = None;
+    let rejected = s.insert_verdict(rejected).await.unwrap();
+    assert_eq!(
+        s.get_verdict_by_id(org, accepted.id).await.unwrap(),
+        Some(accepted.clone())
+    );
+    assert_eq!(
+        s.get_verdict_by_id("elsewhere", accepted.id).await.unwrap(),
+        None
+    );
+
+    let outcome = |verdict_id, label, source, event: Option<&str>| NewOutcome {
+        tenant_id: org.into(),
+        verdict_id,
+        label,
+        source,
+        cites: Some("D-1".into()),
+        note: None,
+        trace_event_id: event.map(Into::into),
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    };
+    let manual = s
+        .insert_outcome(outcome(
+            accepted.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
+    // The boomerang lands on the other environment's verdict of the same work.
+    s.insert_outcome(outcome(
+        accepted_elsewhere.id,
+        OutcomeLabel::Boomerang,
+        OutcomeSource::Trace,
+        Some("ev1"),
+    ))
+    .await
+    .unwrap();
+    conflict(
+        s.insert_outcome(outcome(
+            accepted.id,
+            OutcomeLabel::Boomerang,
+            OutcomeSource::Trace,
+            Some("ev1"),
+        ))
+        .await,
+        "the same trace event twice",
+    );
+    conflict(
+        s.insert_outcome(outcome(
+            accepted.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Trace,
+            None,
+        ))
+        .await,
+        "a trace outcome without its event",
+    );
+    conflict(
+        s.insert_outcome(outcome(
+            accepted.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Manual,
+            Some("ev-manual"),
+        ))
+        .await,
+        "a manual outcome naming a trace event",
+    );
+    conflict(
+        s.insert_outcome(outcome(
+            rejected.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Manual,
+            None,
+        ))
+        .await,
+        "a verdict that did not accept",
+    );
+    let mut foreign = outcome(
+        accepted.id,
+        OutcomeLabel::Clean,
+        OutcomeSource::Manual,
+        None,
+    );
+    foreign.tenant_id = "elsewhere".into();
+    conflict(
+        s.insert_outcome(foreign).await,
+        "a verdict in another organization",
+    );
+    // Another organization's accepted verdict cannot take an event already recorded.
+    let other = "out-other";
+    let oc = s.insert_contract(contract(other, 1)).await.unwrap();
+    let theirs = s
+        .insert_verdict(verdict(other, oc.id, "a", vec![]))
+        .await
+        .unwrap();
+    let mut again = outcome(
+        theirs.id,
+        OutcomeLabel::Boomerang,
+        OutcomeSource::Trace,
+        Some("ev1"),
+    );
+    again.tenant_id = other.into();
+    conflict(
+        s.insert_outcome(again).await,
+        "one trace event in two organizations",
+    );
+    assert_eq!(
+        s.outcomes_for_verdict(org, accepted.id).await.unwrap(),
+        vec![manual],
+        "exactly as stored"
+    );
+
+    // Work counts once its first accept is older than the window, whatever
+    // was recorded before then.
+    let mut later = verdict(org, c.id, "c", vec![]);
+    later.artifact_digest = "sha256:later".into();
+    let later = s.insert_verdict(later).await.unwrap();
+    s.insert_outcome(outcome(
+        later.id,
+        OutcomeLabel::Clean,
+        OutcomeSource::Manual,
+        None,
+    ))
+    .await
+    .unwrap();
+    let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
+    let o = s.observed_accepts(org, week_ago, 1).await.unwrap();
+    assert_eq!(
+        (o.accepts, o.pending, o.came_back),
+        (vec![], 2, 1),
+        "nothing observed yet, one piece already came back, and the limit caps \
+         only what is observed"
+    );
+    let o = s.observed_accepts(org, later.issued_at, 50).await.unwrap();
+    assert_eq!(
+        o.accepts.first().map(|a| a.first_verdict_id),
+        Some(later.id),
+        "work accepted exactly at the window's edge is observed"
+    );
+    assert_eq!(o.pending, 0, "and not also pending");
+    let soon = chrono::Utc::now() + chrono::Duration::hours(1);
+    let o = s.observed_accepts(org, soon, 50).await.unwrap();
+    assert_eq!(
+        o.accepts,
+        [
+            ObservedAccept {
+                first_verdict_id: later.id,
+                boomerang_verdict_id: None
+            },
+            ObservedAccept {
+                first_verdict_id: accepted.id,
+                boomerang_verdict_id: Some(accepted_elsewhere.id)
+            },
+        ],
+        "newest first, each environment's accept of the same files counted once, \
+         and the reject never"
+    );
+    assert_eq!((o.pending, o.came_back), (0, 0));
+    assert_eq!(
+        s.observed_accepts(org, soon, 1).await.unwrap().accepts,
+        [ObservedAccept {
+            first_verdict_id: later.id,
+            boomerang_verdict_id: None
+        }],
+        "the newest, and a clean label is not a boomerang"
+    );
+
+    // The trace link: accepted verdicts whose files an attempt on the trace
+    // thread gave evidence for.
+    let mut a = attempt(org, "out-at", c.id);
+    a.thread_id = "conv-1".into();
+    s.insert_attempt(a).await.unwrap();
+    s.attach_evidence(
+        artifact(org, "sha256:a", "git_tree"),
+        evidence(org, c.id, "out-at", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    let from = |thread: &str, at| {
+        let s = s.clone();
+        let thread = thread.to_owned();
+        async move {
+            s.accepts_from_trace_thread(&thread, at, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| (t.tenant_id, t.verdict_id))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        from("conv-1", soon).await,
+        [(org.to_owned(), accepted_elsewhere.id)],
+        "the organization's newest accept; not the reject, nor files the thread did not touch"
+    );
+    assert_eq!(from("conv-1", week_ago).await, [], "nothing accepted yet");
+    assert_eq!(from("other-thread", soon).await, []);
+    // An attempt on its contract's own thread was not on a trace thread.
+    s.insert_attempt(attempt(org, "out-own", c.id))
+        .await
+        .unwrap();
+    s.attach_evidence(
+        artifact(org, "sha256:a", "git_tree"),
+        evidence(org, c.id, "out-own", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(from("t", soon).await, [], "the contract's own thread");
+    // The same thread id in another organization is reported too.
+    let mut b = attempt(other, "out-at", oc.id);
+    b.thread_id = "conv-1".into();
+    s.insert_attempt(b).await.unwrap();
+    s.attach_evidence(
+        artifact(other, "sha256:a", "git_tree"),
+        evidence(other, oc.id, "out-at", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    let found = from("conv-1", soon).await;
+    let orgs: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!((found.len(), orgs.len()), (2, 2), "one per organization");
+
+    // A piece of work is one set of files under one contract, observed from
+    // its first accept; a reject never counts.
+    let w = "out-work";
+    let c1 = s.insert_contract(contract(w, 1)).await.unwrap();
+    let mut q = contract(w, 1);
+    q.key.project = "q".into();
+    q.digest = "sha256:q".into();
+    let c2 = s.insert_contract(q).await.unwrap();
+    let first = s
+        .insert_verdict(verdict(w, c1.id, "linux", vec![]))
+        .await
+        .unwrap();
+    let again = s
+        .insert_verdict(verdict(w, c1.id, "mac", vec![]))
+        .await
+        .unwrap();
+    let other_contract = s
+        .insert_verdict(verdict(w, c2.id, "linux", vec![]))
+        .await
+        .unwrap();
+    let mut no = verdict(w, c1.id, "linux", vec![]);
+    no.artifact_digest = "sha256:rejected".into();
+    no.decision = "reject".into();
+    no.accepted_scope = None;
+    s.insert_verdict(no).await.unwrap();
+    let o = s.observed_accepts(w, first.issued_at, 50).await.unwrap();
+    assert_eq!(
+        (
+            o.accepts
+                .iter()
+                .map(|a| a.first_verdict_id)
+                .collect::<Vec<_>>(),
+            o.pending
+        ),
+        (vec![first.id], 1),
+        "observed from its first accept though accepted again since; the other \
+         contract's work still pending; the reject nowhere"
+    );
+    let o = s.observed_accepts(w, soon, 50).await.unwrap();
+    assert_eq!(
+        o.accepts
+            .iter()
+            .map(|a| a.first_verdict_id)
+            .collect::<Vec<_>>(),
+        [other_contract.id, first.id]
+    );
+    // The trace link follows the attempt's contract, not only its files.
+    let mut wa = attempt(w, "w-at", c1.id);
+    wa.thread_id = "conv-w".into();
+    s.insert_attempt(wa).await.unwrap();
+    s.attach_evidence(
+        artifact(w, "sha256:a", "git_tree"),
+        evidence(w, c1.id, "w-at", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        from("conv-w", soon).await,
+        [(w.to_owned(), again.id)],
+        "the newest accept of that contract's files, not the newer one under another contract"
+    );
+}
+
 async fn idempotency(s: &S) {
     assert_eq!(
         s.idem_claim("scope", "k", "h1").await.unwrap(),
@@ -547,6 +849,7 @@ async fn suite(s: S) {
     evidence_rules(&s).await;
     verdicts(&s).await;
     decisions(&s).await;
+    outcomes(&s).await;
     idempotency(&s).await;
 }
 
@@ -591,7 +894,7 @@ async fn a_newer_schema_is_refused() {
     .execute(s.pool())
     .await
     .unwrap();
-    s.close().await;
+    s.close().await.unwrap();
     let path = dir.path().join("verdicts.db");
     let url = StoreUrl::parse(&format!("sqlite://{}", path.display())).unwrap();
     match url.open(true).await {
@@ -600,6 +903,51 @@ async fn a_newer_schema_is_refused() {
         }
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
+}
+
+/// Once closed, the file alone holds every record, even while another
+/// connection is reading it (which keeps the connections closing from
+/// folding the write-ahead log in themselves).
+#[tokio::test]
+async fn a_closed_file_is_complete_on_its_own() {
+    use sqlx::{Connection, Row};
+    let (dir, s) = sqlite_file().await;
+    let path = dir.path().join("verdicts.db");
+    sqlx::query("CREATE TABLE kept (n INTEGER); INSERT INTO kept VALUES (7)")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let mut reader = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT n FROM kept")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    s.close().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "closing waited for a reader of the latest records"
+    );
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    let mut alone = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&copy),
+    )
+    .await
+    .unwrap();
+    let n: i64 = sqlx::query("SELECT n FROM kept")
+        .fetch_one(&mut alone)
+        .await
+        .expect("the file alone lacks the last write")
+        .get("n");
+    assert_eq!(n, 7);
 }
 
 /// A new file held by another process (an exclusive transaction while the
@@ -648,9 +996,23 @@ async fn sqlite_records_are_insert_only() {
     )
     .await
     .unwrap();
-    s.insert_verdict(verdict("i-org", c.id, "env", vec![]))
+    let v = s
+        .insert_verdict(verdict("i-org", c.id, "env", vec![]))
         .await
         .unwrap();
+    s.insert_outcome(NewOutcome {
+        tenant_id: "i-org".into(),
+        verdict_id: v.id,
+        label: OutcomeLabel::Clean,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
     for (table, column) in [
         ("eval_contracts", "digest"),
         ("attempts", "thread_id"),
@@ -658,6 +1020,7 @@ async fn sqlite_records_are_insert_only() {
         ("evidence", "obligation_id"),
         ("verdicts", "runner_id"),
         ("verdict_obligations", "obligation_id"),
+        ("outcomes", "label"),
     ] {
         for statement in [
             format!("UPDATE {table} SET {column} = {column}"),

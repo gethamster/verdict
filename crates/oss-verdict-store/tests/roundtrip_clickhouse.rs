@@ -11,7 +11,10 @@
 use oss_verdict_store::canon::span_payload_hash;
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otlp::RawSpan;
-use oss_verdict_store::{ClickHouseOtelReader, FactStore, MemFactStore, UpsertOutcome};
+use oss_verdict_store::{
+    Checkpoint, ClickHouseOtelReader, FactStore, MemFactStore, ProbeCause, SpanPosition, TraceFeed,
+    UpsertOutcome,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -50,7 +53,7 @@ fn load(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
 }
 
-/// Rewrite every span's `traceId` and `supabuild.thread.id` so a test run is
+/// Rewrite every span's `traceId` and `verdict.thread.id` so a test run is
 /// isolated from previous runs and from other fixtures. Span ids are kept, so
 /// the two deliveries in the dedup test share identities.
 fn retag(req: &mut Value, trace_id: &str, thread_id: &str) {
@@ -58,7 +61,7 @@ fn retag(req: &mut Value, trace_id: &str, thread_id: &str) {
         for ss in rs["scopeSpans"].as_array_mut().into_iter().flatten() {
             for sp in ss["spans"].as_array_mut().into_iter().flatten() {
                 sp["traceId"] = Value::String(trace_id.into());
-                set_attr(&mut sp["attributes"], "supabuild.thread.id", thread_id);
+                set_attr(&mut sp["attributes"], "verdict.thread.id", thread_id);
             }
         }
     }
@@ -160,7 +163,7 @@ async fn fixture_round_trip_through_collector_dedups_retry() {
         Some("12000")
     );
     assert_eq!(
-        chat.attributes.get("supabuild.shims").map(String::as_str),
+        chat.attributes.get("verdict.shims").map(String::as_str),
         Some(r#"["shim_a","shim_b"]"#)
     );
 
@@ -204,7 +207,7 @@ async fn conflicting_payload_round_trips_to_quarantine() {
         for ss in rs["scopeSpans"].as_array_mut().unwrap() {
             for sp in ss["spans"].as_array_mut().unwrap() {
                 if sp["name"].as_str().unwrap_or("").starts_with("chat ") {
-                    set_attr_double(&mut sp["attributes"], "supabuild.cost.usd", 9.99);
+                    set_attr_double(&mut sp["attributes"], "verdict.cost.usd", 9.99);
                 }
             }
         }
@@ -221,7 +224,7 @@ async fn conflicting_payload_round_trips_to_quarantine() {
         let costs: std::collections::HashSet<_> = rows
             .iter()
             .filter(|s| s.span_name.starts_with("chat "))
-            .filter_map(|s| s.attributes.get("supabuild.cost.usd").cloned())
+            .filter_map(|s| s.attributes.get("verdict.cost.usd").cloned())
             .collect();
         if costs.len() >= 2 || Instant::now() > deadline {
             break rows;
@@ -262,4 +265,288 @@ fn set_attr_double(attrs: &mut Value, key: &str, val: f64) {
             }
         }
     }
+}
+
+/// Every span of `req`, in place.
+fn spans_mut(req: &mut Value) -> impl Iterator<Item = &mut Value> {
+    req["resourceSpans"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .flat_map(|rs| rs["scopeSpans"].as_array_mut().into_iter().flatten())
+        .flat_map(|ss| ss["spans"].as_array_mut().into_iter().flatten())
+}
+
+/// Move every time in `req` so its first span starts now, as a live span
+/// would, away from earlier runs of the same fixture.
+fn starting_now(req: &mut Value) {
+    let nanos = |v: &Value| v.as_str().unwrap().parse::<i64>().unwrap();
+    let first = spans_mut(req)
+        .map(|s| nanos(&s["startTimeUnixNano"]))
+        .min()
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let shift = |v: &mut Value| *v = (nanos(v) + now - first).to_string().into();
+    for s in spans_mut(req) {
+        shift(&mut s["startTimeUnixNano"]);
+        shift(&mut s["endTimeUnixNano"]);
+        for e in s["events"].as_array_mut().into_iter().flatten() {
+            shift(&mut e["timeUnixNano"]);
+        }
+    }
+}
+
+/// The happy fixture under a trace and thread of its own, starting now.
+fn happy_now(prefix: &str) -> (Value, String, String) {
+    let suffix = unique_suffix();
+    let trace_id = format!(
+        "{:0>32}",
+        format!("{prefix}{suffix}")
+            .chars()
+            .take(32)
+            .collect::<String>()
+    );
+    let thread = format!("thr_{prefix}_{suffix}");
+    let mut body = load("thread_happy");
+    retag(&mut body, &trace_id, &thread);
+    starting_now(&mut body);
+    (body, trace_id, thread)
+}
+
+/// Every position from `since` on, page by page, until past `until`.
+async fn walk(
+    reader: &ClickHouseOtelReader,
+    since: i64,
+    until: i64,
+    page: u32,
+) -> Vec<SpanPosition> {
+    let mut seen: Vec<SpanPosition> = Vec::new();
+    loop {
+        let rows = reader
+            .raw_spans_page(since, seen.last(), page)
+            .await
+            .unwrap();
+        let done = (rows.len() as u32) < page
+            || rows
+                .last()
+                .is_some_and(|r| r.position.end_unix_nano > until);
+        seen.extend(rows.into_iter().map(|r| r.position));
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn pages_come_back_in_order_and_the_feed_reads_them() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, trace_id, thread) = happy_now("ef");
+    post_traces(&env.otlp, &body).await;
+    assert_eq!(poll_spans(&reader, &thread, 7).await.len(), 7);
+
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let last = sent.iter().map(|s| s.end_unix_nano).max().unwrap();
+    let seen = walk(&reader, first, last, 2).await;
+    // Identical copies of a row share a position.
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "pages follow on in position order"
+    );
+    let ours: Vec<&str> = seen
+        .iter()
+        .filter(|p| p.trace_id == trace_id)
+        .map(|p| p.span_id.as_str())
+        .collect();
+    let mut expected: Vec<&RawSpan> = sent.iter().collect();
+    expected.sort_by_key(|s| (s.end_unix_nano, s.span_id.clone()));
+    assert_eq!(
+        ours,
+        expected
+            .iter()
+            .map(|s| s.span_id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // A feed reads them into the fact store.
+    let facts = MemFactStore::new();
+    let from = Checkpoint {
+        watermark_unix_nano: first,
+        ..Default::default()
+    };
+    facts.set_checkpoint("roundtrip", &from).await.unwrap();
+    let mut feed = TraceFeed::new("roundtrip", 0, 2);
+    feed.poll(&reader, &facts, i64::MAX).await.unwrap();
+    let summary = facts.thread_summary(&thread).await.unwrap();
+    assert_eq!((summary.spans, summary.model_calls), (7, 1));
+}
+
+#[tokio::test]
+async fn both_versions_of_a_span_are_read_across_a_page_boundary() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, trace_id, thread) = happy_now("bd");
+    // The chat span again, ending at the same time, with another cost.
+    let mut conflicting = body.clone();
+    for s in spans_mut(&mut conflicting) {
+        if s["name"].as_str().unwrap_or("").starts_with("chat ") {
+            set_attr_double(&mut s["attributes"], "verdict.cost.usd", 9.99);
+        }
+    }
+    post_traces(&env.otlp, &body).await;
+    post_traces(&env.otlp, &conflicting).await;
+    assert_eq!(poll_spans(&reader, &thread, 14).await.len(), 14);
+
+    // Pages of one: every page ends between the two versions.
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    assert_eq!(facts.thread_summary(&thread).await.unwrap().spans, 7);
+    // Only this test's conflicts: the feed reads every row from `first` on.
+    let ours = facts
+        .span_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.trace_id == trace_id)
+        .count();
+    assert_eq!(ours, 1);
+}
+
+/// Read every row from `first` on with pages of one, into a fresh store.
+async fn read_pages_of_one(reader: &ClickHouseOtelReader, first: i64) -> MemFactStore {
+    let facts = MemFactStore::new();
+    let from = Checkpoint {
+        watermark_unix_nano: first,
+        ..Default::default()
+    };
+    facts.set_checkpoint("pages-of-one", &from).await.unwrap();
+    let mut feed = TraceFeed::new("pages-of-one", 0, 1);
+    feed.poll(reader, &facts, i64::MAX).await.unwrap();
+    facts
+}
+
+#[tokio::test]
+async fn a_version_that_differs_only_in_an_event_is_read_across_a_page_boundary() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, _, thread) = happy_now("a1");
+    let mut changed = body.clone();
+    let mut done = false;
+    for s in spans_mut(&mut changed) {
+        if let Some(e) = s["events"].as_array_mut().and_then(|a| a.first_mut()) {
+            e["attributes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"key": "extra", "value": {"stringValue": "x"}}));
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the fixture has an event");
+    post_traces(&env.otlp, &body).await;
+    post_traces(&env.otlp, &changed).await;
+    assert_eq!(poll_spans(&reader, &thread, 14).await.len(), 14);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    // Only this test's event: the feed reads every row from `first` on.
+    let event = oss_verdict_store::otlp::parse_traces(&changed)
+        .unwrap()
+        .into_iter()
+        .find_map(|s| s.events.into_iter().next())
+        .unwrap();
+    let id = oss_verdict_store::canon::stable_event_id(&event);
+    let ours = facts
+        .event_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.event_id == id)
+        .count();
+    assert_eq!(ours, 1);
+}
+
+#[tokio::test]
+async fn a_version_that_differs_only_in_its_resource_is_read_across_a_page_boundary() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, trace_id, thread) = happy_now("b2");
+    let mut changed = body.clone();
+    for rs in changed["resourceSpans"].as_array_mut().unwrap() {
+        let attrs = rs["resource"]["attributes"].as_array_mut().unwrap();
+        attrs.push(serde_json::json!({"key": "host.name", "value": {"stringValue": "other"}}));
+    }
+    post_traces(&env.otlp, &body).await;
+    post_traces(&env.otlp, &changed).await;
+    assert_eq!(poll_spans(&reader, &thread, 14).await.len(), 14);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    let ours = facts
+        .span_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.trace_id == trace_id)
+        .count();
+    assert_eq!(ours, sent.len());
+}
+
+#[tokio::test]
+async fn a_span_as_long_as_the_longest_read_is_read_on_any_page() {
+    let Some(env) = env() else { return };
+    // The fixture's spans last 5 s each.
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel")
+        .unwrap()
+        .with_max_span(5_000_000_000);
+    let (body, _, thread) = happy_now("c3");
+    post_traces(&env.otlp, &body).await;
+    assert_eq!(poll_spans(&reader, &thread, 7).await.len(), 7);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    assert!(sent
+        .iter()
+        .all(|s| s.end_unix_nano - s.start_unix_nano == 5_000_000_000));
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    assert_eq!(facts.thread_summary(&thread).await.unwrap().spans, 7);
+}
+
+#[tokio::test]
+async fn probe_tells_refused_access_from_not_readable_yet() {
+    let Some(env) = env() else { return };
+    let probe = |url: String, db: &'static str| async move {
+        ClickHouseOtelReader::from_url(&url, db)
+            .unwrap()
+            .probe()
+            .await
+    };
+    assert_eq!(probe(env.clickhouse.clone(), "otel").await, Ok(()));
+
+    let wrong_db = probe(env.clickhouse.clone(), "no_such_database")
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_db.cause(), ProbeCause::NoDatabase);
+    // A database without the table: ClickHouse's own `system` has none.
+    let no_table = probe(env.clickhouse.clone(), "system").await.unwrap_err();
+    assert_eq!(no_table.cause(), ProbeCause::NoTable);
+
+    let (scheme, rest) = env.clickhouse.split_once("://").unwrap();
+    let (user, host) = match rest.split_once('@') {
+        Some((creds, host)) => (creds.split(':').next().unwrap(), host),
+        None => ("default", rest),
+    };
+    let wrong_password = probe(format!("{scheme}://{user}:not-the-password@{host}"), "otel")
+        .await
+        .unwrap_err();
+    assert!(wrong_password.access_refused(), "{wrong_password}");
+
+    let closed = probe("http://127.0.0.1:1".into(), "otel")
+        .await
+        .unwrap_err();
+    assert_eq!(closed.cause(), ProbeCause::Unreachable);
 }

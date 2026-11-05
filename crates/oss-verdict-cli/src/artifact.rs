@@ -38,15 +38,18 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
-/// The `-c` settings every git call uses, so two machines hash the same tree
-/// and no cache can hide a change.
-pub const GIT_SETTINGS: [&str; 4] = [
-    "core.autocrlf=false",
+/// The `-c` settings every git call uses, so no cache can hide a change and
+/// a line-ending check never stops the hashing. Line endings themselves
+/// follow the repository's own settings (`core.autocrlf`, `.gitattributes`),
+/// so the tree is the one git would commit: a clean checkout hashes to its
+/// commit's tree on every machine, CRLF Windows checkouts included.
+pub const GIT_SETTINGS: [&str; 3] = [
     "core.safecrlf=false",
     "core.fsmonitor=false",
     "core.untrackedCache=false",
@@ -63,7 +66,7 @@ pub enum Source {
     Manifest,
 }
 
-/// The files under evaluation. Built only by [`digest`], so the digest and
+/// The files under evaluation. Built only in this module, so the digest and
 /// what it was computed from always agree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
@@ -79,7 +82,8 @@ pub enum Kind {
         object_format: String,
         /// The tree object id, lowercase hex.
         tree: String,
-        /// Where the work tree is on this machine; not part of the identity.
+        /// A directory git runs in for this tree (the work tree, or the
+        /// repository for a commit); not part of the identity.
         top: PathBuf,
     },
     Manifest {
@@ -248,52 +252,22 @@ fn wrap(body: &Value) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
-/// The files of commit `rev` in the repository at `dir`, a work tree or a
-/// bare repository, without checking anything out. The digest is the one a
-/// clean checkout of that commit gets.
-pub fn at_commit(dir: &Path, rev: &str) -> Result<Artifact> {
-    let tree = commit_tree(dir, rev)?;
-    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
-    let body = json!({
-        "digest_version": 1, "kind": "git_tree",
-        "object_format": object_format, "tree": tree,
-    });
-    Ok(Artifact {
-        digest: wrap(&body),
-        kind: Kind::GitTree {
-            object_format,
-            tree,
-            top: dir.to_owned(),
-        },
-        ignored: Vec::new(),
-    })
-}
-
-/// The text of `path` in commit `rev`, where `path` is relative to the
-/// directory `dir` is in (the repository's top for a bare repository).
-pub fn file_at_commit(dir: &Path, rev: &str, path: &Path) -> Result<String> {
-    let tree = commit_tree(dir, rev)?;
-    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None).unwrap_or_default();
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
-    let spec = format!("{tree}:{prefix}{path}");
-    let out = git(dir, &["cat-file", "blob", &spec], None)
-        .output()
-        .map_err(|e| spawn_error(&["cat-file"], e))?;
-    if !out.status.success() {
-        return Err(Error::Usage(format!("commit {rev} has no {prefix}{path}")));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|_| Error::Usage(format!("{prefix}{path} in commit {rev} is not UTF-8")))
-}
-
-/// The tree id of commit `rev`, or a usage error naming it.
-fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
+/// The tree of commit `rev` in the repository at `dir`, a work tree or a bare
+/// repository. Git's own errors (no git, not a repository, an untrusted
+/// owner) are reported as they are; only a name that is not a commit is
+/// this error.
+pub fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
+    git_out(dir, &["rev-parse", "--git-dir"], None)?;
     let spec = format!("{rev}^{{tree}}");
     git_out(
         dir,
-        &["rev-parse", "--verify", "--end-of-options", &spec],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
         None,
     )
     .map_err(|_| {
@@ -302,6 +276,81 @@ fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
             dir.display()
         ))
     })
+}
+
+/// The files of a commit's `tree` (from [`commit_tree`]), without checking
+/// anything out: the digest a clean checkout of that commit gets.
+pub fn at_tree(dir: &Path, tree: &str) -> Result<Artifact> {
+    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
+    Ok(git_tree_artifact(
+        object_format,
+        tree.to_owned(),
+        dir.to_owned(),
+        Vec::new(),
+    ))
+}
+
+/// The text of `path` in a commit's `tree`. `path` is relative to `dir`
+/// (the repository's top for a bare repository), and may not be absolute or
+/// climb out with `..`. `rev` names the commit in errors.
+pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<String> {
+    use std::path::Component;
+    if !path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::Usage(format!(
+            "with --commit, the contract is a path inside the commit, relative to the \
+             project directory: {} is not",
+            path.display()
+        )));
+    }
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
+    let full = format!("{prefix}{}", path.trim_start_matches("./"));
+    if git_out(
+        dir,
+        &["ls-tree", "--full-tree", "--name-only", tree, "--", &full],
+        None,
+    )?
+    .is_empty()
+    {
+        return Err(Error::Usage(format!("commit {rev} has no {full}")));
+    }
+    let bytes = run_git(dir, &["cat-file", "blob", &format!("{tree}:{full}")], None)?;
+    if !bytes.status.success() {
+        return Err(Error::Local(format!(
+            "git cat-file failed: {}",
+            String::from_utf8_lossy(&bytes.stderr).trim()
+        )));
+    }
+    String::from_utf8(bytes.stdout)
+        .map_err(|_| Error::Usage(format!("{full} in commit {rev} is not UTF-8")))
+}
+
+/// A git-tree artifact. Every git-tree digest is built here, so a work
+/// tree's and a commit's agree whenever their trees do.
+fn git_tree_artifact(
+    object_format: String,
+    tree: String,
+    top: PathBuf,
+    ignored: Vec<String>,
+) -> Artifact {
+    let body = json!({
+        "digest_version": 1, "kind": "git_tree",
+        "object_format": object_format, "tree": tree,
+    });
+    Artifact {
+        digest: wrap(&body),
+        kind: Kind::GitTree {
+            object_format,
+            tree,
+            top,
+        },
+        ignored,
+    }
 }
 
 /// The folder whose files make up the artifact: the top of the git work tree
@@ -325,9 +374,25 @@ fn in_work_tree(dir: &Path) -> bool {
             .any(|d| d.join(".git").symlink_metadata().is_ok())
 }
 
-/// Run git in `dir` with [`GIT_SETTINGS`], optionally on another index file.
-fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Command {
-    let mut c = Command::new("git");
+/// The git every call runs: the first in an absolute directory on PATH (see
+/// [`crate::on_path`]), found once, before any git runs in the project.
+fn git_exe() -> Result<&'static Path> {
+    static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let exe = if cfg!(windows) { "git.exe" } else { "git" };
+    GIT.get_or_init(|| crate::on_path(exe).next())
+        .as_deref()
+        .ok_or_else(|| {
+            Error::Local(
+                "this is a git work tree, but git is not installed; install git, or pass a \
+                 directory outside the work tree"
+                    .into(),
+            )
+        })
+}
+
+/// git in `dir` with [`GIT_SETTINGS`], optionally on another index file.
+fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+    let mut c = Command::new(git_exe()?);
     c.current_dir(dir).env("LC_ALL", "C");
     for s in GIT_SETTINGS {
         c.args(["-c", s]);
@@ -336,43 +401,47 @@ fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Command {
         c.env("GIT_INDEX_FILE", i);
     }
     c.args(args);
-    c
+    Ok(c)
+}
+
+/// Run [`git`] to the end.
+fn run_git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
+    git(dir, args, index)?
+        .output()
+        .map_err(|e| spawn_error(dir, args, e))
 }
 
 fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    finish(git(dir, args, index).output(), args).map(|s| s.trim().to_owned())
+    finish(run_git(dir, args, index)?, args).map(|s| s.trim().to_owned())
 }
 
 /// Run git with `input` on stdin.
 fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
-    let mut child = git(dir, args, index)
+    let mut child = git(dir, args, index)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| spawn_error(args, e))?;
+        .map_err(|e| spawn_error(dir, args, e))?;
+    let failed = |e: std::io::Error| Error::Local(format!("git {}: {e}", args[0]));
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| Error::Local(format!("git {}: {e}", args[0])))?;
+        stdin.write_all(input).map_err(failed)?;
     }
-    finish(child.wait_with_output(), args)
+    finish(child.wait_with_output().map_err(failed)?, args)
 }
 
-fn spawn_error(args: &[&str], e: std::io::Error) -> Error {
+/// git, found up front, could not start in `dir`: when the system says
+/// something is missing, that is `dir`.
+fn spawn_error(dir: &Path, args: &[&str], e: std::io::Error) -> Error {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     match e.kind() {
-        std::io::ErrorKind::NotFound => Error::Local(
-            "this is a git work tree, but git is not installed; install git, or pass a \
-             directory outside the work tree"
-                .into(),
-        ),
+        NotFound | NotADirectory => Error::Local(format!("{} does not exist", dir.display())),
         _ => Error::Local(format!("git {}: {e}", args.first().copied().unwrap_or(""))),
     }
 }
 
 /// The raw stdout of a finished git, or its failure as an error.
-fn finish(out: std::io::Result<std::process::Output>, args: &[&str]) -> Result<String> {
-    let out = out.map_err(|e| spawn_error(args, e))?;
+fn finish(out: Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         return Err(Error::Local(format!(
             "git {} failed: {}",
@@ -408,7 +477,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     // Look at every file, including ones flagged assume-unchanged or
     // skip-worktree in the copy. One flag per call: given both, git applies
     // only the first.
-    let paths = finish(git(&top, &["ls-files", "-z"], idx).output(), &["ls-files"])?;
+    let paths = finish(run_git(&top, &["ls-files", "-z"], idx)?, &["ls-files"])?;
     for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
         git_with_input(
             &top,
@@ -438,7 +507,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     }
     refuse_dirty_nested(&top, idx)?;
     let ignored = finish(
-        git(
+        run_git(
             &top,
             &[
                 "ls-files",
@@ -449,8 +518,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
                 "--directory",
             ],
             idx,
-        )
-        .output(),
+        )?,
         &["ls-files"],
     )?
     .split('\0')
@@ -458,28 +526,13 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     .map(str::to_owned)
     .collect();
 
-    let body = json!({
-        "digest_version": 1, "kind": "git_tree",
-        "object_format": object_format, "tree": tree,
-    });
-    Ok(Artifact {
-        digest: wrap(&body),
-        kind: Kind::GitTree {
-            object_format,
-            tree,
-            top,
-        },
-        ignored,
-    })
+    Ok(git_tree_artifact(object_format, tree, top, ignored))
 }
 
 /// A nested repository or submodule counts at its checked-out commit, so
 /// uncommitted changes inside one would be invisible to the digest.
 fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
-    let staged = finish(
-        git(top, &["ls-files", "-s", "-z"], idx).output(),
-        &["ls-files"],
-    )?;
+    let staged = finish(run_git(top, &["ls-files", "-s", "-z"], idx)?, &["ls-files"])?;
     for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
         let Some((_, path)) = entry.split_once('\t') else {
             continue;
@@ -488,15 +541,17 @@ fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
         if nested.join(".git").symlink_metadata().is_err() {
             continue; // not checked out: there are no files to see
         }
-        let mut status = Command::new("git");
-        status
+        let args = ["status", "--porcelain", "--ignore-submodules=none"];
+        let status = Command::new(git_exe()?)
             .current_dir(&nested)
             .env("LC_ALL", "C")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .args(["status", "--porcelain", "--ignore-submodules=none"]);
-        let out = finish(status.output(), &["status"])?;
+            .args(args)
+            .output()
+            .map_err(|e| spawn_error(&nested, &args, e))?;
+        let out = finish(status, &args)?;
         if !out.trim().is_empty() {
             return Err(Error::Usage(format!(
                 "{path} is a nested repository with uncommitted changes, which the digest \

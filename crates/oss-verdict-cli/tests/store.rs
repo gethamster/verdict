@@ -21,13 +21,18 @@ fn project(tag: &str, sleep: &str) -> Dir {
 
 async fn ov(args: &[&str], dir: &Path, home: &Path) -> Ran {
     let mut c = bin();
-    c.args(args).arg(dir).env("HOME", home);
+    c.args(args)
+        .arg(dir)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home);
     ran(c).await
 }
 
 /// Where the default store lands for `home` on this platform.
 fn default_db(home: &Path) -> PathBuf {
-    let base = if cfg!(target_os = "macos") {
+    let base = if cfg!(windows) {
+        home.to_owned()
+    } else if cfg!(target_os = "macos") {
         home.join("Library/Application Support")
     } else {
         home.join(".local/share")

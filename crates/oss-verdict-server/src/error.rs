@@ -96,7 +96,7 @@ impl ApiError {
             }
             StoreError::Conflict(m) => Self::conflict(m, rid),
             StoreError::NotImplemented(w) => Self::not_implemented(w, rid),
-            StoreError::Internal(m) => Self::corrupt("store", m, rid),
+            StoreError::Internal(m) | StoreError::Refused(m) => Self::corrupt("store", m, rid),
         }
     }
 }

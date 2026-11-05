@@ -1,0 +1,3 @@
+# LF on every platform, so a Windows checkout builds the same migrations,
+# skill and test fixtures as any other.
+* text=auto eol=lf

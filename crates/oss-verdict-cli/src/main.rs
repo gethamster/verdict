@@ -24,6 +24,10 @@ Start here:
 const EXIT_CODES: &str = "\
 Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
 
+const TRACE_EXIT_CODES: &str = "\
+Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
+that keeps no traces), 4 unavailable (retry).";
+
 /// Freeze what "done" means before the work, run the checks that prove it
 /// after, and get a verdict for the exact files.
 #[derive(Parser)]
@@ -87,6 +91,20 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
+        /// The trace thread of the agent doing this work: its spans'
+        /// `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the
+        /// run to the service that reads those traces; a correction marked as
+        /// coming after acceptance in that thread then becomes a boomerang on
+        /// this verdict. Default: $OSS_VERDICT_TRACE_THREAD
+        #[arg(
+            long,
+            value_name = "ID",
+            env = "OSS_VERDICT_TRACE_THREAD",
+            hide_env = true,
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        trace_thread: Option<String>,
     },
     /// Show the verdict for these files
     ///
@@ -109,7 +127,8 @@ enum Command {
         env: Option<String>,
         /// Show the verdict for a commit's files instead of the files in
         /// DIR, reading its contract from that commit. DIR may be a bare
-        /// repository; nothing is checked out
+        /// repository; nothing is checked out. With --contract, FILE is a
+        /// path inside the commit, relative to DIR
         #[arg(
             long,
             value_name = "REV",
@@ -128,16 +147,59 @@ enum Command {
     /// Show what the traces say about a thread
     ///
     /// Spans, model calls with their tokens and cost, the checks the spans
-    /// report, and events such as corrections after acceptance. Traces are
-    /// kept by a Postgres store or a service that reads them from ClickHouse.
-    /// Exits 0 when the thread has traces, 2 when it has none.
+    /// report, and events such as corrections after acceptance. Reads them
+    /// from a service that follows ClickHouse (`--server`), or from the
+    /// Postgres database such a service writes to (`--store postgres://…`).
+    #[command(after_help = TRACE_EXIT_CODES)]
     Traces {
-        /// The `supabuild.thread.id`
-        #[arg(value_name = "THREAD")]
+        /// The thread: its `gen_ai.conversation.id`, or `verdict.thread.id`
+        /// where spans set it
+        #[arg(value_name = "THREAD", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         thread: String,
         /// How to print the summary
         #[arg(long, value_enum, default_value_t = TraceFormat::Markdown)]
         format: TraceFormat,
+        #[command(flatten)]
+        place: Where,
+    },
+    /// Record what happened to accepted work afterwards
+    ///
+    /// `boomerang`: it had to be corrected. `clean`: it was looked at later and
+    /// held. VERDICT is the number in the Verdict row `run` and `show` print
+    /// (`1` for `#1`). Only accepted verdicts have outcomes, and an outcome
+    /// cannot be withdrawn.
+    Outcome {
+        /// The verdict's number
+        #[arg(value_name = "VERDICT", value_parser = verdict_number)]
+        verdict: i64,
+        #[arg(value_enum)]
+        label: Label,
+        /// What it cites, for example a decision or an issue URL
+        #[arg(long, value_name = "TEXT")]
+        cites: Option<String>,
+        /// A short note
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        #[command(flatten)]
+        records: Records,
+    },
+    /// Show the Boomerang Rate: how much accepted work came back
+    ///
+    /// Of the latest accepted work whose first accept is at least the window
+    /// old, the share with a boomerang. One piece of work is one set of files
+    /// accepted under one contract, in however many environments.
+    Rate {
+        /// How many pieces of fully observed work to count
+        #[arg(long, value_name = "N", default_value_t = 50,
+              value_parser = clap::value_parser!(u32).range(1..=1000))]
+        last: u32,
+        /// How long accepted work is watched, in days
+        #[arg(long, value_name = "DAYS", default_value_t = 7,
+              value_parser = clap::value_parser!(u32).range(0..=3650))]
+        window_days: u32,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         records: Records,
     },
@@ -158,9 +220,32 @@ enum TraceFormat {
     Json,
 }
 
-/// Where the records are, for commands that judge no files.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Label {
+    Boomerang,
+    Clean,
+}
+
+/// Whose records, and where, for commands that judge no files.
 #[derive(clap::Args)]
 struct Records {
+    /// The organization
+    #[arg(
+        long,
+        env = "OSS_VERDICT_TENANT",
+        hide_env_values = true,
+        default_value = "local",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    tenant: String,
+    #[command(flatten)]
+    place: Where,
+}
+
+/// Where the records are.
+#[derive(clap::Args)]
+struct Where {
     /// Where records are kept: postgres://…, sqlite://PATH or memory.
     /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
     #[arg(
@@ -290,11 +375,25 @@ async fn stop_signal() -> &'static str {
     }
 }
 
-#[cfg(not(unix))]
+/// Resolves with the event's name on Ctrl-C, Ctrl-Break or the console
+/// closing; never if the handlers cannot be installed, which it says.
+#[cfg(windows)]
 async fn stop_signal() -> &'static str {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => "Ctrl-C",
-        Err(_) => std::future::pending().await,
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let (mut c, mut brk, mut close) = match (ctrl_c(), ctrl_break(), ctrl_close()) {
+        (Ok(c), Ok(brk), Ok(close)) => (c, brk, close),
+        (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
+            eprintln!(
+                "oss-verdict: note: Ctrl-C cannot stop checks here ({e}); a check that hangs \
+                 stops at its timeout"
+            );
+            return std::future::pending().await;
+        }
+    };
+    tokio::select! {
+        _ = c.recv() => "Ctrl-C",
+        _ = brk.recv() => "Ctrl-Break",
+        _ = close.recv() => "the console closing",
     }
 }
 
@@ -313,7 +412,7 @@ async fn run(command: Command) -> Result<i32> {
             let p = at.project()?;
             let api = at.connect(&p).await?;
             let stored = flow::freeze(&api, &p).await;
-            api.close().await;
+            close(&api).await;
             let line = format!("{} {}\n", p.label(), stored?.contract.digest);
             emit(line.as_bytes(), "the frozen digest")?;
             Ok(0)
@@ -323,6 +422,7 @@ async fn run(command: Command) -> Result<i32> {
             quiet,
             format,
             env,
+            trace_thread,
         } => {
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
@@ -333,9 +433,10 @@ async fn run(command: Command) -> Result<i32> {
                 echo: !quiet,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
+                trace_thread: trace_thread_of(trace_thread)?,
             };
             let report = flow::run(&api, &p, &opts).await;
-            api.close().await;
+            close(&api).await;
             print(&report?, format)
         }
         Command::Show {
@@ -348,11 +449,13 @@ async fn run(command: Command) -> Result<i32> {
             let (p, artifact) = match &commit {
                 None => (at.project()?, None),
                 Some(rev) => {
+                    // Resolved once, so the contract and the files are the same commit's.
+                    let tree = artifact::commit_tree(&at.dir, rev)?;
                     let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
-                    let text = artifact::file_at_commit(&at.dir, rev, &path)?;
+                    let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
                     let name = format!("{} in {rev}", path.display());
                     let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
-                    (p, Some(artifact::at_commit(&at.dir, rev)?))
+                    (p, Some(artifact::at_tree(&at.dir, &tree)?))
                 }
             };
             let api = at.connect(&p).await?;
@@ -360,7 +463,7 @@ async fn run(command: Command) -> Result<i32> {
                 None => flow::show(&api, &p, Source::Auto, &env).await,
                 Some(a) => flow::show_artifact(&api, &p, a, &env).await,
             };
-            api.close().await;
+            close(&api).await;
             match shown? {
                 Some(report) => print(&report, format),
                 None => {
@@ -382,32 +485,142 @@ async fn run(command: Command) -> Result<i32> {
         Command::Traces {
             thread,
             format,
-            records,
+            place,
         } => {
-            let api = Place::choose(records.store, records.server)?
-                .connect()
-                .await?;
+            let api = Place::choose(place.store, place.server)?.connect().await?;
             let path = format!(
                 "/v1/traces/threads/{}",
                 oss_verdict_cli::api::segment(&thread)
             );
             let got = api.get(&path, "reading the thread's traces").await;
-            api.close().await;
+            close(&api).await;
             let Some(summary) = got? else {
                 eprintln!("oss-verdict: no traces for thread {thread}.");
                 return Ok(EXIT_UNDECIDED);
             };
             let text = match format {
                 TraceFormat::Json => format!("{summary:#}\n"),
-                TraceFormat::Markdown => render::thread_summary(&summary),
+                TraceFormat::Markdown => render::thread_summary(&oss_verdict_cli::api::parse(
+                    &summary,
+                    "reading the thread's traces",
+                )?),
             };
             emit(text.as_bytes(), "the traces")?;
+            Ok(0)
+        }
+        Command::Outcome {
+            verdict,
+            label,
+            cites,
+            note,
+            records,
+        } => {
+            let api = Place::choose(records.place.store, records.place.server)?
+                .connect()
+                .await?;
+            let body = oss_verdict_server::outcomes::RecordOutcome {
+                tenant: records.tenant,
+                verdict_id: verdict,
+                label: match label {
+                    Label::Boomerang => oss_verdict_store::OutcomeLabel::Boomerang,
+                    Label::Clean => oss_verdict_store::OutcomeLabel::Clean,
+                },
+                cites,
+                note,
+                principal_issuer: "local".into(),
+                principal_subject: "oss-verdict-cli".into(),
+            };
+            let written = api
+                .post("/v1/outcomes", &body, "recording the outcome")
+                .await
+                .map_err(|e| match e {
+                    Error::Api {
+                        status: 404,
+                        message,
+                        ..
+                    } => Error::Usage(format!(
+                        "{message}. Use the number in the Verdict row, with the same \
+                         --store or --server and --tenant as the run that made it"
+                    )),
+                    e => e,
+                });
+            close(&api).await;
+            match written? {
+                oss_verdict_cli::api::Written::Done(reply) => {
+                    let already = if reply["replayed"] == true {
+                        "already "
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "verdict {verdict}: {} {already}recorded",
+                        body.label.as_str()
+                    );
+                    Ok(0)
+                }
+                oss_verdict_cli::api::Written::Conflict(m) => Err(Error::Usage(m)),
+            }
+        }
+        Command::Rate {
+            last,
+            window_days,
+            json,
+            records,
+        } => {
+            let api = Place::choose(records.place.store, records.place.server)?
+                .connect()
+                .await?;
+            let path = format!(
+                "/v1/metrics/boomerang-rate?tenant={}&last={last}&window_days={window_days}",
+                oss_verdict_cli::api::segment(&records.tenant)
+            );
+            let got = api.get(&path, "reading the Boomerang Rate").await;
+            close(&api).await;
+            let r = got?.ok_or_else(|| Error::Usage("the service has no Boomerang Rate".into()))?;
+            let text = if json {
+                format!("{r:#}\n")
+            } else {
+                render::boomerang_rate(&oss_verdict_cli::api::parse(
+                    &r,
+                    "reading the Boomerang Rate",
+                )?)
+            };
+            emit(text.as_bytes(), "the Boomerang Rate")?;
             Ok(0)
         }
         Command::Skill => {
             emit(oss_verdict_cli::SKILL.as_bytes(), "the skill")?;
             Ok(0)
         }
+    }
+}
+
+/// The trace thread given: none when empty (such as an exported empty
+/// variable), and refused when padded, since a padded id never matches.
+fn trace_thread_of(t: Option<String>) -> Result<Option<String>> {
+    match t {
+        Some(t) if t.trim().is_empty() => Ok(None),
+        Some(t) if t != t.trim() => Err(Error::Usage(format!(
+            "--trace-thread {t:?} has spaces around it; pass the id exactly as your spans \
+             carry it"
+        ))),
+        t => Ok(t),
+    }
+}
+
+/// A verdict's number, as the Verdict row prints it (`#1` or `1`).
+fn verdict_number(s: &str) -> std::result::Result<i64, String> {
+    s.strip_prefix('#')
+        .unwrap_or(s)
+        .parse()
+        .map_err(|_| format!("{s:?} is not a verdict number; use the number in the Verdict row"))
+}
+
+/// Release the store. The records are already kept, so a failure here is a
+/// note, not the command's result.
+async fn close(api: &oss_verdict_cli::api::Api) {
+    if let Err(e) = api.close().await {
+        eprintln!("oss-verdict: note: {e}");
     }
 }
 
