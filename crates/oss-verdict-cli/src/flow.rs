@@ -176,6 +176,25 @@ async fn digest(p: &Project, source: Source) -> Result<Artifact> {
         .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
 }
 
+/// `e`, from reading the files, saying that nothing was recorded, and, when
+/// it came after the checks, so.
+fn nothing_recorded(e: Error, after_checks: bool) -> Error {
+    let note = |m: String| {
+        let m = if after_checks {
+            format!("after the checks, reading the files again: {m}")
+        } else {
+            m
+        };
+        let sep = if m.ends_with('.') { " " } else { ". " };
+        format!("{m}{sep}Nothing was recorded.")
+    };
+    match e {
+        Error::Usage(m) => Error::Usage(note(m)),
+        Error::Local(m) => Error::Local(note(m)),
+        e => e,
+    }
+}
+
 /// What the checks changed in the files `artifact` was digested from, read
 /// off the async runtime too.
 async fn changed_since(p: &Project, artifact: &Artifact) -> Result<Vec<artifact::Change>> {
@@ -187,7 +206,9 @@ async fn changed_since(p: &Project, artifact: &Artifact) -> Result<Vec<artifact:
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let (contract, contract_raw) = frozen(api, p, opts).await?;
-    let artifact = digest(p, opts.source).await?;
+    let artifact = digest(p, opts.source)
+        .await
+        .map_err(|e| nothing_recorded(e, false))?;
     if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {
         let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
         r.notes.push(format!(
@@ -249,7 +270,9 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             list.join(", ")
         )));
     }
-    let changes = changed_since(p, &artifact).await?;
+    let changes = changed_since(p, &artifact)
+        .await
+        .map_err(|e| nothing_recorded(e, true))?;
     if !changes.is_empty() {
         let list: Vec<String> = changes.iter().map(ToString::to_string).collect();
         let fix = if changes.iter().all(|c| c.how == artifact::How::Created) {

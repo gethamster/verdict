@@ -38,6 +38,7 @@ toml.workspace = true
 tempfile = "3"
 memchr = "2"
 sha1 = "0.10"
+unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

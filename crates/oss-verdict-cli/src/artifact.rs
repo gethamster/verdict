@@ -1,7 +1,7 @@
 //! The digest of the artifact under evaluation: the project's files.
 //!
-//! **In a git work tree** (the directory or an ancestor has a `.git` entry)
-//! the artifact is the whole work tree, as the tree git would write if every
+//! **In a git work tree** (the directory or an ancestor has a `.git` that is
+//! a repository) the artifact is the whole work tree, as the tree git would write if every
 //! change to files git does not ignore were staged: tracked files, including
 //! ones that now match `.gitignore`, plus untracked files that are not
 //! ignored. It is computed in a private index that takes only the list of
@@ -12,12 +12,13 @@
 //! Then the files on disk are walked and matched against what was hashed:
 //! every file and link that git does not ignore must be there, with the same
 //! kind, executable bit and content, and nothing hashed may be missing from
-//! disk. The content is hashed here from the bytes, as a git blob in the
-//! repository's object format. It may differ from what git stored only for a
-//! text file whose CRLF line endings git stores as LF, or a Git LFS file
-//! stored as its pointer, and each is checked by making that LF form or
-//! pointer here. Whatever made git see something else (its config, a filter,
-//! a planted index, a `.git` it would not read) is refused instead of judged.
+//! disk. The content is hashed here from one read of the bytes, as a git
+//! blob in the repository's object format. Where it is not the blob git
+//! stored, the bytes must be exactly git's own checkout of that blob under
+//! the same settings (the round-trip rule), or, for a Git LFS file, the
+//! content of the pointer git stored. Whatever made git see something else
+//! (a filter, a planted index, a `.git` it would not read) is refused
+//! instead of judged.
 //!
 //! What the walk found is also the record the files are held to after the
 //! checks ([`changed_since`]): the disk is walked again and compared with it,
@@ -31,16 +32,19 @@
 //! - a nested repository or submodule, at any depth, whose files differ from
 //!   the commit the tree records for it is an error;
 //! - ignored files present before the checks run (nested repositories'
-//!   included), empty folders, files whose line endings git converts, and Git
-//!   LFS files present only as pointers become limitations of the verdict.
+//!   included), empty folders, pipes and the like, files whose line endings
+//!   follow this machine's settings, Git LFS files present only as pointers,
+//!   submodules not checked out, and modes taken from an index become
+//!   limitations of the verdict.
 //!
 //! In a work tree git has to work: any git failure is an error, never a
 //! silent switch to a manifest.
 //!
 //! **Elsewhere** it is a manifest of every file under the directory: path,
-//! git-style mode and SHA-256 of the content (a symlink's target). Only the
-//! directory's own `.git` is skipped. There are no ignore rules, so anyone
-//! can recompute a manifest from the files alone.
+//! git-style mode and SHA-256 of the content (a symlink's target). Every
+//! `.git` is skipped, and pipes and the like, all named as limitations but
+//! the top's `.git`. There are no ignore rules, so anyone can recompute a
+//! manifest from the files alone.
 //!
 //! Either way the digest is `sha256:` of `oss-verdict.artifact`, a zero byte
 //! and the canonical JSON (RFC 8785) of a body that names the kind. See
@@ -62,12 +66,14 @@ use std::sync::Mutex;
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
 /// The `-c` settings every git call uses. `core.fsmonitor=false` is the only
-/// guard against a file-system monitor program; the others pin what the
+/// guard against a file-system monitor program, and `protocol.allow=never`
+/// keeps git from fetching anything (a partial clone's missing objects, say)
+/// or running a transport program for it. The others pin what the
 /// repository's own config could change about which files git reads and how
 /// (sparse checkout, replaced objects, its cache of file times, a
-/// line-ending check that stops the hashing). Line endings themselves follow
-/// the repository's attributes and the user's settings, so the tree is the
-/// one git would commit.
+/// line-ending check that stops the hashing). Line endings and the like
+/// follow the repository's attributes and config, so the tree is the one
+/// git would commit; the walk then holds it to the bytes on disk.
 pub const GIT_SETTINGS: &[&str] = &[
     "core.safecrlf=false",
     "core.fsmonitor=false",
@@ -78,15 +84,8 @@ pub const GIT_SETTINGS: &[&str] = &[
     "core.sparseCheckout=false",
     "core.sparseCheckoutCone=false",
     "index.sparse=false",
+    "protocol.allow=never",
 ];
-
-/// On Unix, files have an executable bit and links are links: git records
-/// them as they are, not as the repository says.
-const UNIX_SETTINGS: &[&str] = if cfg!(unix) {
-    &["core.fileMode=true", "core.symlinks=true"]
-} else {
-    &[]
-};
 
 /// The environment of every git call: no replaced objects, and no fetching
 /// of objects a partial clone lacks.
@@ -166,7 +165,18 @@ struct OnDisk {
 impl OnDisk {
     /// `path`, a file or link with metadata `meta`, read now.
     fn read(path: &Path, meta: &std::fs::Metadata, format: &'static str) -> Result<Self> {
-        let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
+        Ok(Self::read_hashing(path, meta, format, false)?.0)
+    }
+
+    /// [`OnDisk::read`], and, if `sha256`, the SHA-256 and size of the same
+    /// bytes, from that one read (for a file, not a link).
+    fn read_hashing(
+        path: &Path,
+        meta: &std::fs::Metadata,
+        format: &'static str,
+        sha256: bool,
+    ) -> Result<(Self, Option<(String, u64)>)> {
+        let io = |e: std::io::Error| io_error(path, &e);
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(path).map_err(io)?;
             let target = target.to_str().ok_or_else(|| {
@@ -178,23 +188,53 @@ impl OnDisk {
             } else {
                 target.to_owned()
             };
-            return Ok(Self {
+            let link = Self {
                 mode: "120000",
                 format,
                 id: blob_id(format, target.as_bytes()),
-            });
+            };
+            return Ok((link, None));
         }
         let mut file = std::fs::File::open(path).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
-        let mut h = Hasher::new(format);
-        h.update(format!("blob {len}\0").as_bytes());
-        let read = h.read_all(&mut file).map_err(io)?;
-        Ok(Self {
-            mode: if executable(meta) { "100755" } else { "100644" },
+        let mut blob = Hasher::new(format);
+        blob.update(format!("blob {len}\0").as_bytes());
+        let mut sha = sha256.then(|| Hasher::new("sha256"));
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read = 0u64;
+        loop {
+            let n = match std::io::Read::read(&mut file, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io(e)),
+            };
+            blob.update(&buf[..n]);
+            if let Some(h) = &mut sha {
+                h.update(&buf[..n]);
+            }
+            read += n as u64;
+        }
+        let file = Self {
+            mode: file_mode(meta),
             format,
             // Changed while read: no blob has that id.
-            id: if read == len { h.hex() } else { String::new() },
-        })
+            id: if read == len {
+                blob.hex()
+            } else {
+                String::new()
+            },
+        };
+        Ok((file, sha.map(|h| (h.hex(), read))))
+    }
+}
+
+/// A file's mode as this system shows it.
+fn file_mode(meta: &std::fs::Metadata) -> &'static str {
+    if executable(meta) {
+        "100755"
+    } else {
+        "100644"
     }
 }
 
@@ -232,23 +272,6 @@ impl Hasher {
         }
     }
 
-    /// Hash everything `r` gives; how many bytes that was.
-    fn read_all(&mut self, r: &mut impl std::io::Read) -> std::io::Result<u64> {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            match r.read(&mut buf) {
-                Ok(0) => return Ok(total),
-                Ok(n) => {
-                    self.update(&buf[..n]);
-                    total += n as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     fn hex(self) -> String {
         match self {
             Self::Sha1(h) => hex::encode(h.finalize()),
@@ -265,27 +288,29 @@ fn blob_id(format: &str, bytes: &[u8]) -> String {
     h.hex()
 }
 
-/// `bytes` with every CRLF made LF: what git stores for a text file it
-/// converts.
-fn to_lf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, b) in bytes.iter().enumerate() {
-        if !(*b == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
-            out.push(*b);
-        }
-    }
-    out
+/// The Git LFS pointer git-lfs stores for content with this SHA-256 (hex)
+/// and size.
+fn lfs_pointer(sha256: &str, size: u64) -> Vec<u8> {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {size}\n")
+        .into_bytes()
 }
 
-/// The Git LFS pointer for the content of `file`: what git stores for it.
-fn lfs_pointer(file: &Path) -> std::io::Result<Vec<u8>> {
-    let mut h = Hasher::new("sha256");
-    let size = h.read_all(&mut std::fs::File::open(file)?)?;
-    Ok(format!(
-        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n",
-        h.hex()
-    )
-    .into_bytes())
+/// Whether `bytes` are a Git LFS pointer, whole, as git-lfs writes one.
+fn is_lfs_pointer(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let fields = text
+        .strip_prefix("version https://git-lfs.github.com/spec/v1\noid sha256:")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|rest| rest.split_once("\nsize "));
+    let Some((oid, size)) = fields else {
+        return false;
+    };
+    oid.len() == 64
+        && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !size.is_empty()
+        && size.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// What the checks can see but the digest does not hold, by path.
@@ -297,16 +322,30 @@ struct Seen {
     unread: Vec<String>,
     converted: Vec<String>,
     pointers: Vec<String>,
+    /// Submodules with no checkout: the digest holds their commit.
+    unchecked: Vec<String>,
+    /// Pipes, sockets and devices, which git does not hash.
+    special: Vec<String>,
+    /// Repositories (`.` for the judged one) whose git does not read
+    /// executable bits or links from disk (`core.fileMode` or
+    /// `core.symlinks` false), so those come from their index.
+    from_index: Vec<String>,
+    /// In a manifest, `.git` entries below the top, which it skips.
+    skipped_git: Vec<String>,
 }
 
 impl Seen {
-    fn lists(&mut self) -> [&mut Vec<String>; 5] {
+    fn lists(&mut self) -> [&mut Vec<String>; 9] {
         [
             &mut self.ignored,
             &mut self.empty,
             &mut self.unread,
             &mut self.converted,
             &mut self.pointers,
+            &mut self.unchecked,
+            &mut self.special,
+            &mut self.from_index,
+            &mut self.skipped_git,
         ]
     }
 }
@@ -380,18 +419,43 @@ impl Artifact {
             ),
             (
                 &s.converted,
-                "git converted the line endings of files whose bytes on disk differ from what \
-                 the artifact digest holds",
+                "files whose line endings on disk follow this machine's git settings \
+                 (core.autocrlf, core.eol), not their attributes, so a checkout elsewhere may \
+                 write others",
             ),
             (
                 &s.pointers,
                 "Git LFS files were present only as pointers, so the checks saw the pointers, \
                  not the content they stand for",
             ),
+            (
+                &s.unchecked,
+                "submodules were not checked out, so the checks did not see their files",
+            ),
+            (
+                &s.special,
+                "pipes, sockets or devices were present, which the artifact digest does not \
+                 cover",
+            ),
+            (
+                &s.from_index,
+                "repositories whose git does not read executable bits or links from disk \
+                 (core.fileMode or core.symlinks is false), so the digest took them from the \
+                 index",
+            ),
+            (
+                &s.skipped_git,
+                "nested repositories' .git folders were not hashed",
+            ),
         ]
         .into_iter()
         .filter(|(paths, _)| !paths.is_empty())
-        .map(|(paths, what)| format!("{what}: {}", listed(paths)))
+        .map(|(paths, what)| {
+            let mut paths = paths.clone();
+            paths.sort();
+            paths.dedup();
+            format!("{what}: {}", listed(&paths))
+        })
         .collect()
     }
 }
@@ -411,14 +475,14 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
     if source == Source::Auto && in_work_tree(dir) {
         return git_artifact(dir);
     }
-    let mut files = Vec::new();
-    walk(dir, dir, &mut files)?;
+    let (mut files, mut seen) = (Vec::new(), Seen::default());
+    walk(dir, dir, &mut files, &mut seen)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let body = json!({"digest_version": 1, "kind": "manifest", "files": files});
     Ok(Artifact {
         digest: wrap(&body),
         kind: Kind::Manifest { files },
-        seen: Seen::default(),
+        seen,
         binding: None,
     })
 }
@@ -475,11 +539,10 @@ impl Binding {
             .flat_map(|p| p.match_indices('/').map(move |(i, _)| &p[..i]))
             .chain(self.nested.iter().map(String::as_str))
             .collect();
-        let skip: Vec<&str> = self.skip.iter().map(String::as_str).collect();
         let mut again = Rewalk {
             b: self,
             held: &held,
-            skip: &skip,
+            skip: Skip::new(&self.skip),
             found: BTreeSet::new(),
             changes: Vec::new(),
             new: Vec::new(),
@@ -580,7 +643,7 @@ impl Binding {
 struct Rewalk<'r> {
     b: &'r Binding,
     held: &'r BTreeSet<&'r str>,
-    skip: &'r [&'r str],
+    skip: Skip<'r>,
     /// Recorded files still on disk.
     found: BTreeSet<String>,
     changes: Vec<Change>,
@@ -590,7 +653,7 @@ struct Rewalk<'r> {
 
 impl Rewalk<'_> {
     fn dir(&mut self, dir: &Path) -> Result<()> {
-        let io = |p: &Path, e: std::io::Error| Error::Local(format!("{}: {e}", p.display()));
+        let io = |p: &Path, e: std::io::Error| io_error(p, &e);
         let top = &self.b.top;
         let here = if dir == top {
             String::new()
@@ -603,11 +666,15 @@ impl Rewalk<'_> {
             let rel = rel_path(top, &path)?;
             let repo_git =
                 entry.file_name() == ".git" && (here.is_empty() || self.b.nested.contains(&here));
-            if repo_git || skipped(self.skip, &rel) {
+            if repo_git || self.skip.covers(&rel) {
                 continue;
             }
             let meta = std::fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
             let ft = meta.file_type();
+            let special = !(ft.is_dir() || ft.is_file() || ft.is_symlink());
+            if special && !self.b.files.contains_key(&rel) {
+                continue; // a pipe or the like, which no digest holds
+            }
             if ft.is_dir() {
                 if self.held.contains(rel.as_str()) {
                     self.dir(&path)?;
@@ -784,14 +851,52 @@ pub fn root(dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_owned())
 }
 
-/// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has `.git`.
+/// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has a `.git`
+/// that is a repository (see [`crate::tools::repository_top`]).
 fn in_work_tree(dir: &Path) -> bool {
     std::env::var_os("GIT_DIR").is_some()
-        || dir
-            .canonicalize()
-            .unwrap_or_else(|_| dir.to_owned())
-            .ancestors()
-            .any(|d| d.join(".git").symlink_metadata().is_ok())
+        || crate::tools::repository_top(&dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
+            .is_some()
+}
+
+/// The oldest git this module works with.
+const GIT_FLOOR: (u32, u32) = (2, 31);
+
+/// Whether the git at `exe` is [`GIT_FLOOR`] or later. A git found new
+/// enough is not asked again.
+fn check_version(exe: &Path) -> Result<()> {
+    static NEW_ENOUGH: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let known = || NEW_ENOUGH.lock().unwrap_or_else(|e| e.into_inner());
+    if known().contains(exe) {
+        return Ok(());
+    }
+    let out = Command::new(exe)
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| Error::Local(format!("running {} --version: {e}", exe.display())))?;
+    if !out.status.success() {
+        return Err(Error::Local(format!(
+            "git --version failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text.trim().strip_prefix("git version ").unwrap_or("");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) if (major, minor) >= GIT_FLOOR => {
+            known().insert(exe.to_owned());
+            Ok(())
+        }
+        _ => Err(Error::Local(format!(
+            "this needs git {}.{} or later, but {} says {:?}; install a newer git",
+            GIT_FLOOR.0,
+            GIT_FLOOR.1,
+            exe.display(),
+            text.trim()
+        ))),
+    }
 }
 
 /// git in `dir` with [`GIT_SETTINGS`], optionally on another index file. It
@@ -822,11 +927,12 @@ fn git_in(tools: &Tools, dir: &Path, args: &[&str]) -> Result<Command> {
                 .into(),
         }));
     };
+    check_version(&exe)?;
     let no_hooks = std::env::current_exe()
         .map_err(|e| Error::Local(format!("finding this program, to keep git hooks off: {e}")))?;
     let mut c = Command::new(exe);
     c.current_dir(dir).env("PATH", tools.path()).envs(GIT_ENV);
-    for s in GIT_SETTINGS.iter().chain(UNIX_SETTINGS) {
+    for s in GIT_SETTINGS {
         c.args(["-c", s]);
     }
     c.arg("-c")
@@ -1025,29 +1131,99 @@ struct Snapshot {
     nested: BTreeSet<String>,
 }
 
-/// What a repository's content check needs to know. Paths are from its top.
-struct Known<'k> {
+/// How a repository's git reads names and modes from the disk.
+struct Reading {
+    /// The file system ignores case (git's `core.ignoreCase`, set to match).
+    fold_case: bool,
+    /// git stores names composed (`core.precomposeUnicode`, on macOS).
+    precompose: bool,
+    /// git reads executable bits from disk (`core.fileMode`).
+    file_mode: bool,
+    /// git reads links as links (`core.symlinks`).
+    symlinks: bool,
+}
+
+impl Reading {
+    /// What a name on disk and a staged path have in common when git takes
+    /// them for the same file.
+    fn key<'p>(&self, path: &'p str) -> std::borrow::Cow<'p, str> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut key = std::borrow::Cow::Borrowed(path);
+        if self.precompose {
+            key = key.nfc().collect::<String>().into();
+        }
+        if self.fold_case {
+            key = key.to_lowercase().into();
+        }
+        key
+    }
+
+    /// Whether a file or link on disk is of the kind git staged as `mode`.
+    fn kind_matches(&self, mode: &str, meta: &std::fs::Metadata) -> bool {
+        let ft = meta.file_type();
+        match mode {
+            "120000" => ft.is_symlink() || (!self.symlinks && ft.is_file()),
+            "100755" => ft.is_file() && (!self.file_mode || executable(meta)),
+            "100644" => ft.is_file() && (!self.file_mode || !executable(meta)),
+            _ => false,
+        }
+    }
+}
+
+/// Paths a walk leaves out, each with everything under it: ignored paths
+/// (a folder ends with `/`) and `.git` folders git does not read. The walk
+/// meets a folder before what is in it, so each path is one lookup.
+struct Skip<'s>(std::collections::HashSet<&'s str>);
+
+impl<'s> Skip<'s> {
+    fn new(paths: impl IntoIterator<Item = &'s String>) -> Self {
+        Self(paths.into_iter().map(|p| p.trim_end_matches('/')).collect())
+    }
+
+    fn covers(&self, rel: &str) -> bool {
+        self.0.contains(rel)
+    }
+}
+
+/// A file whose bytes on disk are not the blob git stored for it, for the
+/// round-trip rule ([`Repo::round_trip`]).
+struct Differs<'e> {
+    /// Its path on disk, from the repository's top.
+    rel: String,
+    /// What git staged for it.
+    staged: &'e IndexEntry<'e>,
+    /// The blob id of its bytes on disk, in `format`.
+    disk: String,
     format: &'static str,
-    /// Text files git stores with LF where the disk has CRLF.
-    crlf: &'k BTreeSet<String>,
-    /// Files with the `filter=lfs` attribute.
-    lfs: &'k BTreeSet<String>,
+}
+
+/// What the walk of one repository's files is matched against.
+struct Walked<'w> {
+    staged: &'w [IndexEntry<'w>],
+    /// Its nested repositories, by path: walked on their own.
+    nested: &'w BTreeSet<String>,
+    /// Each path's `filter` attribute, where one is set.
+    filters: &'w BTreeMap<String, String>,
+    /// The paths with `filter=lfs`.
+    lfs: &'w BTreeSet<&'w str>,
+    format: &'static str,
+    reading: &'w Reading,
 }
 
 /// The config keys a repository may not set for itself (its own or its
-/// worktree's config), since they change what git hashes for the files or
-/// run a program on them; and the values the stock Git LFS setup writes,
-/// which it may.
-const OWN_CONFIG: &str = r"^(filter\..+\.(clean|process)|lfs\..+|core\.(attributesfile|autocrlf|eol)|extensions\.partialclone|remote\..+\.promisor)$";
-const STOCK_LFS: [(&str, &str); 4] = [
+/// worktree's config), since they run a program on the files: filter
+/// drivers, and Git LFS extensions. The stock Git LFS filter may be set.
+const OWN_CONFIG: &str = r"^(filter\..+\.(clean|process|smudge)|lfs\.extension\..+)$";
+const STOCK_LFS: [(&str, &str); 5] = [
     ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge --skip -- %f"),
     ("filter.lfs.process", "git-lfs filter-process"),
     ("filter.lfs.process", "git-lfs filter-process --skip"),
-    ("lfs.repositoryformatversion", "0"),
 ];
 
-/// The start of a Git LFS pointer file.
-const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+/// Git LFS pointer files are smaller than this.
+const LFS_POINTER_MAX: u64 = 1024;
 
 /// A repository whose work tree is among the judged files: the judged one,
 /// or one nested in it.
@@ -1120,7 +1296,10 @@ impl<'a> Repo<'a> {
 
     fn take_snapshot(&self, at: &str) -> Result<Snapshot> {
         self.refuse_own_config()?;
-        let tmp = crate::private_temp_dir("oss-verdict-index-")?;
+        // In the repository's own git folder, never among the files (as a
+        // temporary folder could be, if TMPDIR points into them).
+        let git_dir = self.out(&["rev-parse", "--absolute-git-dir"], None)?;
+        let tmp = crate::private_dir_in(Path::new(git_dir.trim()), "oss-verdict-index-")?;
         let _kept = Kept::new(tmp.path());
         let index = tmp.path().join("index");
         let idx = Some(index.as_path());
@@ -1146,7 +1325,12 @@ impl<'a> Repo<'a> {
             tracked.as_bytes(),
         )?;
         let mut seen = Seen::default();
-        let lfs = self.attributes(idx, &mut seen)?;
+        let filters = self.attributes(idx, &mut seen)?;
+        let lfs: BTreeSet<&str> = filters
+            .iter()
+            .filter(|(_, f)| f.as_str() == "lfs")
+            .map(|(p, _)| p.as_str())
+            .collect();
         let added = self.output(&["add", "--all"], idx, None)?;
         if !added.status.success() {
             let err = String::from_utf8_lossy(&added.stderr);
@@ -1159,6 +1343,24 @@ impl<'a> Repo<'a> {
                      not record it. Commit in it, or remove its .git, then run again.",
                     line.trim_start_matches("error: ")
                 )));
+            }
+            let exe = if cfg!(windows) {
+                "git-lfs.exe"
+            } else {
+                "git-lfs"
+            };
+            if !lfs.is_empty() && self.tools.find(exe).next().is_none() {
+                return Err(Error::Local(match self.tools.find_inside(exe).next() {
+                    Some(inside) => format!(
+                        "the files have Git LFS files, and the only git-lfs on PATH is {}, among \
+                         the files being judged, which may not supply it; put a git-lfs outside \
+                         them on PATH",
+                        inside.display()
+                    ),
+                    None => "the files have Git LFS files, but git-lfs is not on PATH; install \
+                             git-lfs, then run again"
+                        .into(),
+                }));
             }
             finish(added, &["add"])?;
         }
@@ -1181,11 +1383,11 @@ impl<'a> Repo<'a> {
             .filter(|p| !p.is_empty())
             .map(str::to_owned)
             .collect();
-        let crlf = self.converted(idx)?;
         let format = object_format(
             self.out(&["rev-parse", "--show-object-format"], None)?
                 .trim(),
         )?;
+        let reading = self.reading()?;
         let mut nested_tops = BTreeSet::new();
         let mut inner_seen = Vec::new();
         for gitlink in staged.iter().filter(|e| e.mode == "160000") {
@@ -1195,25 +1397,38 @@ impl<'a> Repo<'a> {
                 nested: true,
             };
             if nested.top.join(".git").symlink_metadata().is_err() {
-                continue; // not checked out: no files may be there (see below)
+                // Not checked out: no files may be there (see the backstop).
+                seen.unchecked.push(gitlink.path.to_owned());
+                continue;
             }
             nested_tops.insert(gitlink.path.to_owned());
             let inner = nested.snapshot(&format!("{at}{}/", gitlink.path))?;
             nested.check_commit(gitlink, &inner.tree, &format!("{at}{}", gitlink.path))?;
             inner_seen.push(inner);
         }
-        let known = Known {
-            format,
-            crlf: &crlf,
+        let walked = Walked {
+            staged: &staged,
+            nested: &nested_tops,
+            filters: &filters,
             lfs: &lfs,
+            format,
+            reading: &reading,
         };
-        let own = self.backstop(at, &staged, &nested_tops, &known, &mut seen)?;
+        let own = self.backstop(at, idx, tmp.path(), &walked, &mut seen)?;
         // This repository's paths, named from the judged one's top; nested
         // ones' already are.
         for list in seen.lists() {
             for p in list.iter_mut() {
                 *p = format!("{at}{p}");
             }
+        }
+        if cfg!(unix) && !(reading.file_mode && reading.symlinks) {
+            let name = at.trim_end_matches('/');
+            seen.from_index.push(if name.is_empty() {
+                "the judged repository".into()
+            } else {
+                name.into()
+            });
         }
         let mut files: BTreeMap<String, OnDisk> = own
             .into_iter()
@@ -1235,9 +1450,9 @@ impl<'a> Repo<'a> {
         })
     }
 
-    /// Refuse what the repository's own config (or its worktree's) sets that
-    /// changes what git hashes or runs a program on the files, and
-    /// attributes it keeps outside the files.
+    /// Refuse a work tree git takes to be elsewhere, and what the
+    /// repository's own config (or its worktree's) sets that changes what
+    /// git hashes or runs a program on the files.
     fn refuse_own_config(&self) -> Result<()> {
         let check = self.git(
             &["rev-parse", "--is-inside-work-tree", "--show-toplevel"],
@@ -1282,37 +1497,18 @@ impl<'a> Repo<'a> {
                 }
             }
         }
-        let attributes = self
-            .out(
-                &[
-                    "rev-parse",
-                    "--path-format=absolute",
-                    "--git-path",
-                    "info/attributes",
-                ],
-                None,
-            )?
-            .trim()
-            .to_owned();
-        let text = std::fs::read_to_string(&attributes).unwrap_or_default();
-        if text.lines().any(|l| {
-            let l = l.trim();
-            !l.is_empty() && !l.starts_with('#')
-        }) {
-            return Err(Error::Usage(format!(
-                "{attributes} sets git attributes for the files from outside them. Move them \
-                 to a .gitattributes file, or remove it, then run again."
-            )));
-        }
         Ok(())
     }
 
-    /// Before git hashes anything: refuse attributes that make it hash
-    /// something other than the file (`ident`, `working-tree-encoding`), and
-    /// note Git LFS files that are only pointers on disk. The paths are the
-    /// ones `git add --all` would look at. Returns the Git LFS files.
-    fn attributes(&self, index: Option<&Path>, seen: &mut Seen) -> Result<BTreeSet<String>> {
-        let mut lfs = BTreeSet::new();
+    /// Each path's `filter` attribute, where one is set, for the paths
+    /// `git add --all` would look at; and Git LFS files that are only
+    /// pointers on disk, noted in `seen`.
+    fn attributes(
+        &self,
+        index: Option<&Path>,
+        seen: &mut Seen,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut filters = BTreeMap::new();
         let paths = self.out(
             &[
                 "ls-files",
@@ -1323,63 +1519,148 @@ impl<'a> Repo<'a> {
             ],
             index,
         )?;
-        let input = paths.into_bytes();
-        if input.is_empty() {
-            return Ok(lfs);
+        if paths.is_empty() {
+            return Ok(filters);
         }
-        let args = [
-            "check-attr",
-            "-z",
-            "--stdin",
-            "ident",
-            "working-tree-encoding",
-            "filter",
-        ];
-        let text = self.feed(&args, None, &input)?;
+        let text = self.feed(
+            &["check-attr", "-z", "--stdin", "filter"],
+            None,
+            paths.as_bytes(),
+        )?;
         let fields: Vec<&str> = text.split('\0').collect();
         for t in fields.chunks(3).filter(|t| t.len() == 3) {
-            let (path, attr, value) = (t[0], t[1], t[2]);
-            let set = !matches!(value, "unspecified" | "unset");
-            match attr {
-                "ident" | "working-tree-encoding" if set => {
-                    return Err(Error::Usage(format!(
-                        "{path} has the {attr} attribute, so git would hash something other \
-                         than the file. Remove it from the attributes, then run again."
-                    )))
+            let (path, value) = (t[0], t[2]);
+            if matches!(value, "unspecified" | "unset" | "set") {
+                continue;
+            }
+            if value == "lfs" {
+                // Only a small plain file can be a pointer: no link is
+                // followed and no pipe opened.
+                let file = self.top.join(path);
+                let small = std::fs::symlink_metadata(&file)
+                    .is_ok_and(|m| m.is_file() && m.len() < LFS_POINTER_MAX);
+                if small && std::fs::read(&file).is_ok_and(|b| is_lfs_pointer(&b)) {
+                    seen.pointers.push(path.to_owned());
                 }
-                "filter" if value == "lfs" => {
-                    lfs.insert(path.to_owned());
-                    let mut head = [0u8; LFS_POINTER.len()];
-                    let file = std::fs::File::open(self.top.join(path));
-                    let read = file.and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-                    if read.is_ok() && head == LFS_POINTER {
-                        seen.pointers.push(path.to_owned());
-                    }
-                }
+            }
+            filters.insert(path.to_owned(), value.to_owned());
+        }
+        Ok(filters)
+    }
+
+    /// How this repository's git reads names and modes: case as the file
+    /// system has it (as [`Repo::git`] sets it), the rest from its config.
+    fn reading(&self) -> Result<Reading> {
+        let mut r = Reading {
+            fold_case: self.top.join(".GIT").symlink_metadata().is_ok(),
+            precompose: false,
+            file_mode: cfg!(unix),
+            symlinks: cfg!(unix),
+        };
+        let args = [
+            "config",
+            "--type=bool",
+            "-z",
+            "--get-regexp",
+            r"^core\.(filemode|symlinks|precomposeunicode)$",
+        ];
+        let out = self.output(&args, None, None)?;
+        if out.status.code() == Some(1) && out.stdout.is_empty() {
+            return Ok(r);
+        }
+        // Later lines (a narrower scope) win, as in git.
+        for entry in finish(out, &args)?.split('\0').filter(|e| !e.is_empty()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            let value = value == "true";
+            match key {
+                "core.filemode" => r.file_mode = value,
+                "core.symlinks" => r.symlinks = value,
+                "core.precomposeunicode" => r.precompose = value,
                 _ => {}
             }
         }
-        Ok(lfs)
+        Ok(r)
     }
 
-    /// The text files git stores with LF where the disk has CRLF (`mixed`
-    /// is CRLF and LF), under the settings this repository may use: the
-    /// attributes in its files, and system, global and command-line config.
-    fn converted(&self, index: Option<&Path>) -> Result<BTreeSet<String>> {
-        let text = self.out(&["ls-files", "--eol", "-z"], index)?;
-        let mut crlf = BTreeSet::new();
-        for record in text.split('\0').filter(|r| !r.is_empty()) {
-            let (info, path) = record.split_once('\t').ok_or_else(|| {
-                Error::Local(format!(
-                    "git ls-files --eol printed {record:?}, which this program cannot read"
-                ))
-            })?;
-            let mut info = info.split_whitespace();
-            if info.next() == Some("i/lf") && matches!(info.next(), Some("w/crlf" | "w/mixed")) {
-                crlf.insert(path.to_owned());
+    /// The round-trip rule, for files whose bytes on disk are not the blob
+    /// git stored for them: each counts only if its bytes are exactly git's
+    /// own checkout of that blob under the same settings (line endings, an
+    /// encoding, `ident`, a filter from your config). Those whose bytes then
+    /// depend on this machine's line-ending settings, not on their
+    /// attributes (a checkout with none would write other bytes), are named
+    /// first; the others are named, with why, second. `scratch` is a
+    /// private folder for the checkouts.
+    fn round_trip(
+        &self,
+        index: Option<&Path>,
+        scratch: &Path,
+        differs: &[Differs],
+        filters: &BTreeMap<String, String>,
+        at: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let (mut converted, mut wrong) = (Vec::new(), Vec::new());
+        let all: Vec<&Differs> = differs.iter().collect();
+        let here = self.checkouts(index, &scratch.join("here"), &all, &[])?;
+        let mut kept = Vec::new();
+        for (d, id) in all.iter().zip(&here) {
+            if d.disk == *id {
+                kept.push(*d);
+                continue;
+            }
+            let rel = &d.rel;
+            wrong.push(match filters.get(d.staged.path) {
+                Some(filter) => format!(
+                    "{at}{rel} (its filter {filter} changes it on the way into git, and a \
+                     checkout would not write these bytes back, so it cannot be judged: remove \
+                     that filter wherever it is set)"
+                ),
+                None => format!(
+                    "{at}{rel} (its bytes are neither what git stored nor what a checkout of that \
+                     writes; if git converts it, commit it after `git add --renormalize`)"
+                ),
+            });
+        }
+        let plain = ["-c", "core.autocrlf=false", "-c", "core.eol=lf"];
+        let elsewhere = self.checkouts(index, &scratch.join("plain"), &kept, &plain)?;
+        for (d, id) in kept.iter().zip(&elsewhere) {
+            if d.disk != *id {
+                converted.push(d.rel.clone());
             }
         }
-        Ok(crlf)
+        Ok((converted, wrong))
+    }
+
+    /// The blob id of git's own checkout of each of `differs`' staged
+    /// files, written under `into` (`git checkout-index`, from `index`),
+    /// with `settings` (`-c` pairs) on top of the usual ones.
+    fn checkouts(
+        &self,
+        index: Option<&Path>,
+        into: &Path,
+        differs: &[&Differs],
+        settings: &[&str],
+    ) -> Result<Vec<String>> {
+        if differs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input: Vec<u8> = differs
+            .iter()
+            .flat_map(|d| [d.staged.path.as_bytes(), b"\0"].concat())
+            .collect();
+        let prefix = format!("--prefix={}/", into.display()).replace('\\', "/");
+        let args: Vec<&str> = settings
+            .iter()
+            .copied()
+            .chain(["checkout-index", "-f", "-z", "--stdin", &prefix])
+            .collect();
+        self.feed(&args, index, &input)?;
+        let mut ids = Vec::with_capacity(differs.len());
+        for d in differs {
+            let file = into.join(d.staged.path);
+            let meta = std::fs::symlink_metadata(&file).map_err(|e| io_error(&file, &e))?;
+            ids.push(OnDisk::read(&file, &meta, d.format)?.id);
+        }
+        Ok(ids)
     }
 
     /// The nested repository's files must be the commit the outer tree
@@ -1412,43 +1693,69 @@ impl<'a> Repo<'a> {
     /// Walk the files on disk and match them against what git hashed: every
     /// file and link git does not ignore must be staged with the same kind,
     /// executable bit and content, and every staged one must be on disk.
-    /// The content is hashed here, from the bytes; it may differ from git's
-    /// only where git converts line endings or stores a Git LFS pointer, and
-    /// each of those is checked here too. Note empty folders and `.git`
-    /// entries that are not a nested repository. Returns the files on disk,
-    /// by path from this repository's top.
+    /// The content is hashed here, from one read of the bytes. Where it is
+    /// not the staged blob, a Git LFS file must be that blob's pointer, and
+    /// any other file must pass the round-trip rule ([`Repo::round_trip`]).
+    /// Note empty folders, pipes and the like, and `.git` entries that are
+    /// not a nested repository. Returns the files on disk, by path from this
+    /// repository's top.
     fn backstop(
         &self,
         at: &str,
-        staged: &[IndexEntry],
-        nested: &BTreeSet<String>,
-        known: &Known,
+        index: Option<&Path>,
+        scratch: &Path,
+        w: &Walked,
         seen: &mut Seen,
     ) -> Result<BTreeMap<String, OnDisk>> {
-        let staged: BTreeMap<&str, &IndexEntry> = staged.iter().map(|e| (e.path, e)).collect();
-        let ignored: Vec<&str> = seen.ignored.iter().map(String::as_str).collect();
-        let mut wrong = Vec::new();
-        let mut found = BTreeMap::new();
+        let mut by_key: std::collections::HashMap<std::borrow::Cow<str>, Vec<&IndexEntry>> =
+            std::collections::HashMap::new();
+        for e in w.staged.iter().filter(|e| e.mode != "160000") {
+            by_key.entry(w.reading.key(e.path)).or_default().push(e);
+        }
         let mut walk = Walk {
             top: &self.top,
             at,
-            staged: &staged,
-            known,
-            nested,
-            ignored: &ignored,
-            wrong: &mut wrong,
-            found: &mut found,
-            empty: &mut seen.empty,
-            unread: &mut seen.unread,
-            converted: &mut seen.converted,
+            w,
+            by_key: &by_key,
+            skip: Skip::new(&seen.ignored),
+            gitlinks: w
+                .staged
+                .iter()
+                .filter(|e| e.mode == "160000")
+                .map(|e| e.path)
+                .collect(),
+            wrong: Vec::new(),
+            found: BTreeMap::new(),
+            matched: std::collections::HashSet::new(),
+            differs: Vec::new(),
+            empty: Vec::new(),
+            unread: Vec::new(),
+            special: Vec::new(),
         };
         walk.dir(&self.top)?;
-        for (path, entry) in &staged {
-            if entry.mode != "160000" && !found.contains_key(*path) {
-                wrong.push(format!("{at}{path} (hashed, but not on disk)"));
+        let Walk {
+            mut wrong,
+            found,
+            matched,
+            differs,
+            empty,
+            unread,
+            special,
+            ..
+        } = walk;
+        seen.empty.extend(empty);
+        seen.unread.extend(unread);
+        seen.special.extend(special);
+        for e in w.staged {
+            if e.mode != "160000" && !matched.contains(e.path) {
+                wrong.push(format!("{at}{} (hashed, but not on disk)", e.path));
             }
         }
+        let (converted, refused) = self.round_trip(index, scratch, &differs, w.filters, at)?;
+        seen.converted.extend(converted);
+        wrong.extend(refused);
         if !wrong.is_empty() {
+            wrong.sort();
             return Err(Error::Usage(format!(
                 "the files on disk and what git hashed for them disagree, so the digest would not \
                  describe the files: {}. Judge a plain checkout, or fix what makes git see the \
@@ -1508,20 +1815,24 @@ struct Walk<'w> {
     top: &'w Path,
     /// The repository's path in the judged one, for messages.
     at: &'w str,
-    staged: &'w BTreeMap<&'w str, &'w IndexEntry<'w>>,
-    known: &'w Known<'w>,
-    nested: &'w BTreeSet<String>,
-    ignored: &'w [&'w str],
-    wrong: &'w mut Vec<String>,
-    found: &'w mut BTreeMap<String, OnDisk>,
-    empty: &'w mut Vec<String>,
-    unread: &'w mut Vec<String>,
-    converted: &'w mut Vec<String>,
+    w: &'w Walked<'w>,
+    /// Staged files and links by [`Reading::key`].
+    by_key: &'w std::collections::HashMap<std::borrow::Cow<'w, str>, Vec<&'w IndexEntry<'w>>>,
+    skip: Skip<'w>,
+    gitlinks: std::collections::HashSet<&'w str>,
+    wrong: Vec<String>,
+    found: BTreeMap<String, OnDisk>,
+    /// Staged paths found on disk.
+    matched: std::collections::HashSet<&'w str>,
+    differs: Vec<Differs<'w>>,
+    empty: Vec<String>,
+    unread: Vec<String>,
+    special: Vec<String>,
 }
 
 impl Walk<'_> {
     fn dir(&mut self, dir: &Path) -> Result<()> {
-        let io = |p: &Path, e: std::io::Error| Error::Local(format!("{}: {e}", p.display()));
+        let io = |p: &Path, e: std::io::Error| io_error(p, &e);
         let mut any = false;
         for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
             any = true;
@@ -1531,7 +1842,7 @@ impl Walk<'_> {
             if dir == self.top && rel == ".git" {
                 continue;
             }
-            if self.nested.contains(&rel) || skipped(self.ignored, &rel) {
+            if self.w.nested.contains(&rel) || self.skip.covers(&rel) {
                 continue;
             }
             let meta = std::fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
@@ -1540,79 +1851,79 @@ impl Walk<'_> {
                 self.unread.push(rel);
             } else if ft.is_dir() {
                 self.dir(&path)?;
-            } else {
+            } else if ft.is_file() || ft.is_symlink() {
                 self.file(&path, rel, &meta)?;
+            } else {
+                self.special.push(rel);
             }
         }
         let rel = rel_path(self.top, dir)?;
-        let gitlink = self
-            .staged
-            .get(rel.as_str())
-            .is_some_and(|e| e.mode == "160000");
-        if !any && dir != self.top && !gitlink {
+        if !any && dir != self.top && !self.gitlinks.contains(rel.as_str()) {
             self.empty.push(format!("{rel}/"));
         }
         Ok(())
     }
 
-    /// Match a file or link on disk against what git staged for it.
+    /// Match a file or link on disk against what git staged for it: one
+    /// entry, or more where git took several staged paths for this name.
     fn file(&mut self, path: &Path, rel: String, meta: &std::fs::Metadata) -> Result<()> {
         let at = self.at;
-        let Some(entry) = self.staged.get(rel.as_str()) else {
+        let Some(staged) = self.by_key.get(self.w.reading.key(&rel).as_ref()) else {
             self.wrong
                 .push(format!("{at}{rel} (on disk, but git did not hash it)"));
             return Ok(());
         };
-        let ft = meta.file_type();
-        let kind = match entry.mode {
-            "120000" => ft.is_symlink() || (cfg!(windows) && ft.is_file()),
-            "100755" => ft.is_file() && (cfg!(windows) || executable(meta)),
-            "100644" => ft.is_file() && (cfg!(windows) || !executable(meta)),
-            _ => false,
-        };
-        let format = self.known.format;
-        if !kind {
+        self.matched.extend(staged.iter().map(|e| e.path));
+        let format = self.w.format;
+        if !staged
+            .iter()
+            .all(|e| self.w.reading.kind_matches(e.mode, meta))
+        {
             self.wrong.push(format!(
                 "{at}{rel} (its kind or executable bit is not what git hashed)"
             ));
-            // Not read (it may be a pipe), and not named again as missing.
-            let unread = OnDisk {
-                mode: "",
-                format,
-                id: String::new(),
-            };
-            self.found.insert(rel, unread);
             return Ok(());
         }
-        let disk = OnDisk::read(path, meta, format)?;
-        let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
-        let same = if disk.id == entry.id {
-            true
-        } else if self.known.crlf.contains(&rel)
-            && blob_id(format, &to_lf(&std::fs::read(path).map_err(io)?)) == entry.id
-        {
-            self.converted.push(rel.clone());
-            true
-        } else {
-            self.known.lfs.contains(&rel)
-                && blob_id(format, &lfs_pointer(path).map_err(io)?) == entry.id
-        };
-        if !same {
-            self.wrong
-                .push(format!("{at}{rel} (its content is not what git hashed)"));
+        let lfs = staged.iter().any(|e| self.w.lfs.contains(e.path));
+        let (disk, sha) = OnDisk::read_hashing(path, meta, format, lfs)?;
+        if disk.id.is_empty() {
+            self.wrong.push(format!(
+                "{at}{rel} (it changed while it was read; run again)"
+            ));
+            return Ok(());
+        }
+        for e in staged.iter().filter(|e| e.id != disk.id) {
+            if self.w.lfs.contains(e.path) {
+                let pointer = sha
+                    .as_ref()
+                    .map(|(h, n)| blob_id(format, &lfs_pointer(h, *n)));
+                if pointer.as_deref() != Some(e.id) {
+                    self.wrong.push(format!(
+                        "{at}{rel} (it is not the content of the Git LFS pointer git stored)"
+                    ));
+                }
+            } else if meta.file_type().is_symlink() {
+                self.wrong
+                    .push(format!("{at}{rel} (its target is not what git hashed)"));
+            } else {
+                self.differs.push(Differs {
+                    rel: rel.clone(),
+                    staged: e,
+                    disk: disk.id.clone(),
+                    format,
+                });
+            }
         }
         self.found.insert(rel, disk);
         Ok(())
     }
 }
 
-/// Under one of `skip`, paths git listed as ignored (a folder ends with `/`)
-/// and `.git` folders it does not read.
-fn skipped(skip: &[&str], rel: &str) -> bool {
-    skip.iter().any(|i| match i.strip_suffix('/') {
-        Some(dir) => rel == dir || rel.starts_with(i),
-        None => rel == *i || rel.strip_prefix(*i).is_some_and(|r| r.starts_with('/')),
-    })
+/// `e`, met reading `path`, in plain words (without the system's code).
+fn io_error(path: &Path, e: &std::io::Error) -> Error {
+    let text = e.to_string();
+    let words = text.split(" (os error").next().unwrap_or(&text);
+    Error::Local(format!("{}: {}", path.display(), words.to_lowercase()))
 }
 
 /// `path` relative to `top`, `/`-separated.
@@ -1620,35 +1931,36 @@ fn rel_path(top: &Path, path: &Path) -> Result<String> {
     let rel = path
         .strip_prefix(top)
         .map_err(|_| Error::Local(format!("{} is outside {}", path.display(), top.display())))?;
-    rel.to_str()
-        .map(|r| r.replace('\\', "/"))
-        .ok_or_else(|| Error::Local(format!("{}: file names must be UTF-8", path.display())))
+    let rel = rel
+        .to_str()
+        .ok_or_else(|| Error::Local(format!("{}: file names must be UTF-8", path.display())))?;
+    // `\` separates folders only on Windows; elsewhere it can be in a name.
+    Ok(if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel.to_owned()
+    })
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<()> {
-    let io = |p: &Path, e: std::io::Error| Error::Local(format!("{}: {e}", p.display()));
+/// A manifest of the files under `dir` (`root` at the top), and what it
+/// skips: every `.git` (naming those below the top) and pipes, sockets and
+/// devices.
+fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>, seen: &mut Seen) -> Result<()> {
+    let io = |p: &Path, e: std::io::Error| io_error(p, &e);
     for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
         let entry = entry.map_err(|e| io(dir, e))?;
-        if dir == root && entry.file_name() == ".git" {
+        let path = entry.path();
+        let rel = rel_path(root, &path)?;
+        if entry.file_name() == ".git" {
+            if dir != root {
+                seen.skipped_git.push(rel);
+            }
             continue;
         }
-        let path = entry.path();
-        let rel = path.strip_prefix(root).map_err(|_| {
-            Error::Local(format!("{} is outside {}", path.display(), root.display()))
-        })?;
-        let rel = rel
-            .to_str()
-            .ok_or_else(|| {
-                Error::Local(format!(
-                    "{}: file names must be UTF-8 to be part of a manifest",
-                    path.display()
-                ))
-            })?
-            .replace('\\', "/");
         let meta = std::fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
         let ft = meta.file_type();
         let (mode, bytes) = if ft.is_dir() {
-            walk(root, &path, out)?;
+            walk(root, &path, out, seen)?;
             continue;
         } else if ft.is_symlink() {
             let target = std::fs::read_link(&path).map_err(|e| io(&path, e))?;
@@ -1658,19 +1970,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<()> {
             ("120000", target.as_bytes().to_vec())
         } else if ft.is_file() {
             let bytes = std::fs::read(&path).map_err(|e| io(&path, e))?;
-            (
-                if executable(&meta) {
-                    "100755"
-                } else {
-                    "100644"
-                },
-                bytes,
-            )
+            (file_mode(&meta), bytes)
         } else {
-            return Err(Error::Local(format!(
-                "{}: only files, directories and symlinks can be part of a manifest",
-                path.display()
-            )));
+            seen.special.push(rel);
+            continue;
         };
         out.push(Entry {
             path: rel,

@@ -2,9 +2,9 @@
 //!
 //! sh and git, which decide what the files are and how a check ended, are
 //! found only in PATH directories that are absolute and lie outside the
-//! judged root: the outermost ancestor of the files with a `.git` entry (so
-//! a stray `.git` inside a work tree cannot move it in), else the project
-//! directory. A directory or program is inside when its path as written or
+//! judged root: the nearest folder above the files whose `.git` is a
+//! repository, as git finds it (so a stray empty `.git` cannot move it in),
+//! else the project directory. A directory or program is inside when its path as written or
 //! its real path (links resolved) is under the root, so neither a link into
 //! the files nor a link from inside them to elsewhere counts as outside. git
 //! runs with a PATH of only the directories outside, so a program it looks
@@ -44,9 +44,8 @@ impl Tools {
         };
         let written = std::path::absolute(dir).map_err(unresolved)?;
         let real = absolute(dir).map_err(unresolved)?;
-        let is_top = |d: &&Path| d.join(".git").symlink_metadata().is_ok();
-        let outermost = |p: &Path| p.ancestors().filter(is_top).last().unwrap_or(p).to_owned();
-        let (root, real_root) = (outermost(&written), outermost(&real));
+        let top = |p: &Path| repository_top(p).unwrap_or_else(|| p.to_owned());
+        let (root, real_root) = (top(&written), top(&real));
         let unset = if cfg!(unix) { "/usr/bin:/bin" } else { "" };
         let path = std::env::var_os("PATH").unwrap_or_else(|| unset.into());
         let (dirs, relative): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -198,6 +197,53 @@ impl Tools {
         let rel = rel.to_string_lossy().replace('\\', "/");
         Some(if rel.is_empty() { ".".into() } else { rel })
     }
+}
+
+/// The folder at or above `dir` whose `.git` is a repository, as git finds
+/// it: the nearest one, not looking in or above a folder named in
+/// `GIT_CEILING_DIRECTORIES`. A `.git` that is not a repository (an empty
+/// folder, say) does not count, as git skips it too.
+pub(crate) fn repository_top(dir: &Path) -> Option<PathBuf> {
+    let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|c| c.is_absolute())
+                .flat_map(|c| [c.canonicalize().ok(), Some(c)])
+                .flatten()
+                .collect()
+        })
+        .unwrap_or_default();
+    for (i, d) in dir.ancestors().enumerate() {
+        if i > 0 && ceilings.iter().any(|c| c == d) {
+            return None;
+        }
+        if is_repository(&d.join(".git")) {
+            return Some(d.to_owned());
+        }
+    }
+    None
+}
+
+/// Whether `dotgit` is a repository's `.git`: a git directory, or a file
+/// naming one (`gitdir: …`, as a submodule or linked worktree has).
+fn is_repository(dotgit: &Path) -> bool {
+    let is_git_dir = |d: &Path| {
+        let shared = d.join("commondir").is_file();
+        d.join("HEAD").is_file()
+            && (shared || (d.join("objects").is_dir() && d.join("refs").is_dir()))
+    };
+    if dotgit.is_dir() {
+        return is_git_dir(dotgit);
+    }
+    let Ok(text) = std::fs::read_to_string(dotgit) else {
+        return false;
+    };
+    let Some(target) = text.strip_prefix("gitdir: ").map(str::trim_end) else {
+        return false;
+    };
+    dotgit
+        .parent()
+        .is_some_and(|parent| is_git_dir(&parent.join(target)))
 }
 
 /// `path` made absolute, resolving links in the part of it that exists.

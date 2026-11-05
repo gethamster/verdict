@@ -357,6 +357,8 @@ async fn a_repositorys_own_filter_is_refused() {
     for (how, key) in [
         ("config", "filter.own.clean"),
         ("process", "filter.own.process"),
+        // Run when git's checkout of a file is compared with its bytes.
+        ("smudge", "filter.own.smudge"),
         ("include", "filter.own.clean"),
         ("nested", "filter.own.clean"),
         ("lfs", "filter.lfs.clean"),
@@ -660,10 +662,10 @@ async fn crlf_checkouts_hash_as_their_commit_and_say_so() {
 
 #[tokio::test]
 async fn content_git_did_not_hash_from_the_bytes_is_refused() {
-    // The user's own filter (here one that turns "yes" into "nes") makes git
-    // hash something other than the bytes on disk, which the checks read.
-    // Only the content check sees it: refused, naming the file. A converted
-    // CRLF file counts only when its LF form is what git stored.
+    // The user's own filter (here one that turns "yes" into "nes", with no
+    // way back) makes git hash something other than the bytes on disk,
+    // which the checks read. Only the content check sees it: refused, naming
+    // the file and its filter, with or without line endings converted too.
     for (tag, config, bytes) in [
         ("filter", "[filter \"mine\"]\n\tclean = tr y n\n", "yes\n"),
         (
@@ -678,8 +680,7 @@ async fn content_git_did_not_hash_from_the_bytes_is_refused() {
         let r = judge_with_global(&dir, &global, None).await;
         assert_eq!(r.code, 3, "{tag}: {}{}", r.stdout, r.stderr);
         assert!(
-            r.stderr
-                .contains("answer.txt (its content is not what git hashed)"),
+            r.stderr.contains("answer.txt (its filter mine changes it"),
             "{tag}: {}",
             r.stderr
         );
@@ -711,6 +712,95 @@ async fn content_git_did_not_hash_from_the_bytes_is_refused() {
         let r = judge_with_global(&dir, &global, None).await;
         assert_eq!(r.code, code, "pointer of {of:?}: {}{}", r.stdout, r.stderr);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reading_the_files_fails_with_what_and_when() {
+    // A git too old for the digest is named, before anything runs.
+    let dir = project_dir("old-git", "true");
+    git_repo(&dir);
+    let fake = temp("old-git-bin");
+    script(
+        &fake.join("git"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'git version 2.20.1' && exit 0\nexit 1\n",
+    );
+    let only_sh = path_with_only_sh();
+    let mut c = bin();
+    c.args(["run", "--quiet", "--store", "memory"])
+        .arg(&*dir)
+        .env(
+            "PATH",
+            path_first(&[fake.to_path_buf(), only_sh.to_path_buf()]),
+        );
+    let r = ran(c).await;
+    one_line_fix(&r, 3, &["needs git 2.31 or later", "2.20.1"], "old git");
+    // A refusal before the checks, and a failure after them, both say that
+    // nothing was recorded; the second says when it came.
+    let dir = project_dir("refusal", "true");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git_repo(&dir);
+    git(&dir, &["config", "filter.own.clean", "cat"]);
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(
+        &r,
+        3,
+        &["filter.own.clean", "Nothing was recorded."],
+        "before",
+    );
+    let dir = project_dir("unreadable", "chmod 000 answer.txt");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git_repo(&dir);
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(
+        &r,
+        3,
+        &[
+            "after the checks, reading the files again",
+            "answer.txt",
+            "Nothing was recorded.",
+        ],
+        "after",
+    );
+}
+
+#[tokio::test]
+async fn a_temporary_folder_among_the_files_is_not_used() {
+    // With TMPDIR inside the judged files, the digest's private index goes
+    // in the repository's .git, not among the files.
+    let dir = project_dir("tmp-inside", "true");
+    git_repo(&dir);
+    std::fs::create_dir_all(dir.join("tmp")).unwrap();
+    let mut c = bin();
+    c.args(["run", "--quiet", "--store", "memory", "--format", "in-toto"])
+        .arg(&*dir)
+        .env("TMPDIR", dir.join("tmp"))
+        .env("TMP", dir.join("tmp"))
+        .env("TEMP", dir.join("tmp"));
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(subject_tree(&r), git(&dir, &["rev-parse", "HEAD^{tree}"]));
+}
+
+#[tokio::test]
+async fn a_repository_above_the_projects_own_is_not_part_of_it() {
+    // Dotfiles kept in git in a home folder: a project with its own
+    // repository below it is judged alone, and a tool in the home folder is
+    // outside its files.
+    let home = temp("dotfiles");
+    git(&home, &["init", "-q"]);
+    script(&home.join(".local/bin/mytool"), "#!/bin/sh\nexit 0\n");
+    let dir = home.join("Code/proj");
+    std::fs::create_dir_all(dir.join(FILE).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", "mytool")).unwrap();
+    git_repo(&dir);
+    let mut c = bin();
+    c.args(["run", "--quiet", "--store", "memory", "--format", "json"])
+        .arg(&dir)
+        .env("PATH", path_first(&[home.join(".local/bin")]));
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains(".local/bin"), "{}", r.stdout);
 }
 
 /// The git tree an in-toto statement names.
