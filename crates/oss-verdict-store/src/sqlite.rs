@@ -750,20 +750,20 @@ impl Store for SqliteStore {
         observed_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError> {
-        // One piece of work per (contract, files): its first accept, and
-        // whether any of its accepts came back. Stamps compare as text.
+        // One piece of work per (contract, files): its first accept, and the
+        // first of its accepts that came back. Stamps compare as text.
         const WORK: &str = "WITH back AS (
                  SELECT DISTINCT verdict_id FROM outcomes
                  WHERE tenant_id = ?1 AND label = 'boomerang'),
              work AS (
                  SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
-                        max(back.verdict_id IS NOT NULL) AS boomerang
+                        min(back.verdict_id) AS boomerang_id
                  FROM verdicts v LEFT JOIN back ON back.verdict_id = v.id
                  WHERE v.tenant_id = ?1 AND v.decision = ?2
                  GROUP BY v.contract_id, v.artifact_digest)";
         let before = stamp(&observed_before);
         let accepts = sqlx::query(&format!(
-            "{WORK} SELECT first_id, boomerang FROM work WHERE first_at <= ?3
+            "{WORK} SELECT first_id, boomerang_id FROM work WHERE first_at <= ?3
              ORDER BY first_at DESC, first_id DESC LIMIT ?4"
         ))
         .bind(tenant_id)
@@ -776,13 +776,13 @@ impl Store for SqliteStore {
         .iter()
         .map(|r| {
             Ok(ObservedAccept {
-                verdict_id: r.try_get("first_id").map_err(decode)?,
-                boomerang: r.try_get("boomerang").map_err(decode)?,
+                first_verdict_id: r.try_get("first_id").map_err(decode)?,
+                boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
             })
         })
         .collect::<Result<_, StoreError>>()?;
         let rest = sqlx::query(&format!(
-            "{WORK} SELECT count(*) AS pending, coalesce(sum(boomerang), 0) AS came_back
+            "{WORK} SELECT count(*) AS pending, count(boomerang_id) AS came_back
              FROM work WHERE first_at > ?3"
         ))
         .bind(tenant_id)
@@ -804,15 +804,24 @@ impl Store for SqliteStore {
         at: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<TraceAccept>, StoreError> {
+        // The newest per organization; an attempt on its contract's own
+        // thread is not on a trace thread.
         sqlx::query(
-            "SELECT v.tenant_id, v.id FROM verdicts v
-             WHERE v.decision = ?3 AND v.issued_at <= ?2
-               AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
-                   SELECT e.tenant_id, e.contract_id, e.artifact_digest
-                   FROM attempts a
-                   JOIN evidence e ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
-                   WHERE a.thread_id = ?1)
-             ORDER BY v.issued_at DESC, v.id DESC LIMIT ?4",
+            "SELECT tenant_id, id FROM (
+                 SELECT v.tenant_id, v.id, v.issued_at,
+                        row_number() OVER (PARTITION BY v.tenant_id
+                                           ORDER BY v.issued_at DESC, v.id DESC) AS n
+                 FROM verdicts v
+                 WHERE v.decision = ?3 AND v.issued_at <= ?2
+                   AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
+                       SELECT e.tenant_id, e.contract_id, e.artifact_digest
+                       FROM attempts a
+                       JOIN eval_contracts c ON c.tenant_id = a.tenant_id AND c.id = a.contract_id
+                       JOIN evidence e ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
+                                       AND e.contract_id = a.contract_id
+                       WHERE a.thread_id = ?1 AND a.thread_id <> c.thread_id)
+             ) newest WHERE n = 1
+             ORDER BY issued_at DESC, id DESC LIMIT ?4",
         )
         .bind(thread)
         .bind(stamp(&at))

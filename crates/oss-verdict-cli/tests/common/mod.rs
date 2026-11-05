@@ -136,6 +136,7 @@ pub fn bin() -> tokio::process::Command {
         "OSS_VERDICT_SERVER",
         "OSS_VERDICT_STORE",
         "OSS_VERDICT_TENANT",
+        "OSS_VERDICT_TRACE_THREAD",
         "XDG_DATA_HOME",
         "GIT_DIR",
         "GIT_INDEX_FILE",

@@ -2,9 +2,9 @@
 -- had to be corrected; `clean` says it was looked at later and held. Labels
 -- come from a person (`manual`) or from a trace event (`trace`), such as a
 -- correction marked as coming after acceptance. Only accepted verdicts take
--- outcomes (the stores check this on insert). A trace event labels at most one
--- verdict, in any organization. Insert-only, and scoped to the verdict's
--- organization.
+-- outcomes (the stores check this on insert). Each outcome belongs to its
+-- verdict's organization, and a trace event labels at most one verdict across
+-- all organizations. Insert-only.
 CREATE TABLE oss_verdict.outcomes (
     id                    BIGSERIAL   PRIMARY KEY,
     tenant_id             TEXT        NOT NULL,

@@ -54,8 +54,8 @@ pub mod supabuild {
     pub const AGENT_ROLE: &str = "supabuild.agent.role";
     /// String. The harness configuration version in force. Optional; harnesses that emit `supabuild.*` attributes set it on every span.
     pub const HARNESS_CONFIG_VERSION: &str = "supabuild.harness.config_version";
-    /// Sorted string array of active shims, stored as a JSON string. Harnesses that emit `supabuild.*` attributes
-    /// sets it on every span; optional.
+    /// Sorted string array of active shims, stored as a JSON string. Optional;
+    /// harnesses that emit `supabuild.*` attributes set it on every span.
     pub const SHIMS: &str = "supabuild.shims";
     /// Double. Cost of a model call in US dollars.
     pub const COST_USD: &str = "supabuild.cost.usd";
@@ -131,7 +131,7 @@ pub mod gen_ai {
 
 /// Attributes that harnesses emitting `supabuild.*` attributes set on every
 /// span, which the fixtures carry. oss-verdict needs none of them to read
-/// traces; the name is kept because the frozen contract tests use it.
+/// traces; the name is kept because `contract/tests` uses it.
 pub const REQUIRED_ON_EVERY_SPAN: &[&str] = &[
     supabuild::THREAD_ID,
     supabuild::RUN_ID,

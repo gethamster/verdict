@@ -262,7 +262,7 @@ impl Store for MemStore {
             || v.obligations
                 .iter()
                 .any(|o| !states.contains(&o.state.as_str()))
-            || (v.decision == "accept") != v.accepted_scope.is_some()
+            || v.accepted() != v.accepted_scope.is_some()
         {
             return Err(StoreError::Conflict(
                 "a verdict needs a known decision and states, and a scope exactly on accept".into(),
@@ -427,35 +427,36 @@ impl Store for MemStore {
             })
             .map(|o| o.outcome.verdict_id)
             .collect();
-        // One piece of work per (contract, files): its first accept, and
-        // whether any of its accepts came back.
-        let mut work: std::collections::HashMap<
-            (i64, String),
-            (chrono::DateTime<chrono::Utc>, i64, bool),
-        > = std::collections::HashMap::new();
+        // One piece of work per (contract, files): its first accept, and the
+        // first of its accepts that came back.
+        type Work = (chrono::DateTime<chrono::Utc>, i64, Option<i64>);
+        let mut work: HashMap<(i64, String), Work> = HashMap::new();
         for v in self.verdicts.lock().expect("lock").iter() {
             if v.verdict.tenant_id != tenant_id || !v.verdict.accepted() {
                 continue;
             }
-            let back = boomerangs.contains(&v.id);
+            let back = boomerangs.contains(&v.id).then_some(v.id);
             let e = work
                 .entry((v.verdict.contract_id, v.verdict.artifact_digest.clone()))
                 .or_insert((v.issued_at, v.id, back));
             e.0 = e.0.min(v.issued_at);
             e.1 = e.1.min(v.id);
-            e.2 |= back;
+            e.2 = match (e.2, back) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
-        let mut work: Vec<_> = work.into_values().collect();
+        let mut work: Vec<Work> = work.into_values().collect();
         work.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         let mut out = ObservedAccepts::default();
-        for (first_at, verdict_id, boomerang) in work {
+        for (first_at, first_verdict_id, boomerang_verdict_id) in work {
             if first_at > observed_before {
                 out.pending += 1;
-                out.came_back += i64::from(boomerang);
+                out.came_back += i64::from(boomerang_verdict_id.is_some());
             } else if out.accepts.len() < limit as usize {
                 out.accepts.push(ObservedAccept {
-                    verdict_id,
-                    boomerang,
+                    first_verdict_id,
+                    boomerang_verdict_id,
                 });
             }
         }
@@ -469,12 +470,29 @@ impl Store for MemStore {
         limit: u32,
     ) -> Result<Vec<TraceAccept>, StoreError> {
         self.up()?;
+        // An attempt whose thread is its contract's own is not on a trace thread.
+        let contract_threads: HashMap<(String, i64), String> = self
+            .contracts
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|c| {
+                (
+                    (c.contract.key.tenant.clone(), c.id),
+                    c.contract.key.thread.clone(),
+                )
+            })
+            .collect();
         let on_thread: std::collections::HashSet<(String, String)> = self
             .attempts
             .lock()
             .expect("lock")
             .iter()
             .filter(|a| a.attempt.thread_id == thread)
+            .filter(|a| {
+                contract_threads.get(&(a.attempt.tenant_id.clone(), a.attempt.contract_id))
+                    != Some(&a.attempt.thread_id)
+            })
             .map(|a| (a.attempt.tenant_id.clone(), a.attempt.id.clone()))
             .collect();
         // The (organization, contract, files) those attempts gave evidence for.
@@ -506,8 +524,11 @@ impl Store for MemStore {
                 ))
         }));
         found.sort_by(|a, b| (b.issued_at, b.id).cmp(&(a.issued_at, a.id)));
+        // The newest per organization.
+        let mut seen = std::collections::HashSet::new();
         Ok(found
             .into_iter()
+            .filter(|v| seen.insert(v.verdict.tenant_id.clone()))
             .take(limit as usize)
             .map(|v| TraceAccept {
                 tenant_id: v.verdict.tenant_id.clone(),

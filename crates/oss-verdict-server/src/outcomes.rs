@@ -14,7 +14,7 @@ use oss_verdict_store::{
     TraceCorrection,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// The body of `POST /v1/outcomes`.
 #[derive(Debug, Deserialize, Serialize)]
@@ -151,11 +151,11 @@ pub struct BoomerangRate {
     pub pending: i64,
     /// Of `pending`, the work that already came back.
     pub came_back: i64,
-    /// The first accepted verdict of each observed piece that came back,
-    /// newest first.
+    /// For each observed piece that came back, newest first, the first of
+    /// its verdicts that carries a boomerang.
     pub boomerang_verdict_ids: Vec<i64>,
-    /// Whether this service turns trace corrections into boomerangs. When
-    /// false, only outcomes recorded by hand count.
+    /// Whether this service turns trace corrections into boomerangs itself.
+    /// Boomerangs another service linked in the same store count either way.
     pub traces_linked: bool,
 }
 
@@ -192,8 +192,7 @@ pub async fn boomerang_rate(
     let boomerang_verdict_ids: Vec<i64> = o
         .accepts
         .iter()
-        .filter(|a| a.boomerang)
-        .map(|a| a.verdict_id)
+        .filter_map(|a| a.boomerang_verdict_id)
         .collect();
     let boomerangs = boomerang_verdict_ids.len() as i64;
     Ok(Json(BoomerangRate {
@@ -231,20 +230,21 @@ fn whole(v: Option<&str>, name: &str) -> Result<Option<i64>, String> {
 pub const TRACE_PRINCIPAL: (&str, &str) = ("oss-verdict-server", "trace");
 
 /// How far back each pass re-reads corrections, by the store's clock, so an
-/// event committed just before the last pass's newest is not missed.
+/// event stamped before the newest one read, but committed after that read,
+/// is not missed.
 const REREAD: Duration = Duration::seconds(60);
-/// Most accepted verdicts a correction's thread is matched against.
-const MATCH_LIMIT: u32 = 50;
 
 /// Turns trace corrections into boomerangs.
 ///
 /// A correction marked as coming after acceptance is a boomerang on the
-/// latest accepted verdict, issued before the correction, for files that an
-/// attempt recorded on the correction's trace thread gave evidence for (see
-/// `oss-verdict run --trace-thread`). Each pass reads only the corrections
-/// stored since the last one, and handles each correction once: recorded, or
-/// reported as unlinked with the reason. A thread that matches accepted work
-/// in more than one organization links nothing.
+/// latest accepted verdict, issued at or before the correction, for files
+/// that an attempt recorded on the correction's trace thread gave evidence
+/// for (see `oss-verdict run --trace-thread`). Each pass reads the
+/// corrections stored since the last one, less a minute, and handles each
+/// once per service run: recorded, or reported as unlinked with the reason.
+/// A thread that matches accepted work in more than one organization links
+/// nothing. The correction's time is the emitter's clock and `issued_at` the
+/// store's, so clock skew between them can move or lose a link.
 #[derive(Debug, Default)]
 pub struct Linker {
     since: Option<DateTime<Utc>>,
@@ -259,7 +259,7 @@ pub struct LinkReport {
     pub unlinked: Vec<Unlinked>,
 }
 
-/// A correction that was handled without recording a boomerang.
+/// A correction that could not be linked, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unlinked {
     pub event_id: String,
@@ -280,7 +280,7 @@ impl Linker {
             Ok(c) => c,
             Err(e) => return Err((report, e)),
         };
-        let mut newest = self.since;
+        let mut newest = None;
         for c in corrections {
             newest = newest.max(Some(c.seen_at));
             if self.handled.contains_key(&c.event_id) {
@@ -298,10 +298,13 @@ impl Linker {
             }
             self.handled.insert(c.event_id, c.seen_at);
         }
+        // The read position only moves forward.
         if let Some(n) = newest {
-            let since = n - REREAD;
-            self.handled.retain(|_, seen| *seen >= since);
-            self.since = Some(since);
+            let since = self.since.max(Some(n - REREAD));
+            if let Some(t) = since {
+                self.handled.retain(|_, seen| *seen >= t);
+            }
+            self.since = since;
         }
         Ok(report)
     }
@@ -319,22 +322,22 @@ async fn link(store: &dyn Store, c: &TraceCorrection) -> Result<bool, Fault> {
         e => Fault::Unlinked(e.to_string()),
     };
     let at = DateTime::<Utc>::from_timestamp_nanos(c.time_unix_nano);
+    // The newest match in each of at most two organizations: enough to tell
+    // one from several.
     let found = store
-        .accepts_from_trace_thread(&c.thread_id, at, MATCH_LIMIT)
+        .accepts_from_trace_thread(&c.thread_id, at, 2)
         .await
         .map_err(fault)?;
-    let orgs: HashSet<&str> = found.iter().map(|a| a.tenant_id.as_str()).collect();
     let Some(v) = found.first() else {
         return Err(Fault::Unlinked(format!(
             "no accepted work from an attempt on thread {} before the correction",
             c.thread_id
         )));
     };
-    if orgs.len() > 1 {
+    if found.len() > 1 {
         return Err(Fault::Unlinked(format!(
-            "thread {} has accepted work in {} organizations",
-            c.thread_id,
-            orgs.len()
+            "thread {} has accepted work in more than one organization",
+            c.thread_id
         )));
     }
     let outcome = NewOutcome {

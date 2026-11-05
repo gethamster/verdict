@@ -379,10 +379,10 @@ pub struct StoredOutcome {
 /// being observed.
 ///
 /// One piece of accepted work is one set of files accepted under one
-/// contract, in however many environments it was accepted. It is fully
-/// observed once its first accept is older than the observation window,
-/// whatever was recorded about it before then, so work that came back early
-/// and work that held are counted alike.
+/// contract version, in however many environments it was accepted. It is
+/// fully observed once its first accept was issued at or before the start of
+/// the observation window, whatever was recorded about it before then, so
+/// work that came back early and work that held are counted alike.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedAccepts {
     pub accepts: Vec<ObservedAccept>,
@@ -395,13 +395,13 @@ pub struct ObservedAccepts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservedAccept {
     /// The work's first accepted verdict.
-    pub verdict_id: i64,
-    /// Whether any of the work's accepted verdicts has a boomerang.
-    pub boomerang: bool,
+    pub first_verdict_id: i64,
+    /// The first of the work's accepted verdicts that has a boomerang, if any.
+    pub boomerang_verdict_id: Option<i64>,
 }
 
-/// An accepted verdict for files that an attempt on a trace thread produced
-/// evidence for.
+/// The newest accepted verdict, in one organization, for files that an
+/// attempt on a trace thread produced evidence for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceAccept {
     pub tenant_id: String,
@@ -516,18 +516,20 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Vec<StoredOutcome>, StoreError>;
     /// This organization's accepted work (see [`ObservedAccepts`]): the
     /// newest `limit` pieces whose first accept was issued at or before
-    /// `observed_before`, newest first by that accept, and the count of the
-    /// rest.
+    /// `observed_before`, newest first by that accept; and how many pieces
+    /// are still inside the window, with how many of those already came back.
     async fn observed_accepts(
         &self,
         tenant_id: &str,
         observed_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError>;
-    /// Accepted verdicts issued at or before `at` whose files an attempt
-    /// recorded on trace thread `thread` produced evidence for, in every
-    /// organization, newest first, at most `limit`. The caller decides what
-    /// an answer that spans organizations means.
+    /// For each organization, its newest accepted verdict issued at or before
+    /// `at` for files (under the same contract) that an attempt recorded on
+    /// trace thread `thread` gave evidence for, newest first, for at most
+    /// `limit` organizations. An attempt whose thread is just its contract's
+    /// own `thread` was not recorded on a trace thread and never matches.
+    /// The caller decides what an answer from several organizations means.
     async fn accepts_from_trace_thread(
         &self,
         thread: &str,

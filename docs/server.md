@@ -42,7 +42,7 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `GET` | `/health` | Reports the store and its migration version |
 | `POST` | `/v1/contracts` | Freeze a contract with its obligations |
 | `GET` | `/v1/contracts/{tenant}/{project}/{thread}/{version}` | Read a frozen contract |
-| `POST` | `/v1/attempts` | Record an attempt |
+| `POST` | `/v1/attempts` | Record an attempt. Its `thread_id` is matched to trace threads when [linking corrections](how-it-works.md#outcomes-and-the-boomerang-rate), unless it is the contract's own thread |
 | `GET` | `/v1/attempts/{tenant}/{id}` | Read an attempt |
 | `POST` | `/v1/evidence` | Attach evidence to an obligation |
 | `GET` | `/v1/evidence?tenant=&contract=` | List evidence, optionally narrowed by `obligation=` and `artifact=` |
@@ -51,7 +51,7 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `GET` | `/v1/verdicts?tenant=&decision_ref=` | [List the verdicts that weighed a decision](how-it-works.md#verdicts-by-decision) |
 | `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and `principal_issuer` and `principal_subject`. An unknown verdict, or one that did not accept, is a 400 |
 | `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first; 404 for a verdict the organization does not have |
-| `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (1 to 1000, default 50) and `window_days` (at most 3650, default 7). It returns `observed`, `boomerangs`, `rate` (null when nothing is fully observed), `pending`, `came_back`, `boomerang_verdict_ids` and `traces_linked` |
+| `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (1 to 1000, default 50) and `window_days` (at most 3650, default 7). It returns `observed`, `boomerangs`, `rate` (null when nothing is fully observed), `pending`, `came_back`, `boomerang_verdict_ids` (for each piece that came back, the verdict carrying the boomerang) and `traces_linked` (whether this service links trace corrections itself) |
 | `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread. A thread with none is a 404 while the service reads traces without trouble, and a 503 `traces_unavailable` while its reading has not yet succeeded, is failing, has stalled or has stopped (see `/v1/traces/status`) |
 | `GET` | `/v1/traces/status` | Whether the service reads traces (`reading`), and in `feed` how that is going: `last_ok_unix` (when a poll last succeeded), `last_error`, `consecutive_failures`, `rejected` (rows passed since this process started; it counts in memory and starts again at 0 on a restart), `stopped`, and `stalled` (no poll has succeeded for 3 poll intervals). Also how far it has read, and how many spans, events and conflicts it keeps. A service on SQLite answers 404 `traces_not_kept` |
 

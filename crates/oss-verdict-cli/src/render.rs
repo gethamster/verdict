@@ -200,11 +200,12 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
             .iter()
             .map(|v| format!("#{v}"))
             .collect();
-        out += &format!("| Verdicts that came back | {} |\n", ids.join(", "));
+        out += &format!("| Verdicts carrying a boomerang | {} |\n", ids.join(", "));
     }
     if !r.traces_linked {
-        out += "\nOnly outcomes recorded by hand count here: these records are not \
-                linked to trace corrections.\n";
+        out += "\nThis service does not link trace corrections itself: boomerangs \
+                here were recorded by hand, or by a service that reads traces into the \
+                same store.\n";
     }
     out
 }

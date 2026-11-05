@@ -91,15 +91,16 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
-        /// The trace thread of the agent doing this work: the
-        /// `gen_ai.conversation.id` (or `supabuild.thread.id`) its spans carry.
-        /// A correction marked as coming after acceptance in that thread then
-        /// becomes a boomerang on this verdict. Default: $OSS_VERDICT_TRACE_THREAD
+        /// The trace thread of the agent doing this work: its spans'
+        /// `supabuild.thread.id`, else their `gen_ai.conversation.id`. Record the
+        /// run to the service that reads those traces; a correction marked as
+        /// coming after acceptance in that thread then becomes a boomerang on
+        /// this verdict. Default: $OSS_VERDICT_TRACE_THREAD
         #[arg(
             long,
             value_name = "ID",
             env = "OSS_VERDICT_TRACE_THREAD",
-            value_parser = clap::builder::NonEmptyStringValueParser::new(),
+            hide_env = true,
             hide_short_help = true,
             help_heading = "Advanced"
         )]
@@ -418,7 +419,8 @@ async fn run(command: Command) -> Result<i32> {
                 echo: !quiet,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
-                trace_thread,
+                // An empty value, such as an exported empty variable, is no thread.
+                trace_thread: trace_thread.filter(|t| !t.trim().is_empty()),
             };
             let report = flow::run(&api, &p, &opts).await;
             api.close().await;

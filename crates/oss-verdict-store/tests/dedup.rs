@@ -893,6 +893,14 @@ async fn only_post_acceptance_corrections_count(s: &impl FactStore) {
         .await
         .unwrap();
     assert_eq!(again, all);
+    // Corrections stored before `since` are not read again.
+    let newest = all.iter().map(|c| c.seen_at).max().unwrap();
+    assert_eq!(
+        s.corrections_after_acceptance(Some(newest + chrono::Duration::microseconds(1)))
+            .await
+            .unwrap(),
+        []
+    );
 }
 
 /// The time of the correction citing `cites`.

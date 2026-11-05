@@ -672,19 +672,19 @@ impl Store for PgStore {
         observed_before: chrono::DateTime<chrono::Utc>,
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError> {
-        // One piece of work per (contract, files): its first accept, and
-        // whether any of its accepts came back.
+        // One piece of work per (contract, files): its first accept, and the
+        // first of its accepts that came back.
         const WORK: &str = "WITH back AS (
                  SELECT DISTINCT verdict_id FROM oss_verdict.outcomes
                  WHERE tenant_id = $1 AND label = 'boomerang'),
              work AS (
                  SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
-                        bool_or(back.verdict_id IS NOT NULL) AS boomerang
+                        min(back.verdict_id) AS boomerang_id
                  FROM oss_verdict.verdicts v LEFT JOIN back ON back.verdict_id = v.id
                  WHERE v.tenant_id = $1 AND v.decision = $2
                  GROUP BY v.contract_id, v.artifact_digest)";
         let accepts = sqlx::query(&format!(
-            "{WORK} SELECT first_id, boomerang FROM work WHERE first_at <= $3
+            "{WORK} SELECT first_id, boomerang_id FROM work WHERE first_at <= $3
              ORDER BY first_at DESC, first_id DESC LIMIT $4"
         ))
         .bind(tenant_id)
@@ -697,14 +697,13 @@ impl Store for PgStore {
         .iter()
         .map(|r| {
             Ok(ObservedAccept {
-                verdict_id: r.try_get("first_id").map_err(decode)?,
-                boomerang: r.try_get("boomerang").map_err(decode)?,
+                first_verdict_id: r.try_get("first_id").map_err(decode)?,
+                boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
             })
         })
         .collect::<Result<_, StoreError>>()?;
         let rest = sqlx::query(&format!(
-            "{WORK} SELECT count(*) AS pending,
-                    count(*) FILTER (WHERE boomerang) AS came_back
+            "{WORK} SELECT count(*) AS pending, count(boomerang_id) AS came_back
              FROM work WHERE first_at > $3"
         ))
         .bind(tenant_id)
@@ -726,16 +725,26 @@ impl Store for PgStore {
         at: chrono::DateTime<chrono::Utc>,
         limit: u32,
     ) -> Result<Vec<TraceAccept>, StoreError> {
+        // The newest per organization; an attempt on its contract's own
+        // thread is not on a trace thread.
         sqlx::query(
-            "SELECT v.tenant_id, v.id FROM oss_verdict.verdicts v
-             WHERE v.decision = $3 AND v.issued_at <= $2
-               AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
-                   SELECT e.tenant_id, e.contract_id, e.artifact_digest
-                   FROM oss_verdict.attempts a
-                   JOIN oss_verdict.evidence e
-                     ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
-                   WHERE a.thread_id = $1)
-             ORDER BY v.issued_at DESC, v.id DESC LIMIT $4",
+            "SELECT tenant_id, id FROM (
+                 SELECT v.tenant_id, v.id, v.issued_at,
+                        row_number() OVER (PARTITION BY v.tenant_id
+                                           ORDER BY v.issued_at DESC, v.id DESC) AS n
+                 FROM oss_verdict.verdicts v
+                 WHERE v.decision = $3 AND v.issued_at <= $2
+                   AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
+                       SELECT e.tenant_id, e.contract_id, e.artifact_digest
+                       FROM oss_verdict.attempts a
+                       JOIN oss_verdict.eval_contracts c
+                         ON c.tenant_id = a.tenant_id AND c.id = a.contract_id
+                       JOIN oss_verdict.evidence e
+                         ON e.tenant_id = a.tenant_id AND e.attempt_id = a.id
+                        AND e.contract_id = a.contract_id
+                       WHERE a.thread_id = $1 AND a.thread_id <> c.thread_id)
+             ) newest WHERE n = 1
+             ORDER BY issued_at DESC, id DESC LIMIT $4",
         )
         .bind(thread)
         .bind(at)
@@ -1226,15 +1235,17 @@ impl FactStore for PgFactStore {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> Result<Vec<TraceCorrection>, StoreError> {
-        sqlx::query(
+        // The event name is written into the query, not bound, so Postgres
+        // can use the partial index on corrections (migration 0011).
+        sqlx::query(&format!(
             "SELECT event_id, thread_id, cites, time_unix_nano AS t, first_seen_at
              FROM oss_verdict.event_facts
-             WHERE event_name = $1 AND post_acceptance
+             WHERE event_name = '{}' AND post_acceptance
                AND thread_id IS NOT NULL AND time_unix_nano IS NOT NULL
-               AND ($2::timestamptz IS NULL OR first_seen_at >= $2)
+               AND ($1::timestamptz IS NULL OR first_seen_at >= $1)
              ORDER BY first_seen_at, event_id",
-        )
-        .bind(oss_verdict_schema::attrs::event::CORRECTION)
+            oss_verdict_schema::attrs::event::CORRECTION
+        ))
         .bind(since)
         .fetch_all(&self.pool)
         .await

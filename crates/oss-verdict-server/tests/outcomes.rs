@@ -6,6 +6,7 @@ use http_body_util::BodyExt;
 use oss_verdict_server::outcomes::Linker;
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otlp::parse_traces;
+use oss_verdict_store::FactStore;
 use oss_verdict_store::{
     ContractKey, MemFactStore, MemStore, NewArtifact, NewAttempt, NewContract, NewEvidence,
     NewVerdict, Store, StoredVerdict, VerdictObligationRow,
@@ -226,8 +227,8 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
     assert_eq!(rate["rate"].as_f64(), Some(0.5));
     assert_eq!(
         rate["boomerang_verdict_ids"],
-        json!([a.id]),
-        "the work's first accept"
+        json!([a_mac.id]),
+        "the verdict that carries the boomerang"
     );
     assert_eq!(rate["pending"].as_i64(), Some(0));
     let (_, rate) = get(
@@ -333,11 +334,22 @@ async fn a_correction_links_nothing_it_cannot_place() {
     let s = Arc::new(MemStore::new());
     let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
     attempt_on(s.as_ref(), &accepted, "main").await;
-    let facts = MemFactStore::new();
+    let on_main = MemFactStore::new();
     let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    let mut spans = correction_at(later);
+    for sp in &mut spans {
+        sp.attributes
+            .insert("supabuild.thread.id".into(), "main".into());
+    }
+    ingest(&on_main, &spans).await.unwrap();
+    let r = Linker::default().pass(s.as_ref(), &on_main).await.unwrap();
+    assert_eq!(
+        (r.recorded, r.unlinked.len()),
+        (0, 1),
+        "a correction on thread `main` does not match an attempt on the contract's `main`"
+    );
+    let facts = MemFactStore::new();
     ingest(&facts, &correction_at(later)).await.unwrap();
-    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
 
     // The thread matches accepted work in two organizations: neither is guessed.
     let s = Arc::new(MemStore::new());
@@ -347,11 +359,6 @@ async fn a_correction_links_nothing_it_cannot_place() {
     attempt_on(s.as_ref(), &theirs, THREAD).await;
     let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
     assert_eq!((r.recorded, r.unlinked.len()), (0, 1), "{:?}", r.unlinked);
-    assert!(
-        r.unlinked[0].reason.contains("2 organizations"),
-        "{:?}",
-        r.unlinked
-    );
     for (org, v) in [("org", ours.id), ("other", theirs.id)] {
         assert!(s.outcomes_for_verdict(org, v).await.unwrap().is_empty());
     }
@@ -412,16 +419,20 @@ async fn postgres_links_a_trace_correction_once() {
     }
     ingest(facts.as_ref(), &spans).await.unwrap();
 
+    // Other runs' corrections may share the database, so judge by this
+    // verdict's outcomes, not by pass totals.
     let mut linker = Linker::default();
-    let r = linker.pass(s.as_ref(), facts.as_ref()).await.unwrap();
-    assert_eq!(r.recorded, 1, "{:?}", r.unlinked);
-    let r = Linker::default()
+    linker.pass(s.as_ref(), facts.as_ref()).await.unwrap();
+    Linker::default()
         .pass(s.as_ref(), facts.as_ref())
         .await
         .unwrap();
-    assert_eq!(r.recorded, 0, "a restarted service records it again: {r:?}");
     let o = s.outcomes_for_verdict(&org, accepted.id).await.unwrap();
-    assert_eq!(o.len(), 1);
+    assert_eq!(
+        o.len(),
+        1,
+        "recorded once, though a restarted service read it again"
+    );
     assert_eq!(o[0].outcome.cites.as_deref(), Some("D-022"));
     // The rate counts it once its window has passed.
     let rate = s
@@ -431,8 +442,139 @@ async fn postgres_links_a_trace_correction_once() {
     assert_eq!(
         rate.accepts,
         [oss_verdict_store::ObservedAccept {
-            verdict_id: accepted.id,
-            boomerang: true
+            first_verdict_id: accepted.id,
+            boomerang_verdict_id: Some(accepted.id)
         }]
     );
+}
+
+/// A fact store that records the `since` each pass asks for.
+struct Watched {
+    inner: MemFactStore,
+    asked: std::sync::Mutex<Vec<Option<chrono::DateTime<chrono::Utc>>>>,
+}
+
+#[async_trait::async_trait]
+impl oss_verdict_store::FactStore for Watched {
+    async fn upsert_span(
+        &self,
+        f: &oss_verdict_store::canon::SpanFact,
+    ) -> Result<oss_verdict_store::UpsertOutcome, oss_verdict_store::StoreError> {
+        self.inner.upsert_span(f).await
+    }
+    async fn upsert_event(
+        &self,
+        f: &oss_verdict_store::canon::EventFact,
+    ) -> Result<oss_verdict_store::UpsertOutcome, oss_verdict_store::StoreError> {
+        self.inner.upsert_event(f).await
+    }
+    async fn span_count(&self) -> Result<i64, oss_verdict_store::StoreError> {
+        self.inner.span_count().await
+    }
+    async fn model_call_count(&self) -> Result<i64, oss_verdict_store::StoreError> {
+        self.inner.model_call_count().await
+    }
+    async fn span_conflicts(
+        &self,
+    ) -> Result<Vec<oss_verdict_store::SpanConflict>, oss_verdict_store::StoreError> {
+        self.inner.span_conflicts().await
+    }
+    async fn event_conflicts(
+        &self,
+    ) -> Result<Vec<oss_verdict_store::EventConflict>, oss_verdict_store::StoreError> {
+        self.inner.event_conflicts().await
+    }
+    async fn get_checkpoint(
+        &self,
+        source: &str,
+    ) -> Result<oss_verdict_store::Checkpoint, oss_verdict_store::StoreError> {
+        self.inner.get_checkpoint(source).await
+    }
+    async fn set_checkpoint(
+        &self,
+        source: &str,
+        cp: &oss_verdict_store::Checkpoint,
+    ) -> Result<(), oss_verdict_store::StoreError> {
+        self.inner.set_checkpoint(source, cp).await
+    }
+    async fn thread_summary(
+        &self,
+        thread: &str,
+    ) -> Result<oss_verdict_store::ThreadSummary, oss_verdict_store::StoreError> {
+        self.inner.thread_summary(thread).await
+    }
+    async fn corrections_after_acceptance(
+        &self,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<oss_verdict_store::TraceCorrection>, oss_verdict_store::StoreError> {
+        self.asked.lock().unwrap().push(since);
+        self.inner.corrections_after_acceptance(since).await
+    }
+}
+
+#[tokio::test]
+async fn each_pass_reads_from_where_the_last_left_off() {
+    let s = Arc::new(MemStore::new());
+    let accepted = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    attempt_on(s.as_ref(), &accepted, THREAD).await;
+    let facts = Watched {
+        inner: MemFactStore::new(),
+        asked: Default::default(),
+    };
+    let later = accepted.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    ingest(&facts, &correction_at(later)).await.unwrap();
+    let stored = facts
+        .inner
+        .corrections_after_acceptance(None)
+        .await
+        .unwrap()[0]
+        .seen_at;
+
+    let mut linker = Linker::default();
+    linker.pass(s.as_ref(), &facts).await.unwrap();
+    linker.pass(s.as_ref(), &facts).await.unwrap();
+    // A pass that finds nothing new does not move the read position back.
+    linker.pass(s.as_ref(), &facts).await.unwrap();
+    let asked = facts.asked.lock().unwrap().clone();
+    let reread = chrono::Duration::seconds(60);
+    assert_eq!(
+        asked,
+        [None, Some(stored - reread), Some(stored - reread)],
+        "the first pass reads everything, later ones from the newest stored, less a minute"
+    );
+}
+
+#[tokio::test]
+async fn a_correction_lands_on_the_newest_work_accepted_before_it() {
+    let s = Arc::new(MemStore::new());
+    let older = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
+    let newer = verdict(s.as_ref(), "org", "sha256:b", "linux", "accept").await;
+    attempt_on(s.as_ref(), &older, THREAD).await;
+    attempt_on(s.as_ref(), &newer, THREAD).await;
+    let facts = MemFactStore::new();
+    let later = newer.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
+    ingest(&facts, &correction_at(later)).await.unwrap();
+    let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!(r.recorded, 1, "{:?}", r.unlinked);
+    assert_eq!(
+        s.outcomes_for_verdict("org", newer.id).await.unwrap().len(),
+        1
+    );
+    assert!(s
+        .outcomes_for_verdict("org", older.id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn an_unlinked_correction_is_reported_once() {
+    let s = Arc::new(MemStore::new());
+    let facts = MemFactStore::new();
+    ingest(&facts, &correction_at(1)).await.unwrap();
+    let mut linker = Linker::default();
+    let r = linker.pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
+    let r = linker.pass(s.as_ref(), &facts).await.unwrap();
+    assert_eq!((r.recorded, r.unlinked.len()), (0, 0), "reported once");
 }

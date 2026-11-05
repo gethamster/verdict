@@ -76,9 +76,8 @@ pub trait FactStore: Send + Sync {
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
 
     /// The `supabuild.correction` events marked `post_acceptance` that have a
-    /// thread and a time, in the order they were first stored. With `since`,
-    /// at least those first stored at or after it; a store may return earlier
-    /// ones too, so callers skip what they have handled.
+    /// thread and a time, in the order this store first stored them; with
+    /// `since`, only those first stored at or after it, by this store's clock.
     async fn corrections_after_acceptance(
         &self,
         since: Option<DateTime<Utc>>,
@@ -197,6 +196,8 @@ fn record_once<T: PartialEq>(list: &mut Vec<T>, conflict: T) -> UpsertOutcome {
 pub struct MemFactStore {
     spans: std::sync::Mutex<std::collections::HashMap<(String, String), SpanFact>>,
     events: std::sync::Mutex<std::collections::HashMap<String, EventFact>>,
+    /// When each event was first stored.
+    seen: std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
     conflicts: std::sync::Mutex<Vec<SpanConflict>>,
     event_conflicts: std::sync::Mutex<Vec<EventConflict>>,
     checkpoints: std::sync::Mutex<std::collections::HashMap<String, Checkpoint>>,
@@ -238,6 +239,10 @@ impl FactStore for MemFactStore {
         match events.get(&fact.event_id) {
             None => {
                 events.insert(fact.event_id.clone(), fact.clone());
+                self.seen
+                    .lock()
+                    .expect("lock")
+                    .insert(fact.event_id.clone(), Utc::now());
                 Ok(UpsertOutcome::Inserted)
             }
             Some(existing) if existing.payload_hash == fact.payload_hash => {
@@ -363,16 +368,22 @@ impl FactStore for MemFactStore {
 
     async fn corrections_after_acceptance(
         &self,
-        _since: Option<DateTime<Utc>>,
+        since: Option<DateTime<Utc>>,
     ) -> Result<Vec<TraceCorrection>, StoreError> {
-        Ok(self.corrections())
+        let mut out: Vec<TraceCorrection> = self
+            .corrections()
+            .into_iter()
+            .filter(|c| since.is_none_or(|t| c.seen_at >= t))
+            .collect();
+        out.sort_by(|a, b| (a.seen_at, &a.event_id).cmp(&(b.seen_at, &b.event_id)));
+        Ok(out)
     }
 }
 
 impl MemFactStore {
     fn corrections(&self) -> Vec<TraceCorrection> {
-        let mut out: Vec<TraceCorrection> = self
-            .events
+        let seen = self.seen.lock().expect("lock");
+        self.events
             .lock()
             .expect("lock")
             .values()
@@ -386,12 +397,10 @@ impl MemFactStore {
                     thread_id: e.thread_id.clone()?,
                     cites: e.cites.clone(),
                     time_unix_nano: e.time_unix_nano,
-                    seen_at: DateTime::<Utc>::UNIX_EPOCH,
+                    seen_at: seen[&e.event_id],
                 })
             })
-            .collect();
-        out.sort_by(|a, b| (a.time_unix_nano, &a.event_id).cmp(&(b.time_unix_nano, &b.event_id)));
-        out
+            .collect()
     }
 }
 

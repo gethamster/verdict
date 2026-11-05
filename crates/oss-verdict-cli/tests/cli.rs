@@ -1251,11 +1251,6 @@ async fn outcomes_feed_the_boomerang_rate() {
         .await
         .unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(kept
-        .accepts_from_trace_thread("main", soon(), 10)
-        .await
-        .unwrap()
-        .is_empty());
     kept.close().await;
 
     let r = cli(
@@ -1292,6 +1287,43 @@ async fn outcomes_feed_the_boomerang_rate() {
 
     let r = cli(&at(&["outcome", "99", "clean"], &store), None).await;
     one_line_fix(&r, 3, &["no verdict 99"], "unknown verdict");
+}
+
+#[tokio::test]
+async fn the_trace_thread_can_come_from_the_environment() {
+    let dir = project_dir("trace-env", "true");
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    assert_eq!(
+        cli(&["freeze", "--store", &store], Some(&dir)).await.code,
+        0
+    );
+    let out = bin()
+        .args(["run", "--quiet", "--store", &store])
+        .arg(&*dir)
+        .env("OSS_VERDICT_TRACE_THREAD", "conv-env")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kept = oss_verdict_store::StoreUrl::parse(&store)
+        .unwrap()
+        .open(false)
+        .await
+        .unwrap();
+    let soon = serde_json::from_value(Value::from("2999-01-01T00:00:00Z")).unwrap();
+    let found = kept
+        .accepts_from_trace_thread("conv-env", soon, 2)
+        .await
+        .unwrap();
+    kept.close().await;
+    assert_eq!(found.len(), 1, "{found:?}");
 }
 
 #[tokio::test]

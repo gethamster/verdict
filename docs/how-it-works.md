@@ -68,17 +68,20 @@ Accepted work can come back later as a revert, a reopened ticket or a follow-up 
 - A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. VERDICT is the number in the Verdict row (`1` for `#1`). Only accepted verdicts have outcomes; the stores refuse any other.
 - Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`; traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
 - A trace records one by itself, when the service [reads traces](#traces) on Postgres:
-  - The event is a `supabuild.correction` with `post_acceptance` set to boolean `true`, in a span with a thread (`supabuild.thread.id`, else `gen_ai.conversation.id`).
-  - It becomes a boomerang on the latest accepted verdict, issued before the event, for files that an attempt recorded on that thread gave evidence for. A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`). A contract's own `thread` is not a trace thread.
-  - A thread that matches accepted work in more than one organization links nothing, and a correction with no match links nothing. Each such correction is logged once with the reason.
-  - Each event records at most once, in any organization.
+  - The event is a `supabuild.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`supabuild.thread.id`, else `gen_ai.conversation.id`).
+  - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
+  - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres with `--store`). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
+  - Without `--trace-thread`, the attempt records the contract's `thread`, which never matches a trace thread.
+  - A thread that matches accepted work in more than one organization links nothing, and neither does a correction with no match. Each is logged with the reason once per service run, and not retried until the service restarts.
+  - Each event records at most once across all organizations.
+  - The correction's time comes from the agent's clock and the verdict's from the store's, so skew between them can move or lose a link.
 
-The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract, however many environments accepted it, and it came back if any of those verdicts has a boomerang.
+The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract version, however many environments accepted it, and it came back if any of those verdicts has a boomerang.
 
-- Work is *fully observed* once its first accept is older than the window (default 7 days), whatever was recorded before then. Counting work early because it already came back would make the rate read high.
-- The rate counts the latest fully observed work (default 50): the pieces with a boomerang, divided by all of them.
+- Work is *fully observed* once its first accept is at least the window old (default 7 days), whatever was recorded before then. Counting work early because it already came back would make the rate read high.
+- The rate counts the latest fully observed work (default 50): the pieces with a boomerang, divided by all of them. It lists, for each piece that came back, the verdict that carries the boomerang.
 - Work still inside its window is reported as pending, with how much of it already came back. With nothing fully observed yet, there is no rate rather than 0%.
-- Where the service does not link trace corrections, the rate says so: only outcomes recorded by hand count there.
+- The rate says whether the service answering links trace corrections itself. Boomerangs that another service linked into the same store count either way.
 
 Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
 

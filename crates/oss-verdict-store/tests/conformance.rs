@@ -663,22 +663,23 @@ async fn outcomes(s: &S) {
     );
     let o = s.observed_accepts(org, later.issued_at, 50).await.unwrap();
     assert_eq!(
-        o.accepts.first().map(|a| a.verdict_id),
+        o.accepts.first().map(|a| a.first_verdict_id),
         Some(later.id),
         "work accepted exactly at the window's edge is observed"
     );
+    assert_eq!(o.pending, 0, "and not also pending");
     let soon = chrono::Utc::now() + chrono::Duration::hours(1);
     let o = s.observed_accepts(org, soon, 50).await.unwrap();
     assert_eq!(
         o.accepts,
         [
             ObservedAccept {
-                verdict_id: later.id,
-                boomerang: false
+                first_verdict_id: later.id,
+                boomerang_verdict_id: None
             },
             ObservedAccept {
-                verdict_id: accepted.id,
-                boomerang: true
+                first_verdict_id: accepted.id,
+                boomerang_verdict_id: Some(accepted_elsewhere.id)
             },
         ],
         "newest first, each environment's accept of the same files counted once, \
@@ -688,8 +689,8 @@ async fn outcomes(s: &S) {
     assert_eq!(
         s.observed_accepts(org, soon, 1).await.unwrap().accepts,
         [ObservedAccept {
-            verdict_id: later.id,
-            boomerang: false
+            first_verdict_id: later.id,
+            boomerang_verdict_id: None
         }],
         "the newest, and a clean label is not a boomerang"
     );
@@ -719,14 +720,22 @@ async fn outcomes(s: &S) {
     };
     assert_eq!(
         from("conv-1", soon).await,
-        [
-            (org.to_owned(), accepted_elsewhere.id),
-            (org.to_owned(), accepted.id)
-        ],
-        "newest first; not the reject, nor accepted files the thread did not touch"
+        [(org.to_owned(), accepted_elsewhere.id)],
+        "the organization's newest accept; not the reject, nor files the thread did not touch"
     );
     assert_eq!(from("conv-1", week_ago).await, [], "nothing accepted yet");
     assert_eq!(from("other-thread", soon).await, []);
+    // An attempt on its contract's own thread was not on a trace thread.
+    s.insert_attempt(attempt(org, "out-own", c.id))
+        .await
+        .unwrap();
+    s.attach_evidence(
+        artifact(org, "sha256:a", "git_tree"),
+        evidence(org, c.id, "out-own", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(from("t", soon).await, [], "the contract's own thread");
     // The same thread id in another organization is reported too.
     let mut b = attempt(other, "out-at", oc.id);
     b.thread_id = "conv-1".into();
@@ -737,12 +746,71 @@ async fn outcomes(s: &S) {
     )
     .await
     .unwrap();
-    let orgs: std::collections::BTreeSet<String> = from("conv-1", soon)
+    let found = from("conv-1", soon).await;
+    let orgs: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!((found.len(), orgs.len()), (2, 2), "one per organization");
+
+    // A piece of work is one set of files under one contract, observed from
+    // its first accept; a reject never counts.
+    let w = "out-work";
+    let c1 = s.insert_contract(contract(w, 1)).await.unwrap();
+    let mut q = contract(w, 1);
+    q.key.project = "q".into();
+    q.digest = "sha256:q".into();
+    let c2 = s.insert_contract(q).await.unwrap();
+    let first = s
+        .insert_verdict(verdict(w, c1.id, "linux", vec![]))
         .await
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
-    assert_eq!(orgs.len(), 2);
+        .unwrap();
+    let again = s
+        .insert_verdict(verdict(w, c1.id, "mac", vec![]))
+        .await
+        .unwrap();
+    let other_contract = s
+        .insert_verdict(verdict(w, c2.id, "linux", vec![]))
+        .await
+        .unwrap();
+    let mut no = verdict(w, c1.id, "linux", vec![]);
+    no.artifact_digest = "sha256:rejected".into();
+    no.decision = "reject".into();
+    no.accepted_scope = None;
+    s.insert_verdict(no).await.unwrap();
+    let o = s.observed_accepts(w, first.issued_at, 50).await.unwrap();
+    assert_eq!(
+        (
+            o.accepts
+                .iter()
+                .map(|a| a.first_verdict_id)
+                .collect::<Vec<_>>(),
+            o.pending
+        ),
+        (vec![first.id], 1),
+        "observed from its first accept though accepted again since; the other \
+         contract's work still pending; the reject nowhere"
+    );
+    let o = s.observed_accepts(w, soon, 50).await.unwrap();
+    assert_eq!(
+        o.accepts
+            .iter()
+            .map(|a| a.first_verdict_id)
+            .collect::<Vec<_>>(),
+        [other_contract.id, first.id]
+    );
+    // The trace link follows the attempt's contract, not only its files.
+    let mut wa = attempt(w, "w-at", c1.id);
+    wa.thread_id = "conv-w".into();
+    s.insert_attempt(wa).await.unwrap();
+    s.attach_evidence(
+        artifact(w, "sha256:a", "git_tree"),
+        evidence(w, c1.id, "w-at", "sha256:a"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        from("conv-w", soon).await,
+        [(w.to_owned(), again.id)],
+        "the newest accept of that contract's files, not the newer one under another contract"
+    );
 }
 
 async fn idempotency(s: &S) {
