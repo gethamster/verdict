@@ -19,6 +19,9 @@ unix-archive = ".tar.gz"
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
+# release.yml has hand-edited token permissions (see the note at its top), so
+# don't fail when it differs from what `dist generate` would write.
+allow-dirty = ["ci"]
 # Ship the root LICENSE and README.md in every archive. Listed explicitly because
 # dist resolves the inherited `license-file` against the wrong directory.
 auto-includes = false
