@@ -12,6 +12,7 @@ jobs:
       - run: scripts/verify-contract.sh
   rust:
     runs-on: oss-ubuntu24-x64
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -33,12 +34,14 @@ jobs:
         run: cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector
   clickhouse:
     # The round trip through the OTel Collector and ClickHouse. Without
-    # OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL these tests skip; here they run.
+    # OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL these tests skip; here they run,
+    # and REQUIRE_CLICKHOUSE makes a missing variable fail them.
     runs-on: oss-ubuntu24-x64
     timeout-minutes: 30
     env:
       OTLP_HTTP_ENDPOINT: http://localhost:4318
       CLICKHOUSE_URL: http://otel:otel@localhost:8123
+      REQUIRE_CLICKHOUSE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.1
@@ -59,6 +62,9 @@ jobs:
       - name: Collector and ClickHouse logs
         if: failure()
         run: docker compose -f deploy/local/docker-compose.yml logs
+      - name: Stop ClickHouse and the OTel Collector
+        if: always()
+        run: docker compose -f deploy/local/docker-compose.yml down -v
   windows:
     runs-on: windows-latest
     timeout-minutes: 30
