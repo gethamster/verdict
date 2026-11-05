@@ -184,6 +184,13 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             "these files were already judged in {}; nothing was rerun",
             opts.env
         ));
+        if let Some(t) = &opts.trace_thread {
+            r.notes.push(format!(
+                "trace thread {t} was not recorded: the verdict was made by an earlier run. \
+                 If this work comes back, record it with `oss-verdict outcome {} boomerang`",
+                r.record["id"]
+            ));
+        }
         settle(&mut r, &BTreeSet::new());
         return Ok(r);
     }

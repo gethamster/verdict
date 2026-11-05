@@ -31,14 +31,18 @@ pub struct RecordOutcome {
     pub principal_subject: String,
 }
 
-/// `POST /v1/outcomes`: label an accepted verdict. Only accepted work can
-/// come back, so a verdict that did not accept is a 400.
+/// `POST /v1/outcomes`: label an accepted verdict. A verdict the organization
+/// does not have is a 404; only accepted work can come back, so a verdict
+/// that did not accept is a 400.
 pub async fn record(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
     body: Result<Json<RecordOutcome>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<StoredOutcome>, ApiError> {
     let req = ApiError::body(body, &rid.0)?;
+    if req.tenant.trim().is_empty() {
+        return Err(ApiError::bad_request("`tenant` is required", &rid.0));
+    }
     let err = |e| ApiError::from_store(e, &rid.0);
     let Some(v) = st
         .store
@@ -46,7 +50,7 @@ pub async fn record(
         .await
         .map_err(err)?
     else {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::not_found(
             format!("no verdict {} in {}", req.verdict_id, req.tenant),
             &rid.0,
         ));
@@ -250,13 +254,23 @@ pub struct Linker {
     since: Option<DateTime<Utc>>,
     /// Corrections already handled, with when the store first saw them.
     handled: HashMap<String, DateTime<Utc>>,
+    /// What the current pass has done so far.
+    report: LinkReport,
 }
 
 /// What one pass did.
 #[derive(Debug, Default)]
 pub struct LinkReport {
-    pub recorded: usize,
+    pub recorded: Vec<Linked>,
     pub unlinked: Vec<Unlinked>,
+}
+
+/// A correction recorded as a boomerang.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub verdict_id: i64,
 }
 
 /// A correction that could not be linked, and why.
@@ -268,18 +282,15 @@ pub struct Unlinked {
 }
 
 impl Linker {
-    /// One pass. An outage stops it, with what it did so far; the next pass
-    /// starts again from the same corrections.
+    /// One pass. Any store error stops it, and the correction it was on is
+    /// tried again by the next pass; what it did before that is kept for
+    /// [`Linker::take_report`].
     pub async fn pass(
         &mut self,
         store: &dyn Store,
         facts: &dyn FactStore,
-    ) -> Result<LinkReport, (LinkReport, StoreError)> {
-        let mut report = LinkReport::default();
-        let corrections = match facts.corrections_after_acceptance(self.since).await {
-            Ok(c) => c,
-            Err(e) => return Err((report, e)),
-        };
+    ) -> Result<LinkReport, StoreError> {
+        let corrections = facts.corrections_after_acceptance(self.since).await?;
         let mut newest = None;
         for c in corrections {
             newest = newest.max(Some(c.seen_at));
@@ -287,10 +298,14 @@ impl Linker {
                 continue;
             }
             match link(store, &c).await {
-                Ok(true) => report.recorded += 1,
-                Ok(false) => {}
-                Err(Fault::Outage(e)) => return Err((report, e)),
-                Err(Fault::Unlinked(reason)) => report.unlinked.push(Unlinked {
+                Ok(Some(v)) => self.report.recorded.push(Linked {
+                    event_id: c.event_id.clone(),
+                    tenant_id: v.tenant_id,
+                    verdict_id: v.verdict_id,
+                }),
+                Ok(None) => {}
+                Err(Fault::Store(e)) => return Err(e),
+                Err(Fault::Unlinked(reason)) => self.report.unlinked.push(Unlinked {
                     event_id: c.event_id.clone(),
                     thread_id: c.thread_id.clone(),
                     reason,
@@ -306,37 +321,44 @@ impl Linker {
             }
             self.since = since;
         }
-        Ok(report)
+        Ok(self.take_report())
+    }
+
+    /// What the last pass did before it failed or was stopped.
+    pub fn take_report(&mut self) -> LinkReport {
+        std::mem::take(&mut self.report)
     }
 }
 
 enum Fault {
-    Outage(StoreError),
+    Store(StoreError),
     Unlinked(String),
 }
 
-/// Record one correction. `Ok(false)` when it was already recorded.
-async fn link(store: &dyn Store, c: &TraceCorrection) -> Result<bool, Fault> {
-    let fault = |e: StoreError| match e {
-        StoreError::Unavailable(_) => Fault::Outage(e),
-        e => Fault::Unlinked(e.to_string()),
-    };
+/// Record one correction: the verdict it was recorded on, or `None` when it
+/// already was.
+async fn link(
+    store: &dyn Store,
+    c: &TraceCorrection,
+) -> Result<Option<oss_verdict_store::TraceAccept>, Fault> {
     let at = DateTime::<Utc>::from_timestamp_nanos(c.time_unix_nano);
     // The newest match in each of at most two organizations: enough to tell
     // one from several.
     let found = store
         .accepts_from_trace_thread(&c.thread_id, at, 2)
         .await
-        .map_err(fault)?;
-    let Some(v) = found.first() else {
+        .map_err(Fault::Store)?;
+    let Some(v) = found.first().cloned() else {
         return Err(Fault::Unlinked(format!(
-            "no accepted work from an attempt on thread {} before the correction",
+            "no accepted work from an attempt on thread {} before the correction; \
+             runs record their thread with `oss-verdict run --trace-thread`",
             c.thread_id
         )));
     };
     if found.len() > 1 {
         return Err(Fault::Unlinked(format!(
-            "thread {} has accepted work in more than one organization",
+            "thread {} has accepted work in more than one organization; record the \
+             outcome by hand with `oss-verdict outcome VERDICT boomerang`",
             c.thread_id
         )));
     }
@@ -352,9 +374,22 @@ async fn link(store: &dyn Store, c: &TraceCorrection) -> Result<bool, Fault> {
         principal_subject: TRACE_PRINCIPAL.1.into(),
     };
     match store.insert_outcome(outcome).await {
-        Ok(_) => Ok(true),
-        // Recorded by an earlier pass or another service.
-        Err(StoreError::Conflict(_)) => Ok(false),
-        Err(e) => Err(fault(e)),
+        Ok(_) => Ok(Some(v)),
+        // A conflict is "already recorded" only if this event's outcome is
+        // there; any other conflict is a store fault, tried again next pass.
+        Err(StoreError::Conflict(m)) => {
+            let there = store
+                .outcomes_for_verdict(&v.tenant_id, v.verdict_id)
+                .await
+                .map_err(Fault::Store)?
+                .iter()
+                .any(|o| o.outcome.trace_event_id.as_deref() == Some(c.event_id.as_str()));
+            if there {
+                Ok(None)
+            } else {
+                Err(Fault::Store(StoreError::Conflict(m)))
+            }
+        }
+        Err(e) => Err(Fault::Store(e)),
     }
 }

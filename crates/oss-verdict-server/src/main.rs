@@ -89,13 +89,17 @@ async fn serve() -> Result<(), String> {
             now_nanos() / 1_000_000_000,
         )));
         feed = Some(health.clone());
-        let looping = tokio::spawn(follow(t, store.clone(), facts, health.clone()));
+        let poll = t.poll;
+        let looping = tokio::spawn(follow(t, facts.clone(), health.clone()));
+        // Linking runs on its own, so a slow store cannot hold up reading.
+        let linking = tokio::spawn(link(poll, store.clone(), facts.clone(), health.clone()));
         tokio::spawn(async move {
             let why = match looping.await {
                 Ok(()) => "trace reading stopped".to_owned(),
                 Err(e) => format!("trace reading stopped: {e}"),
             };
             tracing::error!("{why}");
+            linking.abort();
             traces::health(&health).stop(why);
         });
     }
@@ -181,14 +185,12 @@ fn now_nanos() -> i64 {
 /// The most one poll may take before it counts as failed and starts again.
 const POLL_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Read new spans into the fact store for as long as the server runs, and
-/// turn new post-acceptance corrections into boomerang outcomes. A failed
-/// poll is retried on the next; nothing here stops the API. How it is going
-/// is kept in `health`, which `/v1/traces/status` shows.
-async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStore>, health: Feed) {
+/// Read new spans into the fact store for as long as the server runs. A
+/// failed poll is retried on the next; nothing here stops the API. How it is
+/// going is kept in `health`, which `/v1/traces/status` shows.
+async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>, health: Feed) {
     tracing::info!(clickhouse = %t.at, "reading traces");
     let mut feed = TraceFeed::new(traces::SOURCE, t.overlap_nanos, 1000);
-    let mut linker = oss_verdict_server::outcomes::Linker::default();
     loop {
         // What a poll did is reported even when it stopped part way.
         let (r, failed) = traces::poll_once(
@@ -206,27 +208,36 @@ async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStor
             Some(f) => tracing::error!("reading traces, retrying: {}", f.message),
             None => {}
         }
-        // Every pass reads only the corrections stored since the last one,
-        // including any a poll stored before it failed.
-        let linked =
-            tokio::time::timeout(POLL_DEADLINE, linker.pass(store.as_ref(), facts.as_ref()))
-                .await
-                .unwrap_or_else(|_| {
-                    Err((
-                        Default::default(),
-                        oss_verdict_store::StoreError::Unavailable(
-                            "linking took over 5 minutes".into(),
-                        ),
-                    ))
-                });
-        let (report, failed) = match linked {
-            Ok(r) => (r, None),
-            Err((r, e)) => (r, Some(e)),
+        tokio::time::sleep(t.poll).await;
+    }
+}
+
+/// Turn new post-acceptance corrections into boomerang outcomes, once every
+/// `every`, for as long as the server runs. Each pass reads only the
+/// corrections stored since the last one. A pass that fails is logged and
+/// retried; what it did before failing is still logged and counted.
+async fn link(every: Duration, store: Arc<dyn Store>, facts: Arc<dyn FactStore>, health: Feed) {
+    let mut linker = oss_verdict_server::outcomes::Linker::default();
+    loop {
+        let passed =
+            tokio::time::timeout(POLL_DEADLINE, linker.pass(store.as_ref(), facts.as_ref())).await;
+        let (report, failed) = match passed {
+            Ok(Ok(r)) => (r, None),
+            Ok(Err(e)) => (linker.take_report(), Some(e)),
+            Err(_) => (
+                linker.take_report(),
+                Some(oss_verdict_store::StoreError::Unavailable(format!(
+                    "a linking pass took over {} seconds and was stopped",
+                    POLL_DEADLINE.as_secs()
+                ))),
+            ),
         };
-        if report.recorded > 0 {
+        for l in &report.recorded {
             tracing::info!(
-                boomerangs = report.recorded,
-                "corrections after acceptance recorded"
+                event_id = %l.event_id,
+                tenant = %l.tenant_id,
+                verdict = l.verdict_id,
+                "correction after acceptance recorded as a boomerang"
             );
         }
         for u in &report.unlinked {
@@ -237,10 +248,20 @@ async fn follow(t: TraceSettings, store: Arc<dyn Store>, facts: Arc<dyn FactStor
                 "correction after acceptance not linked"
             );
         }
-        if let Some(e) = failed {
-            tracing::warn!("linking corrections, retrying: {e}");
+        match &failed {
+            Some(e @ oss_verdict_store::StoreError::Unavailable(_)) => {
+                tracing::warn!("linking corrections, retrying: {e}")
+            }
+            Some(e) => tracing::error!("linking corrections, retrying: {e}"),
+            None => {}
         }
-        tokio::time::sleep(t.poll).await;
+        traces::health(&health).linking.record(
+            report.recorded.len(),
+            report.unlinked.len(),
+            failed.map(|e| e.to_string()),
+            now_nanos() / 1_000_000_000,
+        );
+        tokio::time::sleep(every).await;
     }
 }
 

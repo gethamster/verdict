@@ -170,7 +170,7 @@ enum Command {
     /// cannot be withdrawn.
     Outcome {
         /// The verdict's number
-        #[arg(value_name = "VERDICT")]
+        #[arg(value_name = "VERDICT", value_parser = verdict_number)]
         verdict: i64,
         #[arg(value_enum)]
         label: Label,
@@ -419,8 +419,7 @@ async fn run(command: Command) -> Result<i32> {
                 echo: !quiet,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
-                // An empty value, such as an exported empty variable, is no thread.
-                trace_thread: trace_thread.filter(|t| !t.trim().is_empty()),
+                trace_thread: trace_thread_of(trace_thread)?,
             };
             let report = flow::run(&api, &p, &opts).await;
             api.close().await;
@@ -519,7 +518,18 @@ async fn run(command: Command) -> Result<i32> {
             };
             let written = api
                 .post("/v1/outcomes", &body, "recording the outcome")
-                .await;
+                .await
+                .map_err(|e| match e {
+                    Error::Api {
+                        status: 404,
+                        message,
+                        ..
+                    } => Error::Usage(format!(
+                        "{message}. Use the number in the Verdict row, with the same \
+                         --store or --server and --tenant as the run that made it"
+                    )),
+                    e => e,
+                });
             api.close().await;
             match written? {
                 oss_verdict_cli::api::Written::Done(reply) => {
@@ -569,6 +579,27 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// The trace thread given: none when empty (such as an exported empty
+/// variable), and refused when padded, since a padded id never matches.
+fn trace_thread_of(t: Option<String>) -> Result<Option<String>> {
+    match t {
+        Some(t) if t.trim().is_empty() => Ok(None),
+        Some(t) if t != t.trim() => Err(Error::Usage(format!(
+            "--trace-thread {t:?} has spaces around it; pass the id exactly as your spans \
+             carry it"
+        ))),
+        t => Ok(t),
+    }
+}
+
+/// A verdict's number, as the Verdict row prints it (`#1` or `1`).
+fn verdict_number(s: &str) -> std::result::Result<i64, String> {
+    s.strip_prefix('#')
+        .unwrap_or(s)
+        .parse()
+        .map_err(|_| format!("{s:?} is not a verdict number; use the number in the Verdict row"))
 }
 
 /// Print the report and return its exit code.

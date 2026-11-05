@@ -36,6 +36,43 @@ pub struct FeedHealth {
     /// The reading loop has stopped, and does not restart until the service
     /// does.
     pub stopped: bool,
+    /// How turning trace corrections into boomerangs is going.
+    pub linking: LinkHealth,
+}
+
+/// How turning trace corrections into boomerangs is going, since this
+/// process started.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct LinkHealth {
+    /// When a linking pass last finished, in Unix seconds.
+    pub last_ok_unix: Option<i64>,
+    /// The last pass's error, until a pass finishes.
+    pub last_error: Option<String>,
+    /// Boomerangs recorded from trace corrections.
+    pub recorded: i64,
+    /// Corrections that could not be linked.
+    pub unlinked: i64,
+}
+
+impl LinkHealth {
+    /// Record one pass, finished at `now_unix`, and why it stopped, if it did.
+    pub fn record(
+        &mut self,
+        recorded: usize,
+        unlinked: usize,
+        failed: Option<String>,
+        now_unix: i64,
+    ) {
+        self.recorded += recorded as i64;
+        self.unlinked += unlinked as i64;
+        match failed {
+            None => {
+                self.last_ok_unix = Some(now_unix);
+                self.last_error = None;
+            }
+            Some(e) => self.last_error = Some(e),
+        }
+    }
 }
 
 /// Read a shared [`FeedHealth`], even if a panic poisoned its lock.

@@ -175,15 +175,21 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
     assert_eq!(code, 202);
 
     // Only accepted work has outcomes, and only in its own organization.
-    for (key, body) in [
-        ("k3", label("org", r.id, "boomerang")),
-        ("k4", label("elsewhere", a.id, "boomerang")),
-        ("k5", label("org", 999, "clean")),
+    for (key, body, status, code) in [
+        ("k3", label("org", r.id, "boomerang"), 400, "bad_request"),
+        (
+            "k4",
+            label("elsewhere", a.id, "boomerang"),
+            404,
+            "not_found",
+        ),
+        ("k5", label("org", 999, "clean"), 404, "not_found"),
+        ("k6", label(" ", a.id, "clean"), 400, "bad_request"),
     ] {
-        let (code, reply) = post(&app, key, body).await;
+        let (got, reply) = post(&app, key, body).await;
         assert_eq!(
-            (code, reply["error"]["code"].as_str()),
-            (400, Some("bad_request")),
+            (got, reply["error"]["code"].as_str()),
+            (status, Some(code)),
             "{reply}"
         );
     }
@@ -298,12 +304,17 @@ async fn a_trace_correction_after_acceptance_is_a_boomerang_once() {
 
     let mut linker = Linker::default();
     let r = linker.pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (1, 0), "{:?}", r.unlinked);
+    assert_eq!(
+        (r.recorded.len(), r.unlinked.len()),
+        (1, 0),
+        "{:?}",
+        r.unlinked
+    );
     let r = linker.pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 0), "handled once");
+    assert_eq!((r.recorded.len(), r.unlinked.len()), (0, 0), "handled once");
     // A fresh linker (a restarted service) finds it already recorded.
     let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 0));
+    assert_eq!((r.recorded.len(), r.unlinked.len()), (0, 0));
 
     let outcomes = s.outcomes_for_verdict("org", accepted.id).await.unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -327,7 +338,7 @@ async fn a_correction_links_nothing_it_cannot_place() {
     let early = MemFactStore::new();
     ingest(&early, &correction_at(1)).await.unwrap();
     let r = Linker::default().pass(s.as_ref(), &early).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
+    assert_eq!((r.recorded.len(), r.unlinked.len()), (0, 1));
 
     // Accepted work exists, but no attempt on the correction's thread made
     // it: a contract's own thread is not a trace thread.
@@ -344,7 +355,7 @@ async fn a_correction_links_nothing_it_cannot_place() {
     ingest(&on_main, &spans).await.unwrap();
     let r = Linker::default().pass(s.as_ref(), &on_main).await.unwrap();
     assert_eq!(
-        (r.recorded, r.unlinked.len()),
+        (r.recorded.len(), r.unlinked.len()),
         (0, 1),
         "a correction on thread `main` does not match an attempt on the contract's `main`"
     );
@@ -358,7 +369,12 @@ async fn a_correction_links_nothing_it_cannot_place() {
     attempt_on(s.as_ref(), &ours, THREAD).await;
     attempt_on(s.as_ref(), &theirs, THREAD).await;
     let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 1), "{:?}", r.unlinked);
+    assert_eq!(
+        (r.recorded.len(), r.unlinked.len()),
+        (0, 1),
+        "{:?}",
+        r.unlinked
+    );
     for (org, v) in [("org", ours.id), ("other", theirs.id)] {
         assert!(s.outcomes_for_verdict(org, v).await.unwrap().is_empty());
     }
@@ -379,7 +395,8 @@ async fn an_outage_stops_a_pass_and_the_next_one_links() {
     s.set_down(false);
     let r = linker.pass(s.as_ref(), &facts).await.unwrap();
     assert_eq!(
-        r.recorded, 1,
+        r.recorded.len(),
+        1,
         "the correction was not marked handled by the failed pass"
     );
 }
@@ -555,7 +572,7 @@ async fn a_correction_lands_on_the_newest_work_accepted_before_it() {
     let later = newer.issued_at.timestamp_nanos_opt().unwrap() + 1_000_000_000;
     ingest(&facts, &correction_at(later)).await.unwrap();
     let r = Linker::default().pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!(r.recorded, 1, "{:?}", r.unlinked);
+    assert_eq!(r.recorded.len(), 1, "{:?}", r.unlinked);
     assert_eq!(
         s.outcomes_for_verdict("org", newer.id).await.unwrap().len(),
         1
@@ -574,7 +591,11 @@ async fn an_unlinked_correction_is_reported_once() {
     ingest(&facts, &correction_at(1)).await.unwrap();
     let mut linker = Linker::default();
     let r = linker.pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 1));
+    assert_eq!((r.recorded.len(), r.unlinked.len()), (0, 1));
     let r = linker.pass(s.as_ref(), &facts).await.unwrap();
-    assert_eq!((r.recorded, r.unlinked.len()), (0, 0), "reported once");
+    assert_eq!(
+        (r.recorded.len(), r.unlinked.len()),
+        (0, 0),
+        "reported once"
+    );
 }
