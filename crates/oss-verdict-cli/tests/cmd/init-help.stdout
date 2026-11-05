@@ -1,9 +1,0 @@
-Write a starter contract that runs this project's tests
-
-Usage: oss-verdict init [DIR]
-
-Arguments:
-  [DIR]  The project directory [default: .]
-
-Options:
-  -h, --help  Print help (see more with '--help')

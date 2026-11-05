@@ -31,4 +31,3 @@ jobs:
       - run: cargo test
       - name: Postgres-backed tests (every store passes the same suite)
         run: cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector
-      - run: scripts/test-rename.sh

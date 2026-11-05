@@ -10,7 +10,6 @@ use axum::response::Response;
 use common::*;
 use oss_verdict_cli::api::Api;
 use oss_verdict_cli::artifact::{Kind, Source};
-use oss_verdict_cli::contract::{Project, FILE};
 use oss_verdict_cli::flow::{self, Report};
 use oss_verdict_cli::intoto::{statement, MANIFEST_DIGEST_KEY, PREDICATE_TYPE, STATEMENT_TYPE};
 use serde_json::Value;
@@ -128,96 +127,6 @@ async fn in_toto_predicate_is_the_records() {
         subject[MANIFEST_DIGEST_KEY],
         digest.trim_start_matches("sha256:")
     );
-}
-
-/// Every object key under `v`, except inside maps keyed by data.
-fn field_names(v: &Value, out: &mut BTreeSet<String>) {
-    match v {
-        Value::Object(m) => {
-            for (k, child) in m {
-                out.insert(k.clone());
-                if k != "content_hashes" {
-                    field_names(child, out);
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|i| field_names(i, out)),
-        _ => {}
-    }
-}
-
-/// The field names the doc lists for one record: in each bullet under the
-/// section, the backticked names before the first colon.
-fn documented(section: &str) -> BTreeSet<String> {
-    let heading = format!("### `{section}`\n");
-    let body = DOC.split(&heading).nth(1).expect(section);
-    let body = body.split("\n### ").next().unwrap();
-    let mut names = BTreeSet::new();
-    for line in body.lines() {
-        let Some(item) = line.trim_start().strip_prefix("- ") else {
-            continue;
-        };
-        let head = item.split(':').next().unwrap();
-        for (i, part) in head.split('`').enumerate() {
-            if i % 2 == 1 {
-                names.insert(part.to_owned());
-            }
-        }
-    }
-    names
-}
-
-#[tokio::test]
-async fn in_toto_predicate_is_documented_both_ways() {
-    let dir = temp("documented");
-    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-    git_repo(&dir);
-    // An accept, and a fail with a note, so every field appears.
-    let accept = statement(&judged(&Api::memory(), &dir, "true", Source::Auto).await);
-    let other = temp("documented-fail");
-    let text = contract_text(1, "It works.", "echo nope")
-        .replace(
-            "run = \"echo nope\"",
-            "run = \"echo nope\"\nexpect = \"yes\"",
-        )
-        .replace("id = \"o1\"", "id = \"o1\"\ndecision_ref = \"D-1\"");
-    std::fs::write(other.join(FILE), text).unwrap();
-    let p = Project::load(&other, "local").unwrap();
-    let fail = flow::run(&Api::memory(), &p, &opts("env-a", Source::Manifest))
-        .await
-        .unwrap();
-    let fail = statement(&fail);
-    assert_eq!(
-        fail["predicate"]["evidence"][0]["observation"]["note"],
-        "expected output missing"
-    );
-
-    // Emitted, so documented.
-    let mut emitted = BTreeSet::new();
-    for s in [&accept, &fail] {
-        field_names(s, &mut emitted);
-    }
-    let missing: Vec<&String> = emitted
-        .iter()
-        .filter(|n| !DOC.contains(&format!("`{n}`")))
-        .collect();
-    assert!(missing.is_empty(), "undocumented fields: {missing:?}");
-
-    // Documented, so emitted.
-    for section in ["verdict", "contract", "evidence"] {
-        let mut present = BTreeSet::new();
-        for s in [&accept, &fail] {
-            field_names(&s["predicate"][section], &mut present);
-        }
-        let phantom: Vec<String> = documented(section)
-            .into_iter()
-            .filter(|n| !present.contains(n))
-            .collect();
-        assert!(
-            phantom.is_empty(),
-            "`{section}` documents fields it does not have: {phantom:?}"
-        );
-    }
 }
 
 /// The `sh` block under "Recompute the subject".

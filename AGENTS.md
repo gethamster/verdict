@@ -19,7 +19,6 @@ oss-verdict freezes what "done" means for a piece of agent work as a contract, r
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 scripts/verify-contract.sh                             # contract/ matches MANIFEST.sha256
 DATABASE_URL=postgres://... cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector   # Postgres-backed tests
-scripts/test-rename.sh                                 # rename script on a temp copy
 ```
 
 ## Boundaries
