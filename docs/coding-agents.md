@@ -110,21 +110,22 @@ Run `/hooks` in Claude Code to confirm it is registered. The [Claude Code hooks 
 
 oss-verdict reads agents' traces through OpenTelemetry's standard GenAI conventions, so any agent that exports OpenTelemetry fits the same pipeline. It has no code for a particular agent.
 
-**Context comes from whoever launches the agent.** Set the same thread id on the agent's process and on `oss-verdict run`:
+**Context comes from whoever launches the agent.** Set the same thread id on the agent's process and on `oss-verdict run`, in the environment you start the agent from (a Stop hook's `oss-verdict run` inherits it):
 
 ```sh
 OTEL_RESOURCE_ATTRIBUTES=verdict.thread.id=<thread>,verdict.run.id=<run>
 OSS_VERDICT_TRACE_THREAD=<thread>
 ```
 
-- Every span the agent exports then carries the thread and run as resource attributes, which oss-verdict reads like span attributes. The agent's own session id (for example `gen_ai.conversation.id`) stays on its spans.
-- A correction on the thread becomes a boomerang on the latest work accepted on that thread before the correction. When several deliveries share a thread, a correction attaches to the latest of them; give each delivery its own thread when corrections must land on the right one.
+- Use ids of letters, digits, `.`, `-` and `_`: `OTEL_RESOURCE_ATTRIBUTES` can't carry spaces, commas, quotes, semicolons or backslashes.
+- Every span the agent exports then carries the thread and run as resource attributes, which oss-verdict reads like span attributes. The agent's own session id (for example `gen_ai.conversation.id`) stays on its spans, but the thread is now `<thread>`: look the work up with `oss-verdict traces <thread>`, not by the session id.
+- A correction on the thread becomes a boomerang on the latest work accepted on that thread before the correction. This needs the run recorded to the service that reads the traces (`--server`, or that service's Postgres with `--store`). When several deliveries share a thread, a correction attaches to the latest of them; give each delivery its own thread when corrections must land on the right one.
 
-**Agents that don't follow the conventions are normalized in the OTel Collector,** with its `transform` processor, not in oss-verdict. Each recipe is maintained against that agent's span shapes, and only the one below is tested.
+**Agents that don't follow the conventions are normalized in the OTel Collector,** with its `transform` processor, not in oss-verdict. The recipe below was checked against the versions it names; other agents need their own `transform` statements.
 
 ### Claude Code
 
-Claude Code exports traces as a beta feature. Set these where it runs (your shell, or the `env` block of `~/.claude/settings.json`; a project's own settings can't set them), plus the launcher context above:
+Claude Code exports traces as a beta feature. Set these where it runs (your shell, the `env` block of `~/.claude/settings.json`, or managed settings; a repository's `.claude/settings*.json` can't set them), plus the launcher context above:
 
 ```sh
 CLAUDE_CODE_ENABLE_TELEMETRY=1
@@ -134,7 +135,7 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces
 ```
 
-Its model-call spans (`claude_code.llm_request`) carry no `gen_ai.operation.name` and report tokens under plain names. Add this processor to the Collector's traces pipeline (tested with Claude Code 2.1.318 and Collector contrib 0.164.0):
+Its model-call spans (`claude_code.llm_request`) carry no `gen_ai.operation.name` and report tokens under plain names, and every span carries your account email. Add this processor to the Collector and to its traces pipeline (checked with Claude Code 2.1.318 and Collector contrib 0.164.0):
 
 ```yaml
 processors:
@@ -149,11 +150,22 @@ processors:
           - set(attributes["gen_ai.usage.input_tokens"], attributes["input_tokens"]) where attributes["input_tokens"] != nil
           - set(attributes["gen_ai.usage.output_tokens"], attributes["output_tokens"]) where attributes["output_tokens"] != nil
           - set(attributes["gen_ai.usage.cache_read.input_tokens"], attributes["cache_read_tokens"]) where attributes["cache_read_tokens"] != nil
+      # Optional: don't store the account email Claude Code puts on every span.
+      - context: span
+        conditions:
+          - resource.attributes["service.name"] == "claude-code"
+        statements:
+          - delete_key(attributes, "user.email")
+
+service:
+  pipelines:
+    traces:
+      processors: [transform/claude-code, batch]
 ```
 
 - Cost isn't on Claude Code's spans, so it shows as unknown.
 - Claude Code sends no correction events; record a boomerang on its work with `oss-verdict outcome VERDICT boomerang`, or have whatever notices the problem send a `verdict.correction` event.
-- Claude Code puts your account email and ids on every span, and they are stored with the span.
+- Claude Code also puts your account ids on every span, and they are stored with the span unless you drop them the same way.
 
 ## Writing obligations with an agent
 

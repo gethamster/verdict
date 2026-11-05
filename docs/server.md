@@ -29,7 +29,7 @@ With a Postgres store, the service can follow OpenTelemetry traces from ClickHou
 
 At start the service checks that it can read `otel_traces` with the columns it reads. If ClickHouse refuses the user (HTTP 401 or 403), the service stops with ClickHouse's reason and the setting to check. Anything else, such as a wrong or unreachable host or port, a database or table the Collector has not created yet, or a table without the columns it reads, is logged with what to check and retried, and shows in `/v1/traces/status`.
 
-A failure that retrying may get past (no answer, a timeout, a busy or overloaded ClickHouse) is logged as a warning, and as an error once 6 reads in a row have failed; any other failure is logged as an error at once.
+A failure that retrying may get past (no answer, a timeout, a busy or overloaded ClickHouse, or a Postgres that is unreachable or failing over) is logged as a warning, and as an error once 6 reads in a row have failed; any other failure is logged as an error at once.
 
 The local stack in `deploy/local` runs ClickHouse and a Collector on these defaults (`docker compose -f deploy/local/docker-compose.yml up -d clickhouse otel-collector`, then send OTLP to `localhost:4318`).
 
