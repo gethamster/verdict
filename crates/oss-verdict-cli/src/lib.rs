@@ -107,7 +107,8 @@ pub fn exit_code(decision: Decision) -> i32 {
 
 /// A private directory (mode 0700, a random name, created exclusively) that is
 /// removed when dropped. Nothing planted in a shared temp directory can be
-/// followed or reused.
+/// followed or reused. On Windows the user's own temp folder, which only that
+/// user can open, keeps it private.
 pub fn private_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
     let mut b = tempfile::Builder::new();
     b.prefix(prefix);

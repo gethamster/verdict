@@ -31,3 +31,11 @@ jobs:
       - run: cargo test
       - name: Postgres-backed tests (every store passes the same suite)
         run: cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --all-targets
+      - run: cargo test --workspace

@@ -1,6 +1,9 @@
 //! The Claude Code Stop hook in docs/coding-agents.md behaves as described:
 //! it runs the frozen checks and blocks Claude once on a reject.
 
+mod common;
+
+use common::system_env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,20 +40,28 @@ fn marked_block(text: &str, name: &str) -> String {
 fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, String) {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let link = bin_dir.join("oss-verdict");
+    let link = bin_dir.join(format!("oss-verdict{}", std::env::consts::EXE_SUFFIX));
     if !link.exists() {
+        #[cfg(unix)]
         std::os::unix::fs::symlink(BIN, &link).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(BIN, &link).unwrap();
     }
-    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths([bin_dir].into_iter().chain(std::env::split_paths(&path)));
     let input = format!(
         r#"{{"session_id":"s","transcript_path":"/dev/null","cwd":"{}","hook_event_name":"Stop",{active}}}"#,
         project.display()
     );
-    let mut child = Command::new(hook)
+    // Through sh, as Claude Code runs hooks on Windows (in Git Bash).
+    let mut child = Command::new(oss_verdict_cli::check::sh().unwrap())
+        .arg(hook)
         .current_dir(project)
         .env_clear()
-        .env("PATH", path)
+        .envs(system_env())
+        .env("PATH", path.unwrap())
         .env("HOME", home)
+        .env("LOCALAPPDATA", home)
         .env("CLAUDE_PROJECT_DIR", project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -79,8 +90,6 @@ fn claude_code_stop_hook_works() {
     let home = tempfile::tempdir().unwrap();
     let hook = home.path().join("verdict-stop.sh");
     std::fs::write(&hook, &script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // A project whose one obligation holds while answer.txt says yes.
     let project = tempfile::tempdir().unwrap();
@@ -109,8 +118,10 @@ check = "answer"
         .arg("freeze")
         .current_dir(p)
         .env_clear()
+        .envs(system_env())
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
         .output()
         .unwrap();
     assert!(

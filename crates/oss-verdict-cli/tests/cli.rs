@@ -13,7 +13,7 @@ use oss_verdict_cli::contract::FILE;
 use oss_verdict_cli::exit_code;
 use oss_verdict_schema::verdict::Decision;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn is_empty(d: &Path) -> bool {
@@ -34,9 +34,13 @@ async fn demo_needs_nothing_and_shows_accept_then_reject() {
     c.arg("demo")
         .current_dir(&*cwd)
         .env_clear()
+        .envs(system_env())
         .env("PATH", &*only_sh)
         .env("HOME", &*home)
-        .env("TMPDIR", &*tmp);
+        .env("LOCALAPPDATA", &*home)
+        .env("TMPDIR", &*tmp)
+        .env("TMP", &*tmp)
+        .env("TEMP", &*tmp);
     let started = Instant::now();
     let r = ran(c).await;
     let took = started.elapsed();
@@ -135,6 +139,27 @@ async fn exit_codes_are_total() {
     assert_eq!(child.status.code(), Some(3), "a panic did not exit 3");
 }
 
+#[tokio::test]
+async fn without_sh_nothing_runs_and_nothing_is_recorded() {
+    let dir = project_dir("no-sh", "true");
+    let (records, no_tools) = (empty("no-sh-store"), empty("no-sh-path"));
+    let store = format!("sqlite://{}", records.join("v.db").display());
+    let freeze = cli(&["freeze", "--store", &store], Some(&dir)).await;
+    assert_eq!(freeze.code, 0, "{}", freeze.stderr);
+    let mut run = bin();
+    run.args(["run", "--quiet", "--store", &store])
+        .arg(&*dir)
+        .env("PATH", &*no_tools);
+    let r = ran(run).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    if cfg!(windows) {
+        one_line_fix(&r, 3, &["Git for Windows", "WSL"], "no sh");
+    }
+    let show = cli(&["show", "--store", &store], Some(&dir)).await;
+    assert_eq!(show.code, 2, "a verdict was recorded: {}", show.stdout);
+}
+
 /// A failure ends the command with one line on stderr that names what failed
 /// and the flag or variable that changes it, in our words.
 fn one_line_fix(r: &Ran, code: i32, says: &[&str], what: &str) {
@@ -214,16 +239,22 @@ async fn errors_name_the_fix() {
     );
     assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
 
-    // A path or URL that is wrong: 3.
+    // A path or URL that is wrong: 3. (On Windows anyone may create a folder
+    // at the top of a drive.)
+    let unwritable = if cfg!(windows) {
+        format!("{NO_HOME}/oss-verdict")
+    } else {
+        "/nonexistent/oss-verdict".into()
+    };
     let r = run(
-        &["--store", "sqlite:///nonexistent/oss-verdict/verdicts.db"],
+        &["--store", &format!("sqlite://{unwritable}/verdicts.db")],
         &[],
     )
     .await;
     one_line_fix(
         &r,
         3,
-        &["/nonexistent/oss-verdict", "--store", "$OSS_VERDICT_STORE"],
+        &[&unwritable, "--store", "$OSS_VERDICT_STORE"],
         "unwritable",
     );
     let r = run(&["--store", "mysql://h/db"], &[]).await;
@@ -590,6 +621,7 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     );
 }
 
+#[cfg(unix)]
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill")
         .args(["-0", pid])
@@ -599,12 +631,13 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signals_stop_checks_and_exit_3() {
     for sig in ["TERM", "HUP", "INT"] {
         let dir = temp("signals");
         let pids = temp("signals-pids");
-        let pidfile: PathBuf = pids.join("check.pid");
+        let pidfile = pids.join("check.pid");
         std::fs::write(
             dir.join(FILE),
             contract_text(
@@ -816,6 +849,7 @@ async fn completions_for_every_shell() {
 
 /// The fenced block between `<!-- quickstart -->` and `<!-- /quickstart -->`
 /// in the README.
+#[cfg(unix)]
 fn readme_quickstart() -> String {
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
@@ -830,6 +864,8 @@ fn readme_quickstart() -> String {
     body.split_once("```").expect("a closed block").0.to_owned()
 }
 
+/// Unix only: it builds its PATH from symlinks to the tools.
+#[cfg(unix)]
 #[tokio::test]
 async fn readme_quickstart_runs_verbatim() {
     let script = readme_quickstart();
@@ -866,7 +902,7 @@ async fn readme_quickstart_runs_verbatim() {
             .args(["-c", &format!("command -v {tool}")])
             .output()
             .unwrap();
-        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+        std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
     };
     std::os::unix::fs::symlink(
         env!("CARGO_BIN_EXE_oss-verdict"),
@@ -989,7 +1025,7 @@ async fn a_store_among_the_judged_files_is_refused() {
 /// and return its exit code and stderr.
 async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
     // `true` exits at once; the sleep makes sure it has before we write.
-    let mut c = tokio::process::Command::new("sh");
+    let mut c = tokio::process::Command::new(oss_verdict_cli::check::sh().unwrap());
     c.arg("-c")
         .arg(r#"{ sleep 0.3; "$@"; echo "exit=$?" >&2; } | true"#)
         .arg("sh")
@@ -1003,7 +1039,7 @@ async fn with_closed_stdout(args: &[&str]) -> (i32, String) {
     ] {
         c.env_remove(var);
     }
-    c.env("HOME", NO_HOME);
+    c.env("HOME", NO_HOME).env("LOCALAPPDATA", NO_HOME);
     let out = ran(c).await;
     let code = out
         .stderr
@@ -1045,7 +1081,9 @@ async fn closed_stdout_is_not_an_error() {
 /// `oss-verdict run` in `dir` with a throwaway store, and the toolchains a
 /// project's own test command needs (build output kept outside the project).
 async fn judge_with_toolchains(dir: &Path, scratch: &Path) -> Ran {
-    let real_home = std::env::var("HOME").unwrap();
+    let real_home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap();
     let toolchain =
         |var: &str, d: &str| std::env::var(var).unwrap_or_else(|_| format!("{real_home}/{d}"));
     let mut c = bin();

@@ -172,7 +172,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
             "[[obligation]]\nid = \"o2\"",
             &format!(
                 "[[check]]\nid = \"d\"\nrun = \"{}\"\n\n[[obligation]]\nid = \"o2\"",
-                tool.display()
+                tool.display().to_string().replace('\\', "/")
             ),
         )
         .replacen("check = \"c\"\nmandatory = false", "check = \"d\"", 1);
@@ -221,6 +221,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
 
     // Fix the cause; the same files now get a verdict.
     std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
     chmod(&tool, 0o755);
     let r = flow::run(&api, &p, &o).await.unwrap();
     assert_eq!(r.artifact.digest(), before.digest());
@@ -399,7 +400,8 @@ async fn digest_sees_every_edit() {
 
     // Each edit changes the digest; undoing it restores the clean digest.
     type Change = Box<dyn Fn(&Path)>;
-    let edits: Vec<(&str, Change, Change)> = vec![
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut edits: Vec<(&str, Change, Change)> = vec![
         (
             "content",
             Box::new(|d| std::fs::write(d.join("a.txt"), "changed\n").unwrap()),
@@ -409,11 +411,6 @@ async fn digest_sees_every_edit() {
             "deletion in a subdirectory",
             Box::new(|d| std::fs::remove_file(d.join("sub/b.txt")).unwrap()),
             Box::new(|d| std::fs::write(d.join("sub/b.txt"), "b\n").unwrap()),
-        ),
-        (
-            "mode",
-            Box::new(|d| chmod(&d.join("a.txt"), 0o755)),
-            Box::new(|d| chmod(&d.join("a.txt"), 0o644)),
         ),
         (
             "name with a space",
@@ -453,6 +450,13 @@ async fn digest_sees_every_edit() {
             }),
         ),
     ];
+    // Windows files have no executable bit.
+    #[cfg(unix)]
+    edits.push((
+        "mode",
+        Box::new(|d| chmod(&d.join("a.txt"), 0o755)),
+        Box::new(|d| chmod(&d.join("a.txt"), 0o644)),
+    ));
     for (what, edit, undo) in &edits {
         edit(&dir);
         assert_ne!(digest(&dir), clean, "{what} did not change the digest");
@@ -467,6 +471,7 @@ async fn digest_sees_every_edit() {
     assert_eq!(a.ignored(), ["build.log"]);
 }
 
+#[cfg(unix)]
 fn chmod(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -552,29 +557,41 @@ async fn manifest_is_plain_and_names_what_changed() {
         artifact::digest(&dir, Source::Manifest).unwrap().digest(),
         a.digest()
     );
-    // A symlink counts by its target.
-    std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
-    let linked = artifact::digest(&dir, Source::Manifest).unwrap();
-    let paths: Vec<String> = artifact::changed(&a, &linked)
+    // Paths are written with `/` on every platform.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "b\n").unwrap();
+    let nested = artifact::digest(&dir, Source::Manifest).unwrap();
+    let paths: Vec<String> = artifact::changed(&a, &nested)
         .into_iter()
         .map(|c| c.path)
         .collect();
-    assert_eq!(paths, ["link"]);
-    // Anything that is not a file, directory or symlink is refused, rather
-    // than read (a FIFO would block forever).
-    let fifo = dir.join("pipe");
-    assert!(std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap()
-        .success());
-    let err = artifact::digest(&dir, Source::Manifest).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only files, directories and symlinks"),
-        "{err}"
-    );
-    std::fs::remove_file(&fifo).unwrap();
+    assert_eq!(paths, ["sub/b.txt"]);
+    #[cfg(unix)]
+    {
+        // A symlink counts by its target.
+        std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+        let linked = artifact::digest(&dir, Source::Manifest).unwrap();
+        let paths: Vec<String> = artifact::changed(&nested, &linked)
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(paths, ["link"]);
+        // Anything that is not a file, directory or symlink is refused, rather
+        // than read (a FIFO would block forever).
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let err = artifact::digest(&dir, Source::Manifest).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("only files, directories and symlinks"),
+            "{err}"
+        );
+        std::fs::remove_file(&fifo).unwrap();
+    }
 
     // A check that writes into the project is caught, and the file is named.
     let p = project(&dir, 1, "It works.", "echo x > out.txt");
@@ -646,6 +663,9 @@ async fn git_failure_is_an_error_not_a_manifest() {
     assert!(r.stdout.contains("(manifest)"), "{}", r.stdout);
 }
 
+/// Unix only: a shared temp directory and symlinks planted in it. On Windows
+/// each user's temp folder is their own.
+#[cfg(unix)]
 #[tokio::test]
 async fn temp_files_cannot_be_planted() {
     use std::os::unix::fs::PermissionsExt;

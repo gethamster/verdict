@@ -56,6 +56,8 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
 - Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
 - When a check's shell exits, its process group is killed.
+- On Windows, `sh` is the `sh.exe` from Git for Windows: the one on PATH, else the one installed with the `git` on PATH. Without it, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- On Windows, a check runs in a job object with a console of its own instead of a session, and the job is what is killed. Ctrl-C and Ctrl-Break stop the checks and exit 3.
 - Checks must not write into the files they judge. If they do, the run stops with exit 3 and names what changed: commit lock files and git-ignore build output.
 
 ## The artifact
@@ -66,6 +68,7 @@ The verdict judges the project's files, identified by a digest:
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
+- On Windows, files have no executable bit, so outside git every file's mode in the manifest is `100644`, and a project with executable files gets a different manifest digest than on macOS or Linux.
 
 [How to recompute either digest](verdict-predicate-v1.md#artifact-digest).
 
@@ -79,7 +82,7 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 
 | Store | How to choose it |
 |---|---|
-| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux |
+| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux; `%LOCALAPPDATA%\oss-verdict` on Windows |
 | Another SQLite file | `--store sqlite://PATH` |
 | A Postgres database | `--store postgres://…`. Tables live in the `oss_verdict` schema, so a project's existing database can host them |
 | Nothing kept | `--store memory` |

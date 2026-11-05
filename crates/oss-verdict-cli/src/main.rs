@@ -242,11 +242,17 @@ async fn stop_signal() -> &'static str {
     }
 }
 
-#[cfg(not(unix))]
+/// Resolves with the event's name on Ctrl-C or Ctrl-Break; never if the
+/// handlers cannot be installed.
+#[cfg(windows)]
 async fn stop_signal() -> &'static str {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => "Ctrl-C",
-        Err(_) => std::future::pending().await,
+    use tokio::signal::windows::{ctrl_break, ctrl_c};
+    let (Ok(mut c), Ok(mut brk)) = (ctrl_c(), ctrl_break()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = c.recv() => "Ctrl-C",
+        _ = brk.recv() => "Ctrl-Break",
     }
 }
 

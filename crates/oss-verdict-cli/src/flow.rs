@@ -191,6 +191,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let mut could_not_run = Vec::new();
+    let sh = check::sh()?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
@@ -203,7 +204,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 o.id
             ),
         })?;
-        match check::run(check, &p.dir, opts.echo).await {
+        match check::run(&sh, check, &p.dir, opts.echo).await {
             Ok(outcome) => {
                 outcomes.insert(id, outcome);
             }

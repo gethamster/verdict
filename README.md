@@ -69,7 +69,7 @@ git clone https://github.com/gethamster/oss-verdict
 cargo install --locked --path oss-verdict/crates/oss-verdict-cli
 ```
 
-It needs a POSIX shell, and git for projects under git. It works on macOS, Linux and WSL.
+It needs a POSIX shell, and git for projects under git. It works on macOS, Linux, WSL and Windows, where it needs [Git for Windows](https://gitforwindows.org) for `sh`.
 
 ## Quick start
 

@@ -123,9 +123,15 @@ pub fn index_bytes(dir: &Path) -> Vec<u8> {
 /// A home directory that cannot exist for any user, root included (its parent
 /// is a device file), so a test that does not choose a store fails loudly
 /// instead of writing to a real one.
+#[cfg(unix)]
 pub const NO_HOME: &str = "/dev/null/oss-verdict-test-home";
 
-/// The CLI binary, with no store, service, home or git location inherited.
+/// A data folder that cannot exist for any user (its parent is a file).
+#[cfg(windows)]
+pub const NO_HOME: &str = concat!(env!("CARGO_BIN_EXE_oss-verdict"), r"\oss-verdict-test-home");
+
+/// The CLI binary, with no store, service, home (or, on Windows, local data
+/// folder) or git location inherited.
 pub fn bin() -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict"));
     for var in [
@@ -141,7 +147,7 @@ pub fn bin() -> tokio::process::Command {
     ] {
         c.env_remove(var);
     }
-    c.env("HOME", NO_HOME);
+    c.env("HOME", NO_HOME).env("LOCALAPPDATA", NO_HOME);
     c
 }
 
@@ -174,8 +180,29 @@ pub async fn serve(app: axum::Router) -> String {
 }
 
 /// A directory holding only a link to `sh`, for a PATH with nothing else.
+#[cfg(unix)]
 pub fn path_with_only_sh() -> Dir {
     let d = temp("path");
     std::os::unix::fs::symlink("/bin/sh", d.join("sh")).unwrap();
     d
+}
+
+/// For a PATH with sh and no git: Git for Windows' `usr\bin`, which holds sh
+/// and the tools it runs, but not git. (A link to sh.exe alone would not
+/// find the libraries next to it.)
+#[cfg(windows)]
+pub fn path_with_only_sh() -> std::path::PathBuf {
+    let sh = oss_verdict_cli::check::sh().unwrap();
+    sh.ancestors()
+        .map(|d| d.join(r"usr\bin"))
+        .find(|d| d.join("sh.exe").is_file() && !d.join("git.exe").exists())
+        .unwrap_or_else(|| panic!("no usr\\bin with sh near {}", sh.display()))
+}
+
+/// The variables a cleared Windows environment still needs (SystemRoot);
+/// none elsewhere.
+pub fn system_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    ["SystemRoot"]
+        .into_iter()
+        .filter_map(|k| std::env::var_os(k).map(|v| (k, v)))
 }

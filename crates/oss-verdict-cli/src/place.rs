@@ -161,10 +161,15 @@ pub fn default_store_path() -> Result<PathBuf> {
     Ok(base.join("oss-verdict").join("verdicts.db"))
 }
 
-/// `sqlite://~/x` means a path under the home directory, as in a shell.
+/// `sqlite://~/x` means a path under the home directory, as in a shell: `$HOME`,
+/// else `%USERPROFILE%` on Windows.
 fn expand_home(url: &str) -> String {
-    match (url.strip_prefix("sqlite://~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if !home.is_empty() => format!("sqlite://{home}/{rest}"),
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|_| cfg!(windows)));
+    match (url.strip_prefix("sqlite://~/"), home) {
+        (Some(rest), Some(home)) if !home.is_empty() => format!("sqlite://{home}/{rest}"),
         _ => url.to_owned(),
     }
 }
@@ -194,7 +199,9 @@ fn in_words(e: &std::io::Error) -> String {
     }
 }
 
-/// Create `dir` and its parents. Folders this creates are private to the user.
+/// Create `dir` and its parents. Folders this creates are private to the user
+/// (mode 0700). On Windows they inherit the access of the folder they are in,
+/// and `%LOCALAPPDATA%` is the user's alone.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
