@@ -24,15 +24,15 @@ One entry. `name` is the contract's project. `digest` has one key:
 
 ### Recompute the subject
 
-Run this from the top of the work tree, with git 2.31 or later. It prints the `gitTree` value and leaves the real index and your shell as they were:
+Run this from the top of the work tree, with git 2.31 or later. It prints the `gitTree` value and leaves the real index and your shell as they were. The private index takes only the list of tracked paths from the real one, so every file is hashed afresh, and no hook runs:
 
 ```sh
 (
-  real="$(git rev-parse --path-format=absolute --git-path index)"
   tmp="$(mktemp -d)"
-  [ -f "$real" ] && cp "$real" "$tmp/index"
+  set -- -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false \
+    -c core.checkStat=default -c core.trustctime=true -c core.hooksPath=/dev/null
+  git "$@" ls-files -s -z | GIT_INDEX_FILE="$tmp/index" git "$@" update-index -z --index-info
   export GIT_INDEX_FILE="$tmp/index"
-  set -- -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false
   git "$@" ls-files -z | git "$@" update-index --no-assume-unchanged -z --stdin
   git "$@" ls-files -z | git "$@" update-index --no-skip-worktree -z --stdin
   git "$@" add --all
