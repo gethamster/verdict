@@ -8,7 +8,7 @@ Freeze what "done" means before an agent starts, run the checks that prove it af
 
 Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
 
-> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries.
+> Early stage: the CLI, the verdict rules and the HTTP API work, and may still change.
 
 ```text
 $ oss-verdict demo
@@ -63,6 +63,26 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 - **Reads your OpenTelemetry traces.** Run the service on Postgres to follow any OTel Collector that feeds ClickHouse. Per thread it shows model calls and tokens (GenAI conventions), plus cost, checks and corrections from a few optional attributes of its own.
 
 ## Install
+
+### Prebuilt binaries
+
+Each GitHub release carries `oss-verdict` and `oss-verdict-server` archives for macOS, Linux and Windows, with installers and SHA-256 checksums. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04 or newer); musl and Alpine are not supported yet. To install `oss-verdict` from the latest release into `~/.cargo/bin`:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gethamster/oss-verdict/releases/latest/download/oss-verdict-cli-installer.sh | sh
+```
+
+While the repository is private, those URLs need GitHub auth. Download from the latest release with the [GitHub CLI](https://cli.github.com) instead, using your target (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`):
+
+```sh
+gh release download --repo gethamster/oss-verdict --pattern 'oss-verdict-cli-aarch64-apple-darwin.tar.gz*'
+shasum -a 256 -c oss-verdict-cli-aarch64-apple-darwin.tar.gz.sha256
+tar xzf oss-verdict-cli-aarch64-apple-darwin.tar.gz
+```
+
+On Linux, `sha256sum -c` works in place of `shasum -a 256 -c`. Then put `oss-verdict-cli-aarch64-apple-darwin/oss-verdict` on your `PATH`. The server ships the same way, as `oss-verdict-server-<target>.tar.gz`.
+
+### From source
 
 With Rust 1.85 or newer, from a clone:
 
