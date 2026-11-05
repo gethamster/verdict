@@ -38,15 +38,18 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
-/// The `-c` settings every git call uses, so two machines hash the same tree
-/// and no cache can hide a change.
-pub const GIT_SETTINGS: [&str; 4] = [
-    "core.autocrlf=false",
+/// The `-c` settings every git call uses, so no cache can hide a change and
+/// a line-ending check never stops the hashing. Line endings themselves
+/// follow the repository's own settings (`core.autocrlf`, `.gitattributes`),
+/// so the tree is the one git would commit: a clean checkout hashes to its
+/// commit's tree on every machine, CRLF Windows checkouts included.
+pub const GIT_SETTINGS: [&str; 3] = [
     "core.safecrlf=false",
     "core.fsmonitor=false",
     "core.untrackedCache=false",
@@ -278,9 +281,7 @@ pub fn file_at_commit(dir: &Path, rev: &str, path: &Path) -> Result<String> {
         .to_str()
         .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
     let spec = format!("{tree}:{prefix}{path}");
-    let out = git(dir, &["cat-file", "blob", &spec], None)
-        .output()
-        .map_err(|e| spawn_error(&["cat-file"], e))?;
+    let out = run_git(dir, &["cat-file", "blob", &spec], None)?;
     if !out.status.success() {
         return Err(Error::Usage(format!("commit {rev} has no {prefix}{path}")));
     }
@@ -325,9 +326,25 @@ fn in_work_tree(dir: &Path) -> bool {
             .any(|d| d.join(".git").symlink_metadata().is_ok())
 }
 
-/// Run git in `dir` with [`GIT_SETTINGS`], optionally on another index file.
-fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Command {
-    let mut c = Command::new("git");
+/// The git every call runs: the first in an absolute directory on PATH (see
+/// [`crate::on_path`]), found once, before any git runs in the project.
+fn git_exe() -> Result<&'static Path> {
+    static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let exe = if cfg!(windows) { "git.exe" } else { "git" };
+    GIT.get_or_init(|| crate::on_path(exe).next())
+        .as_deref()
+        .ok_or_else(|| {
+            Error::Local(
+                "this is a git work tree, but git is not installed; install git, or pass a \
+                 directory outside the work tree"
+                    .into(),
+            )
+        })
+}
+
+/// git in `dir` with [`GIT_SETTINGS`], optionally on another index file.
+fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+    let mut c = Command::new(git_exe()?);
     c.current_dir(dir).env("LC_ALL", "C");
     for s in GIT_SETTINGS {
         c.args(["-c", s]);
@@ -336,43 +353,47 @@ fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Command {
         c.env("GIT_INDEX_FILE", i);
     }
     c.args(args);
-    c
+    Ok(c)
+}
+
+/// Run [`git`] to the end.
+fn run_git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
+    git(dir, args, index)?
+        .output()
+        .map_err(|e| spawn_error(dir, args, e))
 }
 
 fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    finish(git(dir, args, index).output(), args).map(|s| s.trim().to_owned())
+    finish(run_git(dir, args, index)?, args).map(|s| s.trim().to_owned())
 }
 
 /// Run git with `input` on stdin.
 fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
-    let mut child = git(dir, args, index)
+    let mut child = git(dir, args, index)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| spawn_error(args, e))?;
+        .map_err(|e| spawn_error(dir, args, e))?;
+    let failed = |e: std::io::Error| Error::Local(format!("git {}: {e}", args[0]));
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| Error::Local(format!("git {}: {e}", args[0])))?;
+        stdin.write_all(input).map_err(failed)?;
     }
-    finish(child.wait_with_output(), args)
+    finish(child.wait_with_output().map_err(failed)?, args)
 }
 
-fn spawn_error(args: &[&str], e: std::io::Error) -> Error {
+/// git, found up front, could not start in `dir`: when the system says
+/// something is missing, that is `dir`.
+fn spawn_error(dir: &Path, args: &[&str], e: std::io::Error) -> Error {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     match e.kind() {
-        std::io::ErrorKind::NotFound => Error::Local(
-            "this is a git work tree, but git is not installed; install git, or pass a \
-             directory outside the work tree"
-                .into(),
-        ),
+        NotFound | NotADirectory => Error::Local(format!("{} does not exist", dir.display())),
         _ => Error::Local(format!("git {}: {e}", args.first().copied().unwrap_or(""))),
     }
 }
 
 /// The raw stdout of a finished git, or its failure as an error.
-fn finish(out: std::io::Result<std::process::Output>, args: &[&str]) -> Result<String> {
-    let out = out.map_err(|e| spawn_error(args, e))?;
+fn finish(out: Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         return Err(Error::Local(format!(
             "git {} failed: {}",
@@ -408,7 +429,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     // Look at every file, including ones flagged assume-unchanged or
     // skip-worktree in the copy. One flag per call: given both, git applies
     // only the first.
-    let paths = finish(git(&top, &["ls-files", "-z"], idx).output(), &["ls-files"])?;
+    let paths = finish(run_git(&top, &["ls-files", "-z"], idx)?, &["ls-files"])?;
     for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
         git_with_input(
             &top,
@@ -438,7 +459,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     }
     refuse_dirty_nested(&top, idx)?;
     let ignored = finish(
-        git(
+        run_git(
             &top,
             &[
                 "ls-files",
@@ -449,8 +470,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
                 "--directory",
             ],
             idx,
-        )
-        .output(),
+        )?,
         &["ls-files"],
     )?
     .split('\0')
@@ -476,10 +496,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
 /// A nested repository or submodule counts at its checked-out commit, so
 /// uncommitted changes inside one would be invisible to the digest.
 fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
-    let staged = finish(
-        git(top, &["ls-files", "-s", "-z"], idx).output(),
-        &["ls-files"],
-    )?;
+    let staged = finish(run_git(top, &["ls-files", "-s", "-z"], idx)?, &["ls-files"])?;
     for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
         let Some((_, path)) = entry.split_once('\t') else {
             continue;
@@ -488,15 +505,17 @@ fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
         if nested.join(".git").symlink_metadata().is_err() {
             continue; // not checked out: there are no files to see
         }
-        let mut status = Command::new("git");
-        status
+        let args = ["status", "--porcelain", "--ignore-submodules=none"];
+        let status = Command::new(git_exe()?)
             .current_dir(&nested)
             .env("LC_ALL", "C")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .args(["status", "--porcelain", "--ignore-submodules=none"]);
-        let out = finish(status.output(), &["status"])?;
+            .args(args)
+            .output()
+            .map_err(|e| spawn_error(&nested, &args, e))?;
+        let out = finish(status, &args)?;
         if !out.trim().is_empty() {
             return Err(Error::Usage(format!(
                 "{path} is a nested repository with uncommitted changes, which the digest \

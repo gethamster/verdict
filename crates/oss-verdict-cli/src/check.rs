@@ -1,7 +1,8 @@
 //! Run a check and classify what happened.
 //!
 //! A check is `sh -c <run>` in the project directory, and its result is the
-//! exit status sh reports:
+//! exit status sh reports. sh is found only in absolute directories on PATH
+//! (see [`sh`]), so the files being judged cannot supply it.
 //!
 //! - exit 0, with the `expect` text in its output when one is set: **pass**;
 //! - exit 0 without the `expect` text, or any other status not listed below:
@@ -10,22 +11,32 @@
 //!   times out, or it is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (or
 //!   exits 129, 130, 137 or 143, which is how sh reports those): it **could
 //!   not run**. That can be the files (a hang, a deleted script) or this
-//!   machine, so nothing is recorded for it.
+//!   machine, so nothing is recorded for it. On Windows sh also exits 127
+//!   for a command that crashed in a way it cannot report, and sh that ends
+//!   without reporting a status at all (a Windows status, such as a missing
+//!   DLL) could not run either.
 //!
 //! A pipeline's status is its last command's, as POSIX sh defines. Set
 //! `expect` when an earlier stage could fail unseen.
 //!
-//! Each check runs in a session of its own, with default signal handling
-//! whatever the CLI inherited, and no controlling terminal (so reading
-//! `/dev/tty` fails at once instead of hanging). When sh exits, the rest of
-//! its process group is killed. Output is scanned for `expect` as it arrives
-//! and is never kept.
+//! On Unix each check runs in a session of its own, with default signal
+//! handling whatever the CLI inherited, and no controlling terminal (so
+//! reading `/dev/tty` fails at once instead of hanging). When sh exits, the
+//! rest of its process group is killed.
+//!
+//! On Windows, sh is the first `sh.exe` on PATH, else the one in the Git for
+//! Windows install of the `git` on PATH. Each check runs in a job object of
+//! its own, with a hidden console of its own (a Windows program that reads
+//! keys from it waits until the check's timeout), and when sh exits the rest
+//! of the job is killed.
+//!
+//! Output is scanned for `expect` as it arrives and is never kept.
 
 use crate::contract::Check;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -83,15 +94,56 @@ impl Outcome {
     }
 }
 
-/// Run `check` in `dir`. With `echo`, its output is copied to stderr as it
-/// arrives.
-pub async fn run(check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
+/// The `sh` that runs checks: the first in an absolute directory on PATH
+/// (see [`crate::on_path`]).
+#[cfg(unix)]
+pub fn sh() -> crate::Result<PathBuf> {
+    crate::on_path("sh").next().ok_or_else(|| {
+        crate::Error::Local(
+            "checks run in sh, and there is none in an absolute directory on PATH. Add the \
+             folder that holds it, usually /bin. Nothing was recorded."
+                .into(),
+        )
+    })
+}
+
+/// The `sh` that runs checks: the first `sh.exe` in an absolute directory on
+/// PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on
+/// PATH (which is in `cmd\`, `bin\` or `mingw64\bin\`).
+#[cfg(windows)]
+pub fn sh() -> crate::Result<PathBuf> {
+    let found = crate::on_path("sh.exe").next().or_else(|| {
+        crate::on_path("git.exe").find_map(|git| {
+            let installs = git.ancestors().skip(2).take(2);
+            installs
+                .map(|d| d.join(r"bin\sh.exe"))
+                .find(|p| p.is_file())
+        })
+    });
+    found.ok_or_else(|| {
+        crate::Error::Local(
+            "checks run in sh, and there is none on PATH or with git. Install Git for \
+             Windows, which includes it, or run oss-verdict in WSL. Nothing was recorded."
+                .into(),
+        )
+    })
+}
+
+/// Run `check` in `dir` with `sh` (from [`sh`]). With `echo`, its output is
+/// copied to stderr as it arrives.
+pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(&check.run)
-        .current_dir(dir)
+    let mut cmd = tokio::process::Command::new(sh);
+    cmd.arg("-c");
+    #[cfg(unix)]
+    cmd.arg(&check.run);
+    // Windows passes one command line, which Git for Windows' sh splits
+    // itself: unquoted text splits at newlines and expands wildcards and
+    // `~`, so the run text is always quoted, the way sh reads it back.
+    #[cfg(windows)]
+    cmd.raw_arg(quoted(&check.run));
+    cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -119,12 +171,22 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Result<Outcome, Could
             Ok(())
         });
     }
+    #[cfg(windows)]
+    cmd.creation_flags(group::CREATION_FLAGS);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return could_not_run(format!("sh could not start: {e}")),
+        Err(e) => return could_not_run(format!("{} could not start: {e}", sh.display())),
     };
     // Dropping this (a finished run, or a cancelled one) kills the group.
-    let mut group = Group::new(child.id());
+    let mut group = match Group::new(&child) {
+        Ok(g) => g,
+        Err(e) => {
+            return could_not_run(format!(
+                "{} could not be started in a group of its own: {e}",
+                sh.display()
+            ))
+        }
+    };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return could_not_run("its output could not be captured".into());
     };
@@ -165,10 +227,30 @@ pub async fn run(check: &Check, dir: &Path, echo: bool) -> Result<Outcome, Could
         Ok(found) => found,
         Err(e) => return could_not_run(format!("reading its output failed: {e}")),
     };
-    classify(status, found, start.elapsed().as_millis() as u64)
+    classify(sh, status, found, start.elapsed().as_millis() as u64)
 }
 
-fn classify(status: ExitStatus, found: bool, duration_ms: u64) -> Result<Outcome, CouldNotRun> {
+/// `arg` in double quotes, with a backslash before each `"` and `\`: inside
+/// quotes, Git for Windows' sh reads `\"` as `"` and `\\` as `\`.
+#[cfg(windows)]
+fn quoted(arg: &str) -> String {
+    let mut out = String::from('"');
+    for c in arg.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn classify(
+    sh: &Path,
+    status: ExitStatus,
+    found: bool,
+    duration_ms: u64,
+) -> Result<Outcome, CouldNotRun> {
     let fail = |exit_code, note: Option<String>| {
         Ok(Outcome::Fail {
             exit_code,
@@ -177,34 +259,77 @@ fn classify(status: ExitStatus, found: bool, duration_ms: u64) -> Result<Outcome
         })
     };
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
-    match status.code() {
-        Some(0) if found => Ok(Outcome::Pass { duration_ms }),
-        Some(0) => fail(Some(0), Some("expected output missing".into())),
-        Some(c @ (126 | 127)) => {
-            could_not_run(format!("command not found or not executable (exit {c})"))
-        }
-        Some(c) => match c.checked_sub(128).and_then(stopped_from_outside) {
+    match ended(status) {
+        Ended::Code(0) if found => Ok(Outcome::Pass { duration_ms }),
+        Ended::Code(0) => fail(Some(0), Some("expected output missing".into())),
+        Ended::Code(c @ (126 | 127)) => could_not_run(format!(
+            "command not found or not executable{} (exit {c})",
+            if c == 127 { ALSO_127 } else { "" }
+        )),
+        Ended::Code(c) => match c.checked_sub(128).and_then(stopped_from_outside) {
             Some(name) => could_not_run(format!("stopped by {name} (exit {c})")),
             None => fail(Some(c), None),
         },
-        None => {
-            let signal = signal_of(status);
-            match signal.and_then(stopped_from_outside) {
-                Some(name) => could_not_run(format!("sh was stopped by {name}")),
-                None => fail(
-                    None,
-                    Some(match signal {
-                        Some(s) => format!("killed by signal {s}"),
-                        None => "ended without an exit status".into(),
-                    }),
-                ),
-            }
-        }
+        Ended::Signal(signal) => match signal.and_then(stopped_from_outside) {
+            Some(name) => could_not_run(format!("{} was stopped by {name}", sh.display())),
+            None => fail(
+                None,
+                Some(match signal {
+                    Some(s) => format!("killed by signal {s}"),
+                    None => "ended without an exit status".into(),
+                }),
+            ),
+        },
+        #[cfg(windows)]
+        Ended::Unreported(code) => could_not_run(format!(
+            "{} ended without reporting a status ({code:#010X})",
+            sh.display()
+        )),
+    }
+}
+
+/// On Windows sh also reports 127 for a command that ended with a status it
+/// cannot map to a signal, such as a crash.
+const ALSO_127: &str = if cfg!(windows) {
+    ", or it ended with a status sh cannot report, such as a crash"
+} else {
+    ""
+};
+
+/// How sh ended, as it reported it.
+enum Ended {
+    Code(i32),
+    /// Stopped by this signal; `None` if the system says neither.
+    Signal(Option<i32>),
+    /// It ended before it could report a status: this Windows status is
+    /// the system's (a missing DLL, say) or whoever ended it.
+    #[cfg(windows)]
+    Unreported(u32),
+}
+
+#[cfg(unix)]
+fn ended(status: ExitStatus) -> Ended {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(c) => Ended::Code(c),
+        None => Ended::Signal(status.signal()),
+    }
+}
+
+/// Git for Windows' sh reports its death by signal N to a Windows parent as
+/// N << 8. A status with the top bit set never came from sh.
+#[cfg(windows)]
+fn ended(status: ExitStatus) -> Ended {
+    let code = status.code().map_or(u32::MAX, |c| c as u32);
+    match code {
+        0x8000_0000.. => Ended::Unreported(code),
+        0x100..=0xffff if code & 0xff == 0 => Ended::Signal(Some(((code >> 8) & 0x7f) as i32)),
+        _ => Ended::Code(code as i32),
     }
 }
 
 /// Signals another process sends to stop a run. Their numbers are the same
-/// on Linux and macOS.
+/// on Linux, macOS and in Git for Windows' sh.
 fn stopped_from_outside(signal: i32) -> Option<&'static str> {
     match signal {
         1 => Some("SIGHUP"),
@@ -213,17 +338,6 @@ fn stopped_from_outside(signal: i32) -> Option<&'static str> {
         15 => Some("SIGTERM"),
         _ => None,
     }
-}
-
-#[cfg(unix)]
-fn signal_of(status: ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt;
-    status.signal()
-}
-
-#[cfg(not(unix))]
-fn signal_of(_: ExitStatus) -> Option<i32> {
-    None
 }
 
 /// Read to the end, reporting whether `needle` appeared. Keeps at most
@@ -259,39 +373,41 @@ async fn scan(
     }
 }
 
-/// Process groups of the checks running now, so a signal or a panic can stop
-/// them all.
-static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+/// Groups of the checks running now, so a signal or a panic can stop them
+/// all.
+static RUNNING: Mutex<BTreeSet<group::Id>> = Mutex::new(BTreeSet::new());
 
 /// Kill every running check. For signal handlers and the panic hook.
 pub fn stop_all() {
     let groups = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
-    for pid in groups {
-        kill_group(pid);
+    for id in groups {
+        group::kill(id);
     }
 }
 
-/// A check's process group; killed once, when the run ends either way.
-struct Group(Option<u32>);
+/// A check's process group (a job object on Windows); killed once, when the
+/// run ends either way.
+struct Group(Option<group::Id>);
 
 impl Group {
-    fn new(pid: Option<u32>) -> Self {
-        if let Some(pid) = pid {
-            RUNNING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pid);
+    fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
+        let id = group::of(child)?;
+        if let Some(id) = id {
+            RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
         }
-        Self(pid)
+        Ok(Self(id))
     }
 
     fn stop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            RUNNING
+        if let Some(id) = self.0.take() {
+            // Unless `stop_all` took it first, and killed it.
+            let mine = RUNNING
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&pid);
-            kill_group(pid);
+                .remove(&id);
+            if mine {
+                group::kill(id);
+            }
         }
     }
 }
@@ -302,15 +418,135 @@ impl Drop for Group {
     }
 }
 
-fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    // SAFETY: killpg only sends a signal. ESRCH (group already gone) is the
-    // normal case and is ignored.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+#[cfg(unix)]
+mod group {
+    /// The check's process group id: its pid, as it leads a session of its
+    /// own.
+    pub type Id = u32;
+
+    pub fn of(child: &tokio::process::Child) -> std::io::Result<Option<Id>> {
+        Ok(child.id())
     }
-    #[cfg(not(unix))]
-    let _ = pid;
+
+    pub fn kill(pid: Id) {
+        // SAFETY: killpg only sends a signal. ESRCH (group already gone) is
+        // the normal case and is ignored.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod group {
+    use std::io::{Error, Result};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+    };
+
+    /// The handle of the check's job object, which holds every process the
+    /// check starts.
+    pub type Id = usize;
+
+    /// sh starts suspended, so it cannot start anything before it is in its
+    /// job, and with a console of its own, so Ctrl-C and Ctrl-Break reach
+    /// only the CLI, which then stops it.
+    pub const CREATION_FLAGS: u32 = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+
+    /// Put the suspended `child` in a new job, then let it run. Closing the
+    /// job's last handle kills it too, so checks die with the CLI however it
+    /// ends.
+    pub fn of(child: &tokio::process::Child) -> Result<Option<Id>> {
+        let (Some(pid), Some(process)) = (child.id(), child.raw_handle()) else {
+            return Err(Error::other("sh ended before it started"));
+        };
+        // SAFETY: Win32 calls on the job, which this owns, and on the
+        // process handle `child` holds open.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            ) != 0
+                && AssignProcessToJobObject(job, process) != 0;
+            let started = if set {
+                resume(pid)
+            } else {
+                Err(Error::last_os_error())
+            };
+            if let Err(e) = started {
+                CloseHandle(job);
+                return Err(e);
+            }
+            Ok(Some(job as Id))
+        }
+    }
+
+    /// Resume the threads of process `pid`; a process created suspended has
+    /// one.
+    fn resume(pid: u32) -> Result<()> {
+        let (mut resumed, mut failed) = (false, None);
+        // SAFETY: Win32 calls on the snapshot and thread handles this opens
+        // and closes.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(Error::last_os_error());
+            }
+            let mut t = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut more = Thread32First(snapshot, &mut t) != 0;
+            while more {
+                if t.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                    if thread.is_null() {
+                        failed = Some(Error::last_os_error());
+                    } else {
+                        match ResumeThread(thread) {
+                            u32::MAX => failed = Some(Error::last_os_error()),
+                            _ => resumed = true,
+                        }
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut t) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        match (resumed, failed) {
+            (true, _) => Ok(()),
+            (false, Some(e)) => Err(Error::new(e.kind(), format!("resuming it failed: {e}"))),
+            (false, None) => Err(Error::other("its thread was not found to resume it")),
+        }
+    }
+
+    pub fn kill(job: Id) {
+        // SAFETY: `job` is a handle from `of`, closed only here, once.
+        // Exit 137 is how sh reports a SIGKILL, so it reads as "could not
+        // run" if it is ever seen.
+        unsafe {
+            TerminateJobObject(job as HANDLE, 137);
+            CloseHandle(job as HANDLE);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,7 +568,14 @@ mod tests {
         expect: Option<&str>,
         timeout_secs: u64,
     ) -> Result<Outcome, CouldNotRun> {
-        super::run(&check(run, expect, timeout_secs), Path::new("."), false).await
+        let sh = sh().unwrap();
+        super::run(
+            &sh,
+            &check(run, expect, timeout_secs),
+            Path::new("."),
+            false,
+        )
+        .await
     }
 
     fn kind(o: &Result<Outcome, CouldNotRun>) -> &'static str {
@@ -357,11 +600,6 @@ mod tests {
             let o = outcome(missing, None, 10).await;
             assert_eq!(kind(&o), "could not run", "{missing}");
         }
-        let slow = outcome("sleep 5", None, 1).await;
-        assert!(
-            matches!(&slow, Err(c) if c.reason.contains("timed out")),
-            "{slow:?}"
-        );
         // Exit 0 without the expected output (e.g. zero tests ran) is a fail.
         let empty = outcome("echo 'running 0 tests'", Some("1 passed"), 10).await;
         assert!(
@@ -428,28 +666,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checks_end_cleanly() {
-        // A background child holding stdout open does not keep a finished
-        // check waiting, and is killed when sh exits.
+    async fn sh_gets_the_run_text_as_written() {
+        for (run, want) in [
+            (
+                r#"a='x"y\z'; b="x\"y\\z"; [ "$a" = "$b" ] && [ ${#a} -eq 5 ]"#,
+                "pass",
+            ),
+            (r"x='a\\b'; [ ${#x} -eq 4 ]", "pass"),
+            (r"x='a\'; [ ${#x} -eq 2 ]", "pass"),
+            // Every line runs, the last deciding.
+            ("true\nfalse", "fail"),
+        ] {
+            let o = outcome(run, None, 10).await;
+            assert_eq!(kind(&o), want, "{run:?}: {o:?}");
+        }
+        // Wildcards too: sh expands `./t*` itself, to `./t1 ./t2`.
         let dir = crate::private_temp_dir("ov-check-").unwrap();
-        let pidfile = dir.path().join("bg.pid");
-        let started = Instant::now();
-        let run = format!("sleep 30 & echo $! > {}; echo done", pidfile.display());
-        let o = super::run(&check(&run, Some("done"), 20), dir.path(), false).await;
+        let t1 = dir.path().join("t1");
+        std::fs::write(&t1, "#!/bin/sh\n[ \"$1\" = ./t2 ]\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&t1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("t2"), "").unwrap();
+        let sh = sh().unwrap();
+        let o = super::run(&sh, &check("./t*", None, 10), dir.path(), false).await;
         assert_eq!(kind(&o), "pass", "{o:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "waited for the background child"
-        );
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "the background child outlived its check");
+    }
 
+    #[tokio::test]
+    async fn nothing_a_check_starts_outlives_it() {
+        // A background loop beats into a file, and sh goes on once it has.
+        // Neither check waits for its loop, and each loop stops with its
+        // check: when sh exits (while the loop holds stdout open), and when
+        // the check times out.
+        let sh = sh().unwrap();
+        let dir = crate::private_temp_dir("ov-check-").unwrap();
+        let beating = |file: &str| {
+            format!(
+                "(while :; do echo >> {file}; sleep 0.2; done) & \
+                 until [ -s {file} ]; do sleep 0.1; done;"
+            )
+        };
+        let exits = check(&format!("{} echo done", beating("exits")), Some("done"), 20);
+        let hangs = check(&format!("{} sleep 30", beating("hangs")), None, 3);
+        let (exits, hangs) = tokio::join!(
+            super::run(&sh, &exits, dir.path(), false),
+            super::run(&sh, &hangs, dir.path(), false),
+        );
+        assert_eq!(kind(&exits), "pass", "{exits:?}");
+        assert!(
+            matches!(&hangs, Err(c) if c.reason.contains("timed out")),
+            "{hangs:?}"
+        );
+        let beats = || {
+            ["exits", "hangs"].map(|f| std::fs::metadata(dir.path().join(f)).map_or(0, |m| m.len()))
+        };
+        // A write already under way may still land; then the beats stop.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = beats();
+        assert!(before.iter().all(|&n| n > 0), "{before:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(beats(), before, "a background loop outlived its check");
+    }
+
+    /// Git for Windows' sh reports a death by signal N as N << 8, and a
+    /// status with the top bit set never came from sh.
+    #[cfg(windows)]
+    #[test]
+    fn windows_statuses_read_as_sh_meant_them() {
+        use std::os::windows::process::ExitStatusExt;
+        let read = |code: u32| {
+            let status = ExitStatus::from_raw(code);
+            kind(&classify(Path::new("sh"), status, true, 0))
+        };
+        for (code, want) in [
+            (0, "pass"),
+            (1, "fail"),
+            (127, "could not run"),
+            (130, "could not run"),
+            (257, "fail"),
+            (1 << 8, "could not run"),
+            (2 << 8, "could not run"),
+            (9 << 8, "could not run"),
+            (15 << 8, "could not run"),
+            (11 << 8, "fail"),
+            (0xC000_0135, "could not run"),
+            (0xC000_0142, "could not run"),
+            (u32::MAX, "could not run"),
+        ] {
+            assert_eq!(read(code), want, "{code:#x}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_from_outside_crashed_or_reading_the_terminal() {
         // Stopped from outside: could not run, whether sh reports it as an
         // exit status or is itself the process that was signalled (sh may
         // exec its last command). A crash: fail.
@@ -467,10 +779,13 @@ mod tests {
             let o = outcome(crash, None, 10).await;
             assert_eq!(kind(&o), "fail", "{crash}: {o:?}");
         }
-        // No controlling terminal: reading it fails at once.
+        // Reading the terminal ends at once: there is none on Unix, where
+        // that is a fail.
         let started = Instant::now();
         let tty = outcome("read x < /dev/tty", None, 20).await;
-        assert_eq!(kind(&tty), "fail", "{tty:?}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(5), "{tty:?}");
+        if cfg!(unix) {
+            assert_eq!(kind(&tty), "fail", "{tty:?}");
+        }
     }
 }

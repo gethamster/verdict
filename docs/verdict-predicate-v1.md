@@ -19,7 +19,7 @@ The statement is unsigned. To sign it, wrap it in a [DSSE envelope](https://gith
 
 One entry. `name` is the contract's project. `digest` has one key:
 
-- `gitTree`, in a git work tree: the lowercase hex id of the tree git would write if every change to files git does not ignore were staged. That is tracked files, including ones that now match `.gitignore`, plus untracked files that are not ignored; files flagged `assume-unchanged` or `skip-worktree` are looked at like any other. On a clean checkout it equals `git rev-parse HEAD^{tree}`. A nested repository or submodule counts at its checked-out commit; with uncommitted changes inside it, the CLI refuses to judge. Ignored files present before the checks are not covered, and the verdict names them in its `limitations`.
+- `gitTree`, in a git work tree: the lowercase hex id of the tree git would write if every change to files git does not ignore were staged, with line endings converted as the repository's own settings say (`core.autocrlf`, `.gitattributes`). That is tracked files, including ones that now match `.gitignore`, plus untracked files that are not ignored; files flagged `assume-unchanged` or `skip-worktree` are looked at like any other. On a clean checkout it equals `git rev-parse HEAD^{tree}`. A nested repository or submodule counts at its checked-out commit; with uncommitted changes inside it, the CLI refuses to judge. Ignored files present before the checks are not covered, and the verdict names them in its `limitations`.
 - `ossVerdictManifestSha256`, outside git: the hex part of the verdict's `artifact_digest`, which hashes a manifest of the files (below). It is not the standard `sha256` key, because it is not a hash of one file's bytes.
 
 ### Recompute the subject
@@ -32,7 +32,7 @@ Run this from the top of the work tree, with git 2.31 or later. It prints the `g
   tmp="$(mktemp -d)"
   [ -f "$real" ] && cp "$real" "$tmp/index"
   export GIT_INDEX_FILE="$tmp/index"
-  set -- -c core.autocrlf=false -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false
+  set -- -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false
   git "$@" ls-files -z | git "$@" update-index --no-assume-unchanged -z --stdin
   git "$@" ls-files -z | git "$@" update-index --no-skip-worktree -z --stdin
   git "$@" add --all
