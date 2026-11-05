@@ -685,12 +685,13 @@ async fn what_would_make_git_see_other_files_is_refused() {
         ),
         (
             // A CRLF blob under `text`: git would store LF, and a checkout of
-            // that writes LF, not these bytes (a fresh clone of such a commit).
+            // that writes LF, not these bytes (a fresh clone of such a commit
+            // outside Windows; eol=lf makes it so on Windows too).
             "CRLF a checkout would not write",
             Box::new(|d| {
                 std::fs::write(d.join("answer.txt"), "yes\r\n").unwrap();
                 git(d, &["commit", "-q", "-am", "crlf blob"]);
-                std::fs::write(d.join(".gitattributes"), "answer.txt text\n").unwrap();
+                std::fs::write(d.join(".gitattributes"), "answer.txt text eol=lf\n").unwrap();
             }),
             "commit it after `git add --renormalize`",
         ),
@@ -918,9 +919,11 @@ async fn what_a_checkout_writes_is_judged_as_its_commit() {
         (
             "working-tree-encoding",
             Box::new(|d| {
+                // eol=lf: plain `text` would follow the machine's own line
+                // ending (CRLF on Windows).
                 std::fs::write(
                     d.join(".gitattributes"),
-                    "answer.txt text working-tree-encoding=UTF-16LE\n",
+                    "answer.txt text eol=lf working-tree-encoding=UTF-16LE\n",
                 )
                 .unwrap();
                 std::fs::write(d.join("answer.txt"), b"y\0e\0s\0\n\0").unwrap();
