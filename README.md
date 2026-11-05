@@ -62,6 +62,26 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 
 ## Install
 
+### Prebuilt binaries
+
+Releases are published by pushing a `vX.Y.Z` tag. The release workflow then builds `oss-verdict` and `oss-verdict-server` and attaches archives, installers and SHA-256 checksums to a GitHub release. To install `oss-verdict` from the latest release into `~/.cargo/bin`:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gethamster/oss-verdict/releases/latest/download/oss-verdict-cli-installer.sh | sh
+```
+
+While the repository is private, those URLs need GitHub auth. Download from the latest release with the [GitHub CLI](https://cli.github.com) instead, using your target (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`):
+
+```sh
+gh release download --repo gethamster/oss-verdict --pattern 'oss-verdict-cli-aarch64-apple-darwin.tar.gz*'
+shasum -a 256 -c oss-verdict-cli-aarch64-apple-darwin.tar.gz.sha256
+tar xzf oss-verdict-cli-aarch64-apple-darwin.tar.gz
+```
+
+Then put `oss-verdict-cli-aarch64-apple-darwin/oss-verdict` on your `PATH`. The server ships the same way, as `oss-verdict-server-<target>.tar.gz`.
+
+### From source
+
 With Rust 1.85 or newer, from a clone:
 
 ```sh

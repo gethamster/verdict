@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license-file.workspace = true
+repository.workspace = true
+
+# Not on crates.io, but shipped as a prebuilt binary (see dist-workspace.toml).
+[package.metadata.dist]
+dist = true
 
 [dependencies]
 oss-verdict-schema.workspace = true
