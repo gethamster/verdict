@@ -18,12 +18,14 @@
 //!   starts again from the last saved page.
 //! - A page's rows count as handled, and what it passed is reported, only
 //!   once its watermark is saved, so a poll that stops part way loses
-//!   nothing. What polls did is kept until it is returned: by the next poll
-//!   that succeeds, or by [`TraceFeed::take_report`] after one that failed or
-//!   was cancelled.
+//!   nothing. A save that does not return (it failed, or the poll was
+//!   cancelled during it) is checked by the next poll: if it landed, the
+//!   page counts then. What polls did is kept until it is returned: by the
+//!   next poll that succeeds, or by [`TraceFeed::take_report`] after one
+//!   that failed or was cancelled.
 
 use crate::canon::{EventFact, SpanFact};
-use crate::fact::{FactStore, IngestStats};
+use crate::fact::{Checkpoint, FactStore, IngestStats};
 use crate::otel::ClickHouseOtelReader;
 use crate::otlp::RawSpan;
 use crate::StoreError;
@@ -92,7 +94,9 @@ impl SpanSource for ClickHouseOtelReader {
 }
 
 /// What was not stored, and why: a row that cannot be read, a span, or one
-/// of a span's events. The span's other facts are stored all the same.
+/// of a span's events. Each fact of a span is stored or passed on its own:
+/// a span's events are offered even when the span itself is refused, since
+/// each event carries its thread and stands on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub position: SpanPosition,
@@ -107,6 +111,8 @@ pub struct RejectedEvent {
     pub name: String,
     /// Its stable id ([`crate::canon::stable_event_id`]).
     pub id: String,
+    /// Whether the span the event belongs to was stored.
+    pub span_stored: bool,
 }
 
 /// What polls did: spans and events stored, and rows passed.
@@ -167,8 +173,21 @@ pub struct TraceFeed {
     recent: HashMap<RowKey, i64>,
     /// What polls did that no poll has returned yet.
     pending: PollReport,
-    /// Pages saved since this feed was made.
-    pages_saved: u64,
+    /// Saved pages that moved reading forward, since this feed was made.
+    advances: u64,
+    /// A page whose checkpoint save did not return (it failed, or the poll
+    /// was cancelled while it ran). The next poll sees whether it landed.
+    unsaved: Option<Unsaved>,
+}
+
+/// A page waiting on its checkpoint save: what it handled and passed, and
+/// whether it moved reading forward.
+struct Unsaved {
+    checkpoint: Checkpoint,
+    handled: HashMap<RowKey, i64>,
+    rejected: Vec<Rejected>,
+    read_to: i64,
+    advanced: bool,
 }
 
 impl TraceFeed {
@@ -181,14 +200,28 @@ impl TraceFeed {
             page_size: page_size.max(1),
             recent: HashMap::new(),
             pending: PollReport::default(),
-            pages_saved: 0,
+            advances: 0,
+            unsaved: None,
         }
     }
 
-    /// How many pages this feed has saved its place after: it moves while
-    /// a long read makes progress, even before the poll finishes.
-    pub fn pages_saved(&self) -> u64 {
-        self.pages_saved
+    /// How many saved pages have moved reading forward (past where it had
+    /// got): it grows while a long read makes progress, even before the poll
+    /// finishes. Re-reading the overlap does not move it.
+    pub fn advances(&self) -> u64 {
+        self.advances
+    }
+
+    /// A page is saved: its rows are not handled again, and what it passed
+    /// is reported.
+    fn commit(&mut self, page: Unsaved) {
+        self.recent.extend(page.handled);
+        self.pending.rejected.extend(page.rejected);
+        if page.advanced {
+            self.advances += 1;
+        }
+        let keep_from = (page.read_to - self.overlap_nanos).max(0);
+        self.recent.retain(|_, end| *end >= keep_from);
     }
 
     /// Read everything new from `from` into `into`, and return what this
@@ -205,6 +238,13 @@ impl TraceFeed {
             .get_checkpoint(&self.source)
             .await
             .map_err(PollError::Store)?;
+        // A page whose save did not return: if the checkpoint is what it
+        // saved, it landed; if not, the page is read again.
+        if let Some(page) = self.unsaved.take() {
+            if page.checkpoint == cp {
+                self.commit(page);
+            }
+        }
         // How far reading has got. A watermark ahead of the clock would skip
         // every span that ends before it, so reading goes from now instead.
         let mut read_to = cp.watermark_unix_nano.min(now_unix_nano);
@@ -260,22 +300,28 @@ impl TraceFeed {
                 }
                 handled.insert(key, row.position.end_unix_nano);
             }
+            let before = read_to;
             read_to = page_end.min(now_unix_nano);
             cp.watermark_unix_nano = cp.watermark_unix_nano.max(read_to);
             cp.overlap_nanos = self.overlap_nanos;
             cp.spans_seen += page.spans_inserted;
             cp.events_seen += page.events_inserted;
             cp.conflicts_seen += page.spans_quarantined + page.events_quarantined;
+            // Kept until the save returns, so a save that lands while the
+            // poll is cancelled still reports what the page passed.
+            self.unsaved = Some(Unsaved {
+                checkpoint: cp.clone(),
+                handled,
+                rejected,
+                read_to,
+                advanced: read_to > before,
+            });
             into.set_checkpoint(&self.source, &cp)
                 .await
                 .map_err(PollError::Store)?;
-            self.pages_saved += 1;
-            // The page is saved: its rows are not handled again, and what it
-            // passed is reported.
-            self.recent.extend(handled);
-            self.pending.rejected.append(&mut rejected);
-            let keep_from = (read_to - self.overlap_nanos).max(0);
-            self.recent.retain(|_, end| *end >= keep_from);
+            if let Some(page) = self.unsaved.take() {
+                self.commit(page);
+            }
             if !full {
                 break;
             }
@@ -302,11 +348,17 @@ async fn store_facts(
 ) -> Result<Vec<(Option<RejectedEvent>, String)>, StoreError> {
     let mut passed = Vec::new();
     let fact = SpanFact::from_raw(span);
-    match into.upsert_span(&fact).await {
-        Ok(o) => stats.record_span(o),
-        Err(e) if e.refuses_the_data() => passed.push((None, e.to_string())),
+    let span_stored = match into.upsert_span(&fact).await {
+        Ok(o) => {
+            stats.record_span(o);
+            true
+        }
+        Err(e) if e.refuses_the_data() => {
+            passed.push((None, e.to_string()));
+            false
+        }
         Err(e) => return Err(e),
-    }
+    };
     for e in &span.events {
         let event = EventFact::from_raw(e, fact.thread_id.clone());
         match into.upsert_event(&event).await {
@@ -315,6 +367,7 @@ async fn store_facts(
                 Some(RejectedEvent {
                     name: e.event_name.clone(),
                     id: event.event_id,
+                    span_stored,
                 }),
                 err.to_string(),
             )),

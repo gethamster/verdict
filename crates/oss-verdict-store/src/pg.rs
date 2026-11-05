@@ -1121,7 +1121,9 @@ impl FactStore for PgFactStore {
                   conflicts_seen, updated_at)
              VALUES ($1,$2,$3,$4,$5,$6, now())
              ON CONFLICT (source) DO UPDATE SET
-                 watermark_unix_nano = EXCLUDED.watermark_unix_nano,
+                 -- The watermark never moves back, whoever writes it.
+                 watermark_unix_nano = GREATEST(oss_verdict.ingest_checkpoints.watermark_unix_nano,
+                                                EXCLUDED.watermark_unix_nano),
                  overlap_nanos       = EXCLUDED.overlap_nanos,
                  spans_seen          = EXCLUDED.spans_seen,
                  events_seen         = EXCLUDED.events_seen,

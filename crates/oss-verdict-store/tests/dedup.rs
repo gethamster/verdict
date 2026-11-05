@@ -262,7 +262,8 @@ enum Fault {
 }
 
 impl Fault {
-    async fn fail(self) -> Result<UpsertOutcome, StoreError> {
+    /// Fail as this fault does; a hang first says so on `hung`.
+    async fn fail(self, hung: &tokio::sync::Notify) -> Result<UpsertOutcome, StoreError> {
         match self {
             Fault::Outage => Err(StoreError::Unavailable("connection reset".into())),
             Fault::NotTheData => Err(StoreError::Internal(
@@ -271,17 +272,24 @@ impl Fault {
             Fault::BadData => Err(StoreError::Refused(
                 "22021: invalid byte sequence for encoding \"UTF8\": 0x00".into(),
             )),
-            Fault::Hang => std::future::pending().await,
+            Fault::Hang => {
+                hung.notify_one();
+                std::future::pending().await
+            }
         }
     }
 }
 
 /// A store that fails on chosen spans (by span id) and events (by event
-/// id), and on saving the checkpoint.
+/// id), and on saving the checkpoint. When it starts to hang it says so on
+/// `hung`, so a test can cancel the poll at exactly that point.
 struct Faulty<'a, S> {
     inner: &'a S,
     facts: std::sync::Mutex<Vec<(String, Fault)>>,
     checkpoint_failures: AtomicU32,
+    checkpoint_hangs_after_saving: AtomicU32,
+    checkpoint_errors_after_saving: AtomicU32,
+    hung: tokio::sync::Notify,
 }
 
 impl<'a, S> Faulty<'a, S> {
@@ -290,6 +298,9 @@ impl<'a, S> Faulty<'a, S> {
             inner,
             facts: Default::default(),
             checkpoint_failures: 0.into(),
+            checkpoint_hangs_after_saving: 0.into(),
+            checkpoint_errors_after_saving: 0.into(),
+            hung: Default::default(),
         }
     }
     fn fail(self, id: &str, fault: Fault) -> Self {
@@ -298,6 +309,19 @@ impl<'a, S> Faulty<'a, S> {
     }
     fn fail_checkpoint(self, times: u32) -> Self {
         self.checkpoint_failures.store(times, Ordering::SeqCst);
+        self
+    }
+    /// Save the checkpoint, then never answer, `times` times.
+    fn hang_after_saving_checkpoint(self, times: u32) -> Self {
+        self.checkpoint_hangs_after_saving
+            .store(times, Ordering::SeqCst);
+        self
+    }
+    /// Save the checkpoint, then answer with an outage (the answer is lost
+    /// after the commit), `times` times.
+    fn error_after_saving_checkpoint(self, times: u32) -> Self {
+        self.checkpoint_errors_after_saving
+            .store(times, Ordering::SeqCst);
         self
     }
     /// The fault for this fact, if any; one that happens once is used up.
@@ -317,13 +341,13 @@ impl<S: FactStore> FactStore for Faulty<'_, S> {
     async fn upsert_span(&self, f: &SpanFact) -> Result<UpsertOutcome, StoreError> {
         match self.fault(&f.span_id) {
             None => self.inner.upsert_span(f).await,
-            Some(fault) => fault.fail().await,
+            Some(fault) => fault.fail(&self.hung).await,
         }
     }
     async fn upsert_event(&self, f: &EventFact) -> Result<UpsertOutcome, StoreError> {
         match self.fault(&f.event_id) {
             None => self.inner.upsert_event(f).await,
-            Some(fault) => fault.fail().await,
+            Some(fault) => fault.fail(&self.hung).await,
         }
     }
     async fn span_count(&self) -> Result<i64, StoreError> {
@@ -342,14 +366,24 @@ impl<S: FactStore> FactStore for Faulty<'_, S> {
         self.inner.get_checkpoint(source).await
     }
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError> {
-        let fails = self
-            .checkpoint_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if fails {
+        let once = |n: &AtomicU32| {
+            n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if once(&self.checkpoint_failures) {
             return Err(StoreError::Unavailable("connection reset".into()));
         }
-        self.inner.set_checkpoint(source, cp).await
+        let saved = self.inner.set_checkpoint(source, cp).await;
+        if once(&self.checkpoint_hangs_after_saving) {
+            self.hung.notify_one();
+            return std::future::pending().await;
+        }
+        if saved.is_ok() && once(&self.checkpoint_errors_after_saving) {
+            return Err(StoreError::Unavailable(
+                "connection reset after commit".into(),
+            ));
+        }
+        saved
     }
     async fn thread_summary(
         &self,
@@ -502,7 +536,34 @@ async fn feed_stores_or_passes_each_fact_on_its_own(s: &impl FactStore) {
         [Some(RejectedEvent {
             name: second.event_name.clone(),
             id: stable_event_id(second),
+            span_stored: true,
         })]
+    );
+
+    // The store refuses the span itself: its events are stored all the same,
+    // since each carries its thread and stands on its own. An event refused
+    // too is reported as one whose span was not stored.
+    let span = with_three_events("span-refused");
+    let third = &span.events[2];
+    let source = Rows::default();
+    source.add(span.clone());
+    let store = Faulty::new(s)
+        .fail(&span.span_id, Fault::BadData)
+        .fail(&stable_event_id(third), Fault::BadData);
+    let mut feed = TraceFeed::new("per-fact-span", 1_000, 100);
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.stats.spans_inserted, r.stats.events_inserted), (0, 2));
+    let passed: Vec<_> = r.rejected.iter().map(|x| x.event.clone()).collect();
+    assert_eq!(
+        passed,
+        [
+            None,
+            Some(RejectedEvent {
+                name: third.event_name.clone(),
+                id: stable_event_id(third),
+                span_stored: false,
+            })
+        ]
     );
 
     // An outage at the second event stops the poll; what was stored before
@@ -573,12 +634,6 @@ async fn feed_reports_what_it_passed_when_a_poll_fails(s: &impl FactStore) {
     assert!(feed.poll(&source, &store, LATER).await.is_err());
     let failed = feed.take_report();
     let r = feed.poll(&source, &store, LATER).await.unwrap();
-    let passed = |r: &PollReport| {
-        r.rejected
-            .iter()
-            .map(|x| x.position.span_id.clone())
-            .collect::<Vec<_>>()
-    };
     assert_eq!(
         (passed(&failed), passed(&r)),
         (vec![], vec![spans[0].span_id.clone()])
@@ -590,15 +645,10 @@ async fn feed_reports_what_it_passed_when_a_poll_fails(s: &impl FactStore) {
     let store = Faulty::new(s)
         .fail(&spans[0].span_id, Fault::BadData)
         .fail(&spans[2].span_id, Fault::Hang);
-    let polled = tokio::time::timeout(
-        Duration::from_millis(200),
-        feed.poll(&source, &store, LATER),
-    )
-    .await;
-    assert!(polled.is_err(), "the poll hangs");
+    cancel_when_it_hangs(&mut feed, &source, &store).await;
     let r = feed.take_report();
     assert_eq!((r.rejected.len(), r.stats.spans_inserted), (1, 1));
-    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    let r = poll_in_time(&mut feed, &source, &store).await;
     assert_eq!((r.rejected.len(), r.stats.spans_inserted), (0, 5));
     assert_eq!(s.span_count().await.unwrap(), 18);
 }
@@ -642,6 +692,99 @@ async fn a_row_twice_in_one_page_is_handled_once(s: &impl FactStore) {
     let r = feed.poll(&source, s, LATER).await.unwrap();
     assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
     assert_eq!((r.stats.spans_inserted, r.stats.spans_duplicate), (1, 0));
+}
+
+/// A poll cancelled while saving its checkpoint, after the save landed:
+/// what the page passed is reported by the next poll, once, though its rows
+/// are now behind the overlap and are not read again.
+async fn a_save_that_lands_as_the_poll_is_cancelled_still_reports(s: &impl FactStore) {
+    let spans = in_read_order("thread_happy", "landed");
+    let source = Rows::default();
+    for span in spans.clone() {
+        source.add(span);
+    }
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .hang_after_saving_checkpoint(1);
+    // One page of everything; the overlap covers only the last span.
+    let mut feed = TraceFeed::new("landed", 1_000, 100);
+    cancel_when_it_hangs(&mut feed, &source, &store).await;
+    let landed = s.get_checkpoint("landed").await.unwrap();
+    assert_eq!(landed.watermark_unix_nano, spans[6].end_unix_nano);
+    let cancelled = feed.take_report();
+    let r = poll_in_time(&mut feed, &source, &store).await;
+    assert_eq!(
+        (passed(&cancelled), passed(&r)),
+        (vec![], vec![spans[0].span_id.clone()])
+    );
+    assert_eq!(s.span_count().await.unwrap(), 6);
+}
+
+/// A save that lands but answers with an error (the answer is lost after
+/// the commit): what the page passed is reported by the next poll, once.
+async fn a_save_that_lands_but_answers_with_an_error_still_reports(s: &impl FactStore) {
+    let spans = in_read_order("thread_happy", "landed-error");
+    let source = Rows::default();
+    for span in spans.clone() {
+        source.add(span);
+    }
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .error_after_saving_checkpoint(1);
+    let mut feed = TraceFeed::new("landed-error", 1_000, 100);
+    assert!(feed.poll(&source, &store, LATER).await.is_err());
+    let failed = feed.take_report();
+    let r = poll_in_time(&mut feed, &source, &store).await;
+    assert_eq!(
+        (passed(&failed), passed(&r)),
+        (vec![], vec![spans[0].span_id.clone()])
+    );
+}
+
+/// The store itself keeps a watermark from moving back, whoever writes it;
+/// the rest of the checkpoint is replaced.
+async fn a_stored_watermark_never_moves_back(s: &impl FactStore) {
+    let at = |watermark_unix_nano, spans_seen| Checkpoint {
+        watermark_unix_nano,
+        spans_seen,
+        ..Default::default()
+    };
+    s.set_checkpoint("back", &at(10, 1)).await.unwrap();
+    s.set_checkpoint("back", &at(5, 2)).await.unwrap();
+    assert_eq!(s.get_checkpoint("back").await.unwrap(), at(10, 2));
+}
+
+/// The span ids a report passed.
+fn passed(r: &PollReport) -> Vec<String> {
+    r.rejected
+        .iter()
+        .map(|x| x.position.span_id.clone())
+        .collect()
+}
+
+/// Poll until `store` starts to hang, and cancel the poll there, as a
+/// timeout would.
+async fn cancel_when_it_hangs<S: FactStore>(
+    feed: &mut TraceFeed,
+    from: &dyn SpanSource,
+    store: &Faulty<'_, S>,
+) {
+    tokio::select! {
+        r = feed.poll(from, store, LATER) => panic!("the poll ended instead of hanging: {r:?}"),
+        _ = store.hung.notified() => {}
+    }
+}
+
+/// A poll that must neither hang nor fail.
+async fn poll_in_time(
+    feed: &mut TraceFeed,
+    from: &dyn SpanSource,
+    into: &dyn FactStore,
+) -> PollReport {
+    tokio::time::timeout(Duration::from_secs(60), feed.poll(from, into, LATER))
+        .await
+        .expect("the poll does not hang")
+        .unwrap()
 }
 
 async fn feed_saves_its_place_after_every_page(s: &impl FactStore) {
@@ -1111,6 +1254,9 @@ suite!(
     feed_reports_what_it_passed_when_a_poll_fails,
     a_failed_polls_work_comes_back_with_the_next_poll,
     a_row_twice_in_one_page_is_handled_once,
+    a_save_that_lands_as_the_poll_is_cancelled_still_reports,
+    a_save_that_lands_but_answers_with_an_error_still_reports,
+    a_stored_watermark_never_moves_back,
     feed_saves_its_place_after_every_page,
     feed_reads_both_versions_of_a_span_across_a_page_boundary,
     feed_passes_what_cannot_be_stored,
@@ -1225,4 +1371,87 @@ async fn postgres_without_its_checkpoint_table_is_not_an_outage(pool: sqlx::PgPo
         matches!(polled, Err(PollError::Store(StoreError::Internal(_)))),
         "{polled:?}"
     );
+}
+
+/// On Postgres: a stored span whose payload hash cannot be read back (here,
+/// no privilege to read it) is a fault to fix, not an outage to wait out.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_unable_to_read_a_stored_span_back_is_not_an_outage(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    connect_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let owner = pool_opts
+        .clone()
+        .connect_with(connect_opts.clone())
+        .await
+        .unwrap();
+    let span = SpanFact::from_raw(&model_call(&fixture("thread_happy")));
+    PgFactStore::from_pool(owner.clone())
+        .upsert_span(&span)
+        .await
+        .unwrap();
+    // May add spans and find them by identity, but not read their hashes.
+    let role = format!("feed_test_{}_{}", std::process::id(), line!());
+    for sql in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'feed-test'"),
+        format!("GRANT USAGE ON SCHEMA oss_verdict TO {role}"),
+        format!("GRANT INSERT, SELECT (trace_id, span_id) ON oss_verdict.span_facts TO {role}"),
+    ] {
+        sqlx::query(&sql).execute(&owner).await.unwrap();
+    }
+    let limited = pool_opts
+        .connect_with(connect_opts.username(&role).password("feed-test"))
+        .await
+        .unwrap();
+    let again = PgFactStore::from_pool(limited.clone())
+        .upsert_span(&span)
+        .await;
+    limited.close().await;
+    for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+        sqlx::query(&sql).execute(&owner).await.unwrap();
+    }
+    assert!(matches!(again, Err(StoreError::Internal(_))), "{again:?}");
+}
+
+/// On Postgres: the same for a stored event whose payload hash cannot be
+/// read back.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_unable_to_read_a_stored_event_back_is_not_an_outage(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    connect_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let owner = pool_opts
+        .clone()
+        .connect_with(connect_opts.clone())
+        .await
+        .unwrap();
+    let span = with_three_events("event-privilege");
+    let event = EventFact::from_raw(&span.events[0], None);
+    PgFactStore::from_pool(owner.clone())
+        .upsert_event(&event)
+        .await
+        .unwrap();
+    // May add events and find them by id, but not read their hashes.
+    let role = format!("feed_test_{}_{}", std::process::id(), line!());
+    for sql in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'feed-test'"),
+        format!("GRANT USAGE ON SCHEMA oss_verdict TO {role}"),
+        format!("GRANT INSERT, SELECT (event_id) ON oss_verdict.event_facts TO {role}"),
+    ] {
+        sqlx::query(&sql).execute(&owner).await.unwrap();
+    }
+    let limited = pool_opts
+        .connect_with(connect_opts.username(&role).password("feed-test"))
+        .await
+        .unwrap();
+    let again = PgFactStore::from_pool(limited.clone())
+        .upsert_event(&event)
+        .await;
+    limited.close().await;
+    for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+        sqlx::query(&sql).execute(&owner).await.unwrap();
+    }
+    assert!(matches!(again, Err(StoreError::Internal(_))), "{again:?}");
 }
