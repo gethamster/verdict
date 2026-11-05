@@ -248,6 +248,62 @@ fn wrap(body: &Value) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
+/// The files of commit `rev` in the repository at `dir`, a work tree or a
+/// bare repository, without checking anything out. The digest is the one a
+/// clean checkout of that commit gets.
+pub fn at_commit(dir: &Path, rev: &str) -> Result<Artifact> {
+    let tree = commit_tree(dir, rev)?;
+    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
+    let body = json!({
+        "digest_version": 1, "kind": "git_tree",
+        "object_format": object_format, "tree": tree,
+    });
+    Ok(Artifact {
+        digest: wrap(&body),
+        kind: Kind::GitTree {
+            object_format,
+            tree,
+            top: dir.to_owned(),
+        },
+        ignored: Vec::new(),
+    })
+}
+
+/// The text of `path` in commit `rev`, where `path` is relative to the
+/// directory `dir` is in (the repository's top for a bare repository).
+pub fn file_at_commit(dir: &Path, rev: &str, path: &Path) -> Result<String> {
+    let tree = commit_tree(dir, rev)?;
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None).unwrap_or_default();
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
+    let spec = format!("{tree}:{prefix}{path}");
+    let out = git(dir, &["cat-file", "blob", &spec], None)
+        .output()
+        .map_err(|e| spawn_error(&["cat-file"], e))?;
+    if !out.status.success() {
+        return Err(Error::Usage(format!("commit {rev} has no {prefix}{path}")));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| Error::Usage(format!("{prefix}{path} in commit {rev} is not UTF-8")))
+}
+
+/// The tree id of commit `rev`, or a usage error naming it.
+fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
+    let spec = format!("{rev}^{{tree}}");
+    git_out(
+        dir,
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        None,
+    )
+    .map_err(|_| {
+        Error::Usage(format!(
+            "{rev} is not a commit in the git repository at {}",
+            dir.display()
+        ))
+    })
+}
+
 /// The folder whose files make up the artifact: the top of the git work tree
 /// holding `dir`, or `dir` itself.
 pub fn root(dir: &Path) -> PathBuf {

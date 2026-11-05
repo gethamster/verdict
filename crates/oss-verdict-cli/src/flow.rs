@@ -359,10 +359,21 @@ fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
 /// The stored verdict for the project's current files in `env`, if there is
 /// one.
 pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<Option<Report>> {
+    let artifact = digest(p, source).await?;
+    show_artifact(api, p, artifact, env).await
+}
+
+/// The verdict for `artifact` in `env`, if there is one: for example the
+/// files of a commit, from [`artifact::at_commit`].
+pub async fn show_artifact(
+    api: &Api,
+    p: &Project,
+    artifact: Artifact,
+    env: &str,
+) -> Result<Option<Report>> {
     let Some((contract, contract_raw)) = get_contract(api, p).await? else {
         return Ok(None);
     };
-    let artifact = digest(p, source).await?;
     let Some(record) = get_verdict(api, p, artifact.digest(), env).await? else {
         return Ok(None);
     };

@@ -245,8 +245,15 @@ impl Project {
                 path.display()
             ))
         })?;
-        let contract = ContractFile::parse(&text)
-            .map_err(|e| Error::Usage(format!("{}: {e}", path.display())))?;
+        Self::from_text(dir, &text, &path.display().to_string(), tenant)
+    }
+
+    /// A project whose contract file's text is already read, for example from
+    /// a commit. `name` says where it came from in errors.
+    pub fn from_text(dir: &Path, text: &str, name: &str, tenant: &str) -> Result<Self> {
+        segment_ok("tenant", tenant).map_err(Error::Usage)?;
+        let contract =
+            ContractFile::parse(text).map_err(|e| Error::Usage(format!("{name}: {e}")))?;
         Ok(Self {
             dir: dir.to_owned(),
             tenant: tenant.to_owned(),

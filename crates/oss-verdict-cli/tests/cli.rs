@@ -1157,3 +1157,62 @@ async fn starter_contract_needs_a_test() {
         );
     }
 }
+
+#[tokio::test]
+async fn show_commit_reads_a_commits_verdict_without_a_checkout() {
+    let dir = project_dir("commit", "grep -qx yes answer.txt");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    let at = |more: &[&str]| {
+        let mut a = vec!["--store", store.as_str(), "--env", "ci", "--format", "json"];
+        a.extend_from_slice(more);
+        a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let call = |args: Vec<String>, d: &Path| {
+        let d = d.to_owned();
+        async move {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            cli(&refs, Some(&d)).await
+        }
+    };
+    let id = |r: &Ran| serde_json::from_str::<Value>(&r.stdout).unwrap()["id"].clone();
+
+    assert_eq!(
+        cli(&["freeze", "--store", &store], Some(&dir)).await.code,
+        0
+    );
+    let mut run = vec!["run".to_owned(), "--quiet".to_owned()];
+    run.extend(at(&[]));
+    let judged = call(run, &dir).await;
+    assert_eq!(judged.code, 0, "{}", judged.stderr);
+
+    // Uncommitted files do not matter: the commit's files are judged.
+    std::fs::write(dir.join("stray.txt"), "x").unwrap();
+    let mut show = vec!["show".to_owned()];
+    show.extend(at(&["--commit", "HEAD"]));
+    let r = call(show.clone(), &dir).await;
+    assert_eq!((r.code, id(&r)), (0, id(&judged)), "{}", r.stderr);
+
+    // A bare repository, with nothing checked out.
+    let bare = tempfile::tempdir().unwrap();
+    let bare_repo = bare.path().join("p.git");
+    git(
+        bare.path(),
+        &["clone", "-q", "--bare", dir.to_str().unwrap(), "p.git"],
+    );
+    let r = call(show.clone(), &bare_repo).await;
+    assert_eq!((r.code, id(&r)), (0, id(&judged)), "{}", r.stderr);
+
+    // A commit nobody ran has no verdict; a name that is not a commit is an error.
+    std::fs::remove_file(dir.join("stray.txt")).unwrap();
+    std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
+    git(&dir, &["commit", "-q", "-am", "two"]);
+    let r = call(show, &dir).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    let mut bad = vec!["show".to_owned()];
+    bad.extend(at(&["--commit", "no-such-rev"]));
+    let r = call(bad, &dir).await;
+    one_line_fix(&r, 3, &["no-such-rev is not a commit"], "bad rev");
+}
