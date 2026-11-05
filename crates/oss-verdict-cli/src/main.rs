@@ -327,7 +327,7 @@ async fn run(command: Command) -> Result<i32> {
             let p = at.project()?;
             let api = at.connect(&p).await?;
             let stored = flow::freeze(&api, &p).await;
-            api.close().await;
+            close(&api).await;
             let line = format!("{} {}\n", p.label(), stored?.contract.digest);
             emit(line.as_bytes(), "the frozen digest")?;
             Ok(0)
@@ -349,7 +349,7 @@ async fn run(command: Command) -> Result<i32> {
                 freeze: at.place()?.keeps_nothing(),
             };
             let report = flow::run(&api, &p, &opts).await;
-            api.close().await;
+            close(&api).await;
             print(&report?, format)
         }
         Command::Show {
@@ -374,7 +374,7 @@ async fn run(command: Command) -> Result<i32> {
                 None => flow::show(&api, &p, Source::Auto, &env).await,
                 Some(a) => flow::show_artifact(&api, &p, a, &env).await,
             };
-            api.close().await;
+            close(&api).await;
             match shown? {
                 Some(report) => print(&report, format),
                 None => {
@@ -406,7 +406,7 @@ async fn run(command: Command) -> Result<i32> {
                 oss_verdict_cli::api::segment(&thread)
             );
             let got = api.get(&path, "reading the thread's traces").await;
-            api.close().await;
+            close(&api).await;
             let Some(summary) = got? else {
                 eprintln!("oss-verdict: no traces for thread {thread}.");
                 return Ok(EXIT_UNDECIDED);
@@ -422,6 +422,14 @@ async fn run(command: Command) -> Result<i32> {
             emit(oss_verdict_cli::SKILL.as_bytes(), "the skill")?;
             Ok(0)
         }
+    }
+}
+
+/// Release the store. The records are already kept, so a failure here is a
+/// note, not the command's result.
+async fn close(api: &oss_verdict_cli::api::Api) {
+    if let Err(e) = api.close().await {
+        eprintln!("oss-verdict: note: {e}");
     }
 }
 
