@@ -206,10 +206,15 @@ pub fn path_with_only_sh() -> std::path::PathBuf {
     usr_bin
 }
 
+/// The sh the CLI runs checks with, for files outside any project.
+pub fn sh() -> std::path::PathBuf {
+    oss_verdict_cli::check::sh(&std::env::temp_dir()).unwrap()
+}
+
 /// The Git for Windows install the checks' sh comes from.
 #[cfg(windows)]
 pub fn git_root() -> std::path::PathBuf {
-    let sh = oss_verdict_cli::check::sh().unwrap();
+    let sh = sh();
     sh.ancestors()
         .find(|d| d.join(r"usr\bin\sh.exe").is_file())
         .unwrap_or_else(|| panic!("{} is not in a Git for Windows install", sh.display()))

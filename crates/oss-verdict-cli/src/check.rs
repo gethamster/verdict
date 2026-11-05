@@ -1,8 +1,10 @@
 //! Run a check and classify what happened.
 //!
 //! A check is `sh -c <run>` in the project directory, and its result is the
-//! exit status sh reports. sh is found only in absolute directories on PATH
-//! (see [`sh`]), so the files being judged cannot supply it.
+//! exit status sh reports. sh is found only in PATH directories outside the
+//! files being judged (see [`Tools`]), so they cannot supply it. The check's
+//! own commands may come from absolute PATH directories inside them (an
+//! activated `.venv`); the verdict then names those directories.
 //!
 //! - exit 0, with the `expect` text in its output when one is set: **pass**;
 //! - exit 0 without the `expect` text, or any other status not listed below:
@@ -24,8 +26,8 @@
 //! reading `/dev/tty` fails at once instead of hanging). When sh exits, the
 //! rest of its process group is killed.
 //!
-//! On Windows, sh is the first `sh.exe` on PATH, else the one in the Git for
-//! Windows install of the `git` on PATH. Each check runs in a job object of
+//! On Windows, sh is the first `sh.exe` there, else the one in the Git for
+//! Windows install of a `git` there. Each check runs in a job object of
 //! its own, with a hidden console of its own (a Windows program that reads
 //! keys from it waits until the check's timeout), and when sh exits the rest
 //! of the job is killed.
@@ -33,6 +35,7 @@
 //! Output is scanned for `expect` as it arrives and is never kept.
 
 use crate::contract::Check;
+use crate::tools::Tools;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -94,31 +97,30 @@ impl Outcome {
     }
 }
 
-/// The `sh` that runs checks: the first in an absolute directory on PATH
-/// (see [`crate::on_path`]).
+/// The `sh` that runs checks on the files at `files`: the first in a PATH
+/// directory outside them (see [`Tools`]).
 #[cfg(unix)]
-pub fn sh() -> crate::Result<PathBuf> {
-    crate::on_path("sh").next().ok_or_else(|| {
+pub fn sh(files: &Path) -> crate::Result<PathBuf> {
+    Tools::for_files(files).find("sh").next().ok_or_else(|| {
         crate::Error::Local(
-            "checks run in sh, and there is none in an absolute directory on PATH. Add the \
-             folder that holds it, usually /bin. Nothing was recorded."
+            "checks run in sh, and there is none in an absolute directory on PATH outside the \
+             files being judged. Add the folder that holds it, usually /bin. Nothing was \
+             recorded."
                 .into(),
         )
     })
 }
 
-/// The `sh` that runs checks: the first `sh.exe` in an absolute directory on
-/// PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on
-/// PATH (which is in `cmd\`, `bin\` or `mingw64\bin\`).
+/// The `sh` that runs checks on the files at `files`: the first `sh.exe` in a
+/// PATH directory outside them (see [`Tools`]), else `bin\sh.exe` in the Git
+/// for Windows install of a `git.exe` found the same way.
 #[cfg(windows)]
-pub fn sh() -> crate::Result<PathBuf> {
-    let found = crate::on_path("sh.exe").next().or_else(|| {
-        crate::on_path("git.exe").find_map(|git| {
-            let installs = git.ancestors().skip(2).take(2);
-            installs
-                .map(|d| d.join(r"bin\sh.exe"))
-                .find(|p| p.is_file())
-        })
+pub fn sh(files: &Path) -> crate::Result<PathBuf> {
+    let tools = Tools::for_files(files);
+    let found = tools.find("sh.exe").next().or_else(|| {
+        tools
+            .find("git.exe")
+            .find_map(|git| git_for_windows_sh(&git).filter(|sh| tools.outside(sh)))
     });
     found.ok_or_else(|| {
         crate::Error::Local(
@@ -129,8 +131,37 @@ pub fn sh() -> crate::Result<PathBuf> {
     })
 }
 
-/// Run `check` in `dir` with `sh` (from [`sh`]). With `echo`, its output is
-/// copied to stderr as it arrives.
+/// `bin\sh.exe` of the Git for Windows install that `git` is part of: `git`
+/// is in its `cmd\` or `bin\`, or in `mingw64\bin\` (`clangarm64\bin\` on
+/// Arm). The install must have the full sh in `usr\bin\`, so a stray
+/// `bin\sh.exe` above some other git is never taken for it.
+#[cfg(windows)]
+fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
+    let named = |p: &Path, names: &[&str]| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names.iter().any(|m| n.eq_ignore_ascii_case(m)))
+    };
+    let dir = git.parent()?;
+    let install = if named(dir, &["cmd"]) {
+        dir.parent()?
+    } else if named(dir, &["bin"]) {
+        let up = dir.parent()?;
+        if named(up, &["mingw64", "clangarm64"]) {
+            up.parent()?
+        } else {
+            up
+        }
+    } else {
+        return None;
+    };
+    let sh = install.join(r"bin\sh.exe");
+    (sh.is_file() && install.join(r"usr\bin\sh.exe").is_file()).then_some(sh)
+}
+
+/// Run `check` in `dir` with `sh` (from [`sh`]), with a PATH of only the
+/// absolute directories on PATH (see [`Tools::check_path`]). With `echo`,
+/// its output is copied to stderr as it arrives.
 pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
@@ -140,9 +171,19 @@ pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Out
     cmd.arg(&check.run);
     // Windows passes one command line, which Git for Windows' sh splits
     // itself: unquoted text splits at newlines and expands wildcards and
-    // `~`, so the run text is always quoted, the way sh reads it back.
+    // `~`, so the run text is always quoted, the way sh reads it back. It
+    // reads quotes only while it expands wildcards, so `noglob` is taken out
+    // of $MSYS for it.
     #[cfg(windows)]
-    cmd.raw_arg(quoted(&check.run));
+    {
+        cmd.raw_arg(quoted(&check.run));
+        if let Some(msys) = std::env::var_os("MSYS") {
+            let msys = msys.to_string_lossy().into_owned();
+            let kept: Vec<&str> = msys.split(' ').filter(|o| *o != "noglob").collect();
+            cmd.env("MSYS", kept.join(" "));
+        }
+    }
+    cmd.env("PATH", Tools::for_files(dir).check_path());
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -568,7 +609,7 @@ mod tests {
         expect: Option<&str>,
         timeout_secs: u64,
     ) -> Result<Outcome, CouldNotRun> {
-        let sh = sh().unwrap();
+        let sh = sh(Path::new(".")).unwrap();
         super::run(
             &sh,
             &check(run, expect, timeout_secs),
@@ -690,7 +731,7 @@ mod tests {
             std::fs::set_permissions(&t1, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.path().join("t2"), "").unwrap();
-        let sh = sh().unwrap();
+        let sh = sh(dir.path()).unwrap();
         let o = super::run(&sh, &check("./t*", None, 10), dir.path(), false).await;
         assert_eq!(kind(&o), "pass", "{o:?}");
     }
@@ -701,8 +742,8 @@ mod tests {
         // Neither check waits for its loop, and each loop stops with its
         // check: when sh exits (while the loop holds stdout open), and when
         // the check times out.
-        let sh = sh().unwrap();
         let dir = crate::private_temp_dir("ov-check-").unwrap();
+        let sh = sh(dir.path()).unwrap();
         let beating = |file: &str| {
             format!(
                 "(while :; do echo >> {file}; sleep 0.2; done) & \

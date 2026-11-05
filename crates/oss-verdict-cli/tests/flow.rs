@@ -531,6 +531,16 @@ async fn artifact_refuses_or_discloses_what_it_cannot_see() {
     git(&nested, &["commit", "-q", "-am", "v2"]);
     let moved = artifact::digest(&repo, Source::Auto).unwrap();
     assert_ne!(moved.digest(), clean.digest());
+    // Its own config cannot hide a change: here, a new file it would not
+    // list as untracked.
+    git(&nested, &["config", "status.showUntrackedFiles", "no"]);
+    std::fs::write(nested.join("new.txt"), "n\n").unwrap();
+    let err = artifact::digest(&repo, Source::Auto).unwrap_err();
+    assert!(
+        matches!(&err, Error::Usage(m) if m.contains("uncommitted")),
+        "{err}"
+    );
+    std::fs::remove_file(nested.join("new.txt")).unwrap();
 
     // Ignored files present before the checks become a limitation; a clean
     // checkout has none.

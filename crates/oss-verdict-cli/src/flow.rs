@@ -22,6 +22,7 @@ use crate::api::{parse, segment, Api};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Project, FILE};
+use crate::tools::Tools;
 use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
@@ -203,7 +204,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let mut could_not_run = Vec::new();
-    let sh = check::sh()?;
+    let sh = check::sh(&p.dir)?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
@@ -321,7 +322,11 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         runner_id: format!("{RUNNER} {attempt_id}"),
         principal_issuer: ISSUER.into(),
         principal_subject: RUNNER.into(),
-        limitations: artifact.limitation().into_iter().collect(),
+        limitations: artifact
+            .limitation()
+            .into_iter()
+            .chain(Tools::for_files(&p.dir).limitation())
+            .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run
     // issued the verdict for these files first.

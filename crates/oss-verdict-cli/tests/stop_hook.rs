@@ -59,7 +59,7 @@ fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, St
     let mut hook = Command::new(hook);
     #[cfg(windows)]
     let mut hook = {
-        let mut c = Command::new(oss_verdict_cli::check::sh().unwrap());
+        let mut c = Command::new(common::sh());
         c.arg(hook);
         c
     };
