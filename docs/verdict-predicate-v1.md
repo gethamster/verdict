@@ -19,25 +19,32 @@ The statement is unsigned. To sign it, wrap it in a [DSSE envelope](https://gith
 
 One entry. `name` is the contract's project. `digest` has one key:
 
-- `gitTree`, in a git work tree: the lowercase hex id of the tree git would write if every change to files git does not ignore were staged, with line endings converted as the repository's own settings say (`core.autocrlf`, `.gitattributes`). That is tracked files, including ones that now match `.gitignore`, plus untracked files that are not ignored; files flagged `assume-unchanged` or `skip-worktree` are looked at like any other. On a clean checkout it equals `git rev-parse HEAD^{tree}`. A nested repository or submodule counts at its checked-out commit; with uncommitted changes inside it, the CLI refuses to judge. Ignored files present before the checks are not covered, and the verdict names them in its `limitations`.
+- `gitTree`, in a git work tree: the lowercase hex id of the tree git would write if every change to files git does not ignore were staged, with line endings converted as `.gitattributes` and the user's system, global and command-line git config say. That is tracked files, including ones that now match `.gitignore`, plus untracked files that are not ignored, each hashed afresh from disk; files flagged `assume-unchanged` or `skip-worktree` are looked at like any other. Git LFS files count as their pointers, as git stores them. On a clean checkout it equals `git rev-parse HEAD^{tree}`. A nested repository or submodule counts at its checked-out commit; with uncommitted changes inside it, the CLI refuses to judge. Ignored files present before the checks are not covered, and the verdict names them in its `limitations`.
 - `ossVerdictManifestSha256`, outside git: the hex part of the verdict's `artifact_digest`, which hashes a manifest of the files (below). It is not the standard `sha256` key, because it is not a hash of one file's bytes.
+
+The CLI holds a `gitTree` to the files on disk twice:
+
+- **Before the checks**, it walks the files and matches them against the tree. Every file and link git does not ignore must be in it with the same kind, executable bit and content, and nothing in the tree may be missing from disk. The CLI hashes the content itself, as a git blob of the bytes (of a link's target) in the repository's object format. It may differ from the tree's blob only for a text file git stores with LF where the disk has CRLF, when the bytes with CRLF made LF hash to that blob; or a file with `filter=lfs`, when that blob is the Git LFS pointer made from the bytes (`version https://git-lfs.github.com/spec/v1`, `oid sha256:<SHA-256 of the bytes>`, `size <bytes>`). Any other difference is refused, and nothing is recorded.
+- **After the checks**, it walks the files again and compares each one's kind, executable bit and blob with what it found before, reading the disk, not asking git, since the checks may have changed `.git`. A file changed or deleted, or a new file git does not ignore, is refused, and nothing is recorded. So the subject is the files the checks ran on, unless a check changed a file and put it back before it ended.
 
 ### Recompute the subject
 
-Run this from the top of the work tree, with git 2.31 or later. It prints the `gitTree` value and leaves the real index and your shell as they were. The private index takes only the list of tracked paths from the real one, so every file is hashed afresh, and no hook runs:
+Run this from the top of a work tree. It prints the `gitTree` value and leaves the real index and your shell as they were. The private index takes only the list of tracked paths from the real one, so every file is hashed afresh. The settings are the ones the CLI pins: no hook runs (`core.hooksPath`), and no file-system monitor, sparse checkout, replaced object or fetch of missing objects changes what git reads. The CLI also sets `core.ignoreCase` to match the file system, as `git clone` does. Any git version works; one that does not know a setting ignores it. Hashing a Git LFS file whose content is present needs git-lfs.
 
 ```sh
 (
+  set -e
   tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
   set -- -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false \
-    -c core.checkStat=default -c core.trustctime=true -c core.hooksPath=/dev/null
+    -c core.checkStat=default -c core.trustctime=true -c core.useReplaceRefs=false \
+    -c core.sparseCheckout=false -c core.sparseCheckoutCone=false -c index.sparse=false \
+    -c core.hooksPath=/dev/null
+  set -- "$@" -c core.fileMode=true -c core.symlinks=true   # leave this line out on Windows
   git "$@" ls-files -s -z | GIT_INDEX_FILE="$tmp/index" git "$@" update-index -z --index-info
-  export GIT_INDEX_FILE="$tmp/index"
-  git "$@" ls-files -z | git "$@" update-index --no-assume-unchanged -z --stdin
-  git "$@" ls-files -z | git "$@" update-index --no-skip-worktree -z --stdin
-  git "$@" add --all
-  git "$@" write-tree
-  rm -rf "$tmp"
+  GIT_INDEX_FILE="$tmp/index" git "$@" add --all
+  GIT_INDEX_FILE="$tmp/index" git "$@" write-tree
 )
 ```
 
