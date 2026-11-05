@@ -65,6 +65,7 @@ The verdict judges the project's files, identified by a digest:
 
 - **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
 - Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
+- `git` is the first one in an absolute directory on PATH, like `sh`, so the files being judged cannot supply it.
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.

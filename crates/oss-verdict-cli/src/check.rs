@@ -36,7 +36,6 @@ use crate::contract::Check;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -95,22 +94,11 @@ impl Outcome {
     }
 }
 
-/// `exe` in each absolute directory on `path`. A relative entry would be read
-/// in the project, so the files being judged could supply the program.
-fn on_path<'a>(path: &'a OsStr, exe: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    std::env::split_paths(path)
-        .filter(|d| d.is_absolute())
-        .map(move |d| d.join(exe))
-        .filter(|p| p.is_file())
-}
-
 /// The `sh` that runs checks: the first in an absolute directory on PATH
-/// (`/usr/bin:/bin` when PATH is unset).
+/// (see [`crate::on_path`]).
 #[cfg(unix)]
 pub fn sh() -> crate::Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-    let found = on_path(&path, "sh").next();
-    found.ok_or_else(|| {
+    crate::on_path("sh").next().ok_or_else(|| {
         crate::Error::Local(
             "checks run in sh, and there is none in an absolute directory on PATH. Add the \
              folder that holds it, usually /bin. Nothing was recorded."
@@ -124,9 +112,8 @@ pub fn sh() -> crate::Result<PathBuf> {
 /// PATH (which is in `cmd\`, `bin\` or `mingw64\bin\`).
 #[cfg(windows)]
 pub fn sh() -> crate::Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = on_path(&path, "sh.exe").next().or_else(|| {
-        on_path(&path, "git.exe").find_map(|git| {
+    let found = crate::on_path("sh.exe").next().or_else(|| {
+        crate::on_path("git.exe").find_map(|git| {
             let installs = git.ancestors().skip(2).take(2);
             installs
                 .map(|d| d.join(r"bin\sh.exe"))
@@ -136,7 +123,7 @@ pub fn sh() -> crate::Result<PathBuf> {
     found.ok_or_else(|| {
         crate::Error::Local(
             "checks run in sh, and there is none on PATH or with git. Install Git for \
-                 Windows, which includes it, or run oss-verdict in WSL. Nothing was recorded."
+             Windows, which includes it, or run oss-verdict in WSL. Nothing was recorded."
                 .into(),
         )
     })

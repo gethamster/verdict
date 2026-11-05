@@ -188,6 +188,39 @@ async fn the_judged_files_cannot_supply_sh() {
     assert_eq!(r.code, real, "{}{}", r.stdout, r.stderr);
 }
 
+#[tokio::test]
+async fn the_judged_files_cannot_supply_git() {
+    // A git among the judged files, reachable through a relative PATH entry
+    // read in the project, would describe the files as it pleased.
+    let dir = project_dir("planted-git", "true");
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::fs::PermissionsExt;
+        let planted = dir.join("git");
+        let fake_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        std::fs::write(&planted, format!("#!/bin/sh\necho {fake_tree}\n")).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::ffi::OsString::from(":/usr/bin:/bin")
+    };
+    // There the planted git is this binary, which exits 3 on `-c`.
+    #[cfg(windows)]
+    let path = {
+        std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), dir.join("git.exe")).unwrap();
+        std::env::join_paths([".".into(), git_root().join("cmd")]).unwrap()
+    };
+    git_repo(&dir);
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet", "--format", "in-toto"])
+        .arg(&*dir)
+        .current_dir(&*dir)
+        .env("PATH", path);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let statement: Value = serde_json::from_str(&r.stdout).unwrap();
+    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn sh_is_found_beside_git() {
