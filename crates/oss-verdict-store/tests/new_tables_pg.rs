@@ -306,8 +306,8 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     .unwrap();
     assert_eq!(unnamed, 2);
 
-    // Those verdicts stay readable, with no environment, and an accepted one
-    // can still record what happened to its work.
+    // Those verdicts stay readable, with no environment (reading one used to
+    // fail), and an accepted one can still record what happened to its work.
     let old: i64 = sqlx::query_scalar(
         "SELECT id FROM oss_verdict.verdicts WHERE decision = 'accept' ORDER BY id LIMIT 1",
     )
