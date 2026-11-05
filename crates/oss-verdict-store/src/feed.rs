@@ -1,20 +1,25 @@
 //! Following raw spans into the [`FactStore`] as they arrive.
 //!
 //! Spans are read in the order they ended. Each [`TraceFeed::poll`] reads
-//! every span that ended at or after the stored watermark minus an overlap,
+//! every span that ended at or after the stored watermark minus the overlap,
 //! page by page, and stores it. The overlap covers spans that reach the
 //! source late (export delay). Facts are insert-only, so reading a span again
-//! is harmless; a span this feed already stored unchanged is not offered to
-//! the store again.
+//! is harmless; a row this feed has already handled is not handled again.
 //!
-//! - A span is remembered as stored only once the store has it, so an outage
-//!   part way through loses nothing: the next poll offers it again.
 //! - The watermark is saved after every page, so a long first read keeps its
-//!   progress, and it never moves past the current time, so one span from a
+//!   progress. A page never moves it past the current time, nor back. One
+//!   already ahead of the clock (saved by an earlier version, or before the
+//!   clock was set back) is read from the current time, so a span from a
 //!   clock that runs ahead cannot hide the spans after it.
-//! - A row that cannot be read, or a span the store refuses as a fault, is
-//!   reported in [`PollReport::rejected`] and passed; only an outage stops a
-//!   poll.
+//! - A row that cannot be read, or a span whose data the store refuses
+//!   ([`StoreError::refuses_the_data`]), is reported in
+//!   [`PollReport::rejected`] and passed. Any other error stops the poll, and
+//!   the next one starts again from the last saved page.
+//! - A page's rows count as handled, and what it passed is reported, only
+//!   once its watermark is saved, so a poll that stops part way loses
+//!   nothing. What polls did is kept until it is returned: by the next poll
+//!   that succeeds, or by [`TraceFeed::take_report`] after one that failed or
+//!   was cancelled.
 
 use crate::canon::{EventFact, SpanFact};
 use crate::fact::{ingest, FactStore, IngestStats};
@@ -22,25 +27,32 @@ use crate::otel::ClickHouseOtelReader;
 use crate::otlp::RawSpan;
 use crate::StoreError;
 use async_trait::async_trait;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-/// Where a span sits in the order spans are read in: by when it ended, then
-/// its ids. Fields are in that order, so comparing positions compares read
-/// order.
+/// Where a row sits in the order rows are read in: by when its span ended,
+/// then its ids, then a hash of its content. Fields are in that order, so
+/// comparing positions compares read order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SpanPosition {
     pub end_unix_nano: i64,
     pub trace_id: String,
     pub span_id: String,
+    /// A hash of the row's content, computed by the source. Two versions of
+    /// one span that end together get different positions, so a page that
+    /// ends between them does not skip the second.
+    pub content_hash: u64,
 }
 
 impl SpanPosition {
+    /// The position of a span held in memory, hashing its content.
     pub fn of(s: &RawSpan) -> Self {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&hash_with_events(s), &mut h);
         Self {
             end_unix_nano: s.end_unix_nano,
             trace_id: s.trace_id.clone(),
             span_id: s.span_id.clone(),
+            content_hash: std::hash::Hasher::finish(&h),
         }
     }
 }
@@ -53,7 +65,9 @@ pub struct PageRow {
 }
 
 /// Where raw spans are read from: rows that ended at or after `since`, in
-/// [`SpanPosition`] order, after `after` when given.
+/// [`SpanPosition`] order, after `after` when given. A row whose position
+/// cannot be read fails the page: a guessed position would page from the
+/// wrong place.
 #[async_trait]
 pub trait SpanSource: Send + Sync {
     async fn page(
@@ -83,23 +97,64 @@ pub struct Rejected {
     pub reason: String,
 }
 
-/// What one poll did.
+/// What polls did: spans and events stored, and rows passed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PollReport {
     pub stats: IngestStats,
     pub rejected: Vec<Rejected>,
 }
 
-/// Follows one source. Keep it across polls so recently stored spans are not
-/// offered to the store again.
+/// Why a poll stopped: reading the source failed, or the store did.
+#[derive(Debug)]
+pub enum PollError {
+    /// The trace source (ClickHouse) could not be read.
+    Source(StoreError),
+    /// The fact store failed, for a reason other than the data it was given.
+    Store(StoreError),
+}
+
+impl PollError {
+    /// Whether this looks like an outage, likely to pass on its own.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Source(StoreError::Unavailable(_)) | Self::Store(StoreError::Unavailable(_))
+        )
+    }
+}
+
+impl std::fmt::Display for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source(StoreError::Unavailable(m)) => write!(f, "trace source unavailable: {m}"),
+            Self::Source(
+                StoreError::Internal(m) | StoreError::Refused(m) | StoreError::Conflict(m),
+            ) => write!(f, "trace source: {m}"),
+            Self::Source(e) => write!(f, "trace source: {e}"),
+            Self::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PollError {}
+
+/// A row's identity and content: trace id, span id, and the hash of the span
+/// and its events, or why the row could not be read.
+type RowKey = (String, String, String);
+
+/// Follows one source. Keep it across polls so rows it handled are not
+/// handled again.
 pub struct TraceFeed {
     source: String,
     overlap_nanos: i64,
     page_size: u32,
-    /// What the store has and may be read again: (identity, hash of the
-    /// span and its events) to when the span ended. Every version is kept, so
-    /// two conflicting rows in the source are not offered again and again.
-    recent: HashMap<(String, String, String), i64>,
+    /// Every row handled in a saved page, stored or passed, to when its span
+    /// ended, kept while it can be read again. Every version of a span is
+    /// kept, so two conflicting rows in the source are not offered again and
+    /// again.
+    recent: HashMap<RowKey, i64>,
+    /// What polls did that no poll has returned yet.
+    pending: PollReport,
 }
 
 impl TraceFeed {
@@ -111,83 +166,104 @@ impl TraceFeed {
             overlap_nanos: overlap_nanos.max(0),
             page_size: page_size.max(1),
             recent: HashMap::new(),
+            pending: PollReport::default(),
         }
     }
 
-    /// Read everything new from `from` into `into`. `now_unix_nano` bounds
-    /// the watermark.
+    /// Read everything new from `from` into `into`, and return what this
+    /// poll did, with anything earlier polls did but did not return.
+    /// `now_unix_nano` bounds the watermark. After an error, what the poll
+    /// did before it waits for [`Self::take_report`].
     pub async fn poll(
         &mut self,
         from: &dyn SpanSource,
         into: &dyn FactStore,
         now_unix_nano: i64,
-    ) -> Result<PollReport, StoreError> {
-        let mut cp = into.get_checkpoint(&self.source).await?;
-        let since = (cp.watermark_unix_nano - self.overlap_nanos).max(0);
-        let mut report = PollReport::default();
+    ) -> Result<PollReport, PollError> {
+        let mut cp = into
+            .get_checkpoint(&self.source)
+            .await
+            .map_err(PollError::Store)?;
+        // How far reading has got. A watermark ahead of the clock would skip
+        // every span that ends before it, so reading goes from now instead.
+        let mut read_to = cp.watermark_unix_nano.min(now_unix_nano);
+        let since = (read_to - self.overlap_nanos).max(0);
         let mut after: Option<SpanPosition> = None;
         loop {
-            let rows = from.page(since, after.as_ref(), self.page_size).await?;
+            let rows = from
+                .page(since, after.as_ref(), self.page_size)
+                .await
+                .map_err(PollError::Source)?;
             let Some(last) = rows.last() else { break };
             after = Some(last.position.clone());
             let full = rows.len() as u32 >= self.page_size;
             let mut page = IngestStats::default();
-            let mut page_end = cp.watermark_unix_nano;
+            // What this page handled and passed, kept once the page is saved.
+            let mut handled = HashMap::new();
+            let mut rejected = Vec::new();
+            let mut page_end = read_to;
             for row in rows {
                 page_end = page_end.max(row.position.end_unix_nano);
-                let span = match row.span {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        // Reported once, not on every poll that re-reads it.
-                        let key = (
-                            row.position.trace_id.clone(),
-                            row.position.span_id.clone(),
-                            format!("unreadable:{reason}"),
-                        );
-                        if let Entry::Vacant(e) = self.recent.entry(key) {
-                            e.insert(row.position.end_unix_nano);
-                            report.rejected.push(Rejected {
-                                position: row.position,
-                                reason,
-                            });
-                        }
-                        continue;
-                    }
+                let key = match &row.span {
+                    Ok(s) => (s.trace_id.clone(), s.span_id.clone(), hash_with_events(s)),
+                    Err(reason) => (
+                        row.position.trace_id.clone(),
+                        row.position.span_id.clone(),
+                        format!("unreadable:{reason}"),
+                    ),
                 };
-                let key = (
-                    span.trace_id.clone(),
-                    span.span_id.clone(),
-                    hash_with_events(&span),
-                );
-                if self.recent.contains_key(&key) {
+                if self.recent.contains_key(&key) || handled.contains_key(&key) {
                     continue;
                 }
-                match ingest(into, std::slice::from_ref(&span)).await {
-                    Ok(s) => add(&mut page, &s),
-                    // Retried next poll, from the last saved page.
-                    Err(e @ StoreError::Unavailable(_)) => return Err(e),
-                    // A fault in this span: pass it, and do not offer it again.
-                    Err(e) => report.rejected.push(Rejected {
-                        position: row.position,
-                        reason: e.to_string(),
-                    }),
+                let passed = match row.span {
+                    Err(reason) => Some(reason),
+                    Ok(span) => match ingest(into, std::slice::from_ref(&span)).await {
+                        Ok(s) => {
+                            add(&mut page, &s);
+                            add(&mut self.pending.stats, &s);
+                            None
+                        }
+                        Err(e) if e.refuses_the_data() => Some(e.to_string()),
+                        // Not this span's fault: stop, and start again from
+                        // the last saved page.
+                        Err(e) => return Err(PollError::Store(e)),
+                    },
+                };
+                if let Some(reason) = passed {
+                    rejected.push(Rejected {
+                        position: row.position.clone(),
+                        reason,
+                    });
                 }
-                self.recent.insert(key, span.end_unix_nano);
+                handled.insert(key, row.position.end_unix_nano);
             }
-            add(&mut report.stats, &page);
-            cp.watermark_unix_nano = page_end.min(now_unix_nano.max(cp.watermark_unix_nano));
+            read_to = page_end.min(now_unix_nano);
+            cp.watermark_unix_nano = cp.watermark_unix_nano.max(read_to);
             cp.overlap_nanos = self.overlap_nanos;
             cp.spans_seen += page.spans_inserted;
             cp.events_seen += page.events_inserted;
             cp.conflicts_seen += page.spans_quarantined + page.events_quarantined;
-            into.set_checkpoint(&self.source, &cp).await?;
-            let keep_from = (cp.watermark_unix_nano - self.overlap_nanos).max(0);
+            into.set_checkpoint(&self.source, &cp)
+                .await
+                .map_err(PollError::Store)?;
+            // The page is saved: its rows are not handled again, and what it
+            // passed is reported.
+            self.recent.extend(handled);
+            self.pending.rejected.append(&mut rejected);
+            let keep_from = (read_to - self.overlap_nanos).max(0);
             self.recent.retain(|_, end| *end >= keep_from);
             if !full {
                 break;
             }
         }
-        Ok(report)
+        Ok(self.take_report())
+    }
+
+    /// What polls did that no poll has returned: after a poll failed or was
+    /// cancelled (by a timeout, say), the spans and events it stored and the
+    /// rows it passed in pages it saved.
+    pub fn take_report(&mut self) -> PollReport {
+        std::mem::take(&mut self.pending)
     }
 }
 

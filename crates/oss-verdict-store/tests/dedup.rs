@@ -6,13 +6,16 @@
 
 use oss_verdict_store::canon::{EventFact, SpanFact};
 use oss_verdict_store::fact::ingest;
+use oss_verdict_store::otel::page_rows;
 use oss_verdict_store::otlp::{parse_traces, RawEvent, RawSpan};
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
-    FactStore, MemFactStore, PageRow, PgFactStore, SpanPosition, SpanSource, StoreError, TraceFeed,
-    UpsertOutcome,
+    Checkpoint, FactStore, MemFactStore, PageRow, PgFactStore, PollError, SpanPosition, SpanSource,
+    StoreError, TraceFeed, UpsertOutcome,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 fn fixture(name: &str) -> Vec<RawSpan> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -147,7 +150,8 @@ async fn thread_summary_counts_each_call_once(s: &impl FactStore) {
     assert_eq!((none.spans, none.model_calls, none.events.len()), (0, 0, 0));
 }
 
-/// Rows in read order (by when each span ended), as ClickHouse pages them.
+/// Rows in read order, as ClickHouse pages them. Like ClickHouse, it keeps
+/// every row it is given: a redelivery is another row.
 #[derive(Default)]
 struct Rows(std::sync::Mutex<Vec<PageRow>>);
 
@@ -160,10 +164,6 @@ impl Rows {
     }
     fn push(&self, row: PageRow) {
         let mut v = self.0.lock().unwrap();
-        v.retain(|r| {
-            r.position.trace_id != row.position.trace_id
-                || r.position.span_id != row.position.span_id
-        });
         v.push(row);
         v.sort_by(|a, b| a.position.cmp(&b.position));
     }
@@ -190,30 +190,125 @@ impl SpanSource for Rows {
     }
 }
 
-/// A store that refuses one span: as an outage `times` times, or as a fault
-/// for ever.
-struct Refusing<'a, S> {
-    inner: &'a S,
-    span_id: &'static str,
-    outage_times: std::sync::atomic::AtomicI32,
+/// Rows as ClickHouse returns them (`JSONEachRow`), turned into a page by
+/// the reader's own parsing. ClickHouse filters and sorts on the true
+/// position, whatever the reply then says.
+#[derive(Default)]
+struct JsonRows(std::sync::Mutex<Vec<(SpanPosition, serde_json::Value)>>);
+
+impl JsonRows {
+    fn add(&self, s: &RawSpan) {
+        let mut v = self.0.lock().unwrap();
+        v.push((SpanPosition::of(s), clickhouse_row(s)));
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    /// Change the `i`th row of the reply, in read order.
+    fn edit(&self, i: usize, f: impl FnOnce(&mut serde_json::Value)) {
+        f(&mut self.0.lock().unwrap()[i].1);
+    }
 }
 
 #[async_trait::async_trait]
-impl<S: FactStore> FactStore for Refusing<'_, S> {
-    async fn upsert_span(&self, f: &SpanFact) -> Result<UpsertOutcome, StoreError> {
-        if f.span_id == self.span_id {
-            if self
-                .outage_times
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
-                > 0
-            {
-                return Err(StoreError::Unavailable("connection reset".into()));
-            }
-            if self.outage_times.load(std::sync::atomic::Ordering::SeqCst) < -100 {
-                return Err(StoreError::Internal("invalid byte sequence".into()));
-            }
+impl SpanSource for JsonRows {
+    async fn page(
+        &self,
+        since: i64,
+        after: Option<&SpanPosition>,
+        limit: u32,
+    ) -> Result<Vec<PageRow>, StoreError> {
+        // Give a timeout around the poll a chance to fire.
+        tokio::task::yield_now().await;
+        let rows: Vec<serde_json::Value> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.end_unix_nano >= since)
+            .filter(|(p, _)| after.is_none_or(|a| p > a))
+            .take(limit as usize)
+            .map(|(_, row)| row.clone())
+            .collect();
+        page_rows(&rows)
+    }
+}
+
+/// A span as a row of the reader's query.
+fn clickhouse_row(s: &RawSpan) -> serde_json::Value {
+    serde_json::json!({
+        "TraceId": s.trace_id, "SpanId": s.span_id, "ParentSpanId": s.parent_span_id,
+        "SpanName": s.span_name, "ServiceName": s.service_name,
+        "start_nanos": s.start_unix_nano.to_string(), "end_nanos": s.end_unix_nano.to_string(),
+        "ResourceAttributes": {}, "SpanAttributes": s.attributes,
+        "ev_ts": s.events.iter().map(|e| e.time_unix_nano.to_string()).collect::<Vec<_>>(),
+        "ev_name": s.events.iter().map(|e| e.event_name.clone()).collect::<Vec<_>>(),
+        "ev_attrs": s.events.iter().map(|e| e.attributes.clone()).collect::<Vec<_>>(),
+        "row_hash": SpanPosition::of(s).content_hash.to_string(),
+    })
+}
+
+/// How [`Faulty`] fails on a span.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// An outage, once.
+    Outage,
+    /// A store error that is not about the data (no right to write, say),
+    /// once.
+    NotTheData,
+    /// The store refuses the span's data, every time.
+    BadData,
+    /// The store never answers, once.
+    Hang,
+}
+
+/// A store that fails on chosen spans, and on saving the checkpoint.
+struct Faulty<'a, S> {
+    inner: &'a S,
+    spans: std::sync::Mutex<Vec<(String, Fault)>>,
+    checkpoint_failures: AtomicU32,
+}
+
+impl<'a, S> Faulty<'a, S> {
+    fn new(inner: &'a S) -> Self {
+        Self {
+            inner,
+            spans: Default::default(),
+            checkpoint_failures: 0.into(),
         }
-        self.inner.upsert_span(f).await
+    }
+    fn fail(self, span_id: &str, fault: Fault) -> Self {
+        self.spans.lock().unwrap().push((span_id.to_owned(), fault));
+        self
+    }
+    fn fail_checkpoint(self, times: u32) -> Self {
+        self.checkpoint_failures.store(times, Ordering::SeqCst);
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: FactStore> FactStore for Faulty<'_, S> {
+    async fn upsert_span(&self, f: &SpanFact) -> Result<UpsertOutcome, StoreError> {
+        let fault = {
+            let mut v = self.spans.lock().unwrap();
+            v.iter().position(|(id, _)| *id == f.span_id).map(|i| {
+                let fault = v[i].1;
+                if !matches!(fault, Fault::BadData) {
+                    v.remove(i);
+                }
+                fault
+            })
+        };
+        match fault {
+            None => self.inner.upsert_span(f).await,
+            Some(Fault::Outage) => Err(StoreError::Unavailable("connection reset".into())),
+            Some(Fault::NotTheData) => Err(StoreError::Internal(
+                "42501: permission denied for table span_facts".into(),
+            )),
+            Some(Fault::BadData) => Err(StoreError::Refused(
+                "22021: invalid byte sequence for encoding \"UTF8\": 0x00".into(),
+            )),
+            Some(Fault::Hang) => std::future::pending().await,
+        }
     }
     async fn upsert_event(&self, f: &EventFact) -> Result<UpsertOutcome, StoreError> {
         self.inner.upsert_event(f).await
@@ -230,17 +325,17 @@ impl<S: FactStore> FactStore for Refusing<'_, S> {
     async fn event_conflicts(&self) -> Result<Vec<oss_verdict_store::EventConflict>, StoreError> {
         self.inner.event_conflicts().await
     }
-    async fn get_checkpoint(
-        &self,
-        source: &str,
-    ) -> Result<oss_verdict_store::Checkpoint, StoreError> {
+    async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError> {
         self.inner.get_checkpoint(source).await
     }
-    async fn set_checkpoint(
-        &self,
-        source: &str,
-        cp: &oss_verdict_store::Checkpoint,
-    ) -> Result<(), StoreError> {
+    async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError> {
+        let fails = self
+            .checkpoint_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if fails {
+            return Err(StoreError::Unavailable("connection reset".into()));
+        }
         self.inner.set_checkpoint(source, cp).await
     }
     async fn thread_summary(
@@ -258,6 +353,20 @@ impl<S: FactStore> FactStore for Refusing<'_, S> {
 
 /// Far in the future: the clock never bounds the watermark.
 const LATER: i64 = i64::MAX;
+
+/// A fixture's spans in read order, under a trace id of their own (events
+/// too), so one store can take several copies.
+fn in_read_order(name: &str, tag: &str) -> Vec<RawSpan> {
+    let mut spans = fixture(name);
+    for s in &mut spans {
+        s.trace_id = format!("{tag}-{}", s.trace_id);
+        for e in &mut s.events {
+            e.trace_id = s.trace_id.clone();
+        }
+    }
+    spans.sort_by_key(SpanPosition::of);
+    spans
+}
 
 async fn feed_reads_new_and_late_spans(s: &impl FactStore) {
     let source = Rows::default();
@@ -353,19 +462,133 @@ async fn feed_keeps_spans_through_an_outage(s: &impl FactStore) {
     for span in spans {
         source.add(span);
     }
-    let refusing = Refusing {
-        inner: s,
-        span_id: Box::leak(third.into_boxed_str()),
-        outage_times: 1.into(),
-    };
+    let store = Faulty::new(s).fail(&third, Fault::Outage);
     let mut feed = TraceFeed::new("outage", 1_000, 100);
     assert!(matches!(
-        feed.poll(&source, &refusing, LATER).await,
-        Err(StoreError::Unavailable(_))
+        feed.poll(&source, &store, LATER).await,
+        Err(PollError::Store(StoreError::Unavailable(_)))
     ));
     // The next poll offers what was not stored, and nothing is lost.
-    feed.poll(&source, &refusing, LATER).await.unwrap();
+    feed.poll(&source, &store, LATER).await.unwrap();
     assert_eq!(s.span_count().await.unwrap(), 7);
+}
+
+async fn feed_stops_on_a_store_error_not_about_the_data(s: &impl FactStore) {
+    let source = Rows::default();
+    let spans = fixture("thread_happy");
+    let third = spans[2].span_id.clone();
+    for span in spans {
+        source.add(span);
+    }
+    let store = Faulty::new(s).fail(&third, Fault::NotTheData);
+    let mut feed = TraceFeed::new("not-the-data", 1_000, 100);
+    let polled = feed.poll(&source, &store, LATER).await;
+    assert!(
+        matches!(polled, Err(PollError::Store(StoreError::Internal(_)))),
+        "{polled:?}"
+    );
+    assert!(feed.take_report().rejected.is_empty(), "nothing is passed");
+    // The next poll stores the span.
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    assert_eq!(s.span_count().await.unwrap(), 7);
+}
+
+async fn feed_reports_what_it_passed_when_a_poll_fails(s: &impl FactStore) {
+    // Pages of two; the first span's data is refused.
+    let run = |tag: &str| {
+        let spans = in_read_order("thread_happy", tag);
+        let source = Rows::default();
+        for span in spans.clone() {
+            source.add(span);
+        }
+        (spans, source, TraceFeed::new(tag, 1_000, 2))
+    };
+
+    // The store fails after the first page is saved: what that page passed
+    // is reported, and not again.
+    let (spans, source, mut feed) = run("fails-later");
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .fail(&spans[2].span_id, Fault::Outage);
+    assert!(feed.poll(&source, &store, LATER).await.is_err());
+    let r = feed.take_report();
+    assert_eq!((r.rejected.len(), r.stats.spans_inserted), (1, 1));
+    assert_eq!(r.rejected[0].position.span_id, spans[0].span_id);
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.rejected.len(), r.stats.spans_inserted), (0, 5));
+
+    // Saving the first page fails: it is read again, and what it passed is
+    // reported then, once.
+    let (spans, source, mut feed) = run("save-fails");
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .fail_checkpoint(1);
+    assert!(feed.poll(&source, &store, LATER).await.is_err());
+    let failed = feed.take_report();
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!(failed.rejected.len() + r.rejected.len(), 1);
+    assert_eq!(r.rejected[0].position.span_id, spans[0].span_id);
+    assert_eq!(failed.stats.spans_inserted + r.stats.spans_inserted, 6);
+
+    // The poll is cancelled, as by a timeout, while the store hangs.
+    let (spans, source, mut feed) = run("cancelled");
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .fail(&spans[2].span_id, Fault::Hang);
+    let polled = tokio::time::timeout(
+        Duration::from_millis(200),
+        feed.poll(&source, &store, LATER),
+    )
+    .await;
+    assert!(polled.is_err(), "the poll hangs");
+    let r = feed.take_report();
+    assert_eq!((r.rejected.len(), r.stats.spans_inserted), (1, 1));
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.rejected.len(), r.stats.spans_inserted), (0, 5));
+    assert_eq!(s.span_count().await.unwrap(), 18);
+}
+
+async fn feed_saves_its_place_after_every_page(s: &impl FactStore) {
+    let spans = in_read_order("thread_happy", "pages");
+    let source = Rows::default();
+    for span in spans.clone() {
+        source.add(span);
+    }
+    // Pages of two: the fifth span is on the third page.
+    let store = Faulty::new(s).fail(&spans[4].span_id, Fault::Outage);
+    let mut feed = TraceFeed::new("pages", 1_000, 2);
+    assert!(matches!(
+        feed.poll(&source, &store, LATER).await,
+        Err(PollError::Store(StoreError::Unavailable(_)))
+    ));
+    let cp = s.get_checkpoint("pages").await.unwrap();
+    assert_eq!(
+        (cp.watermark_unix_nano, cp.spans_seen),
+        (spans[3].end_unix_nano, 4)
+    );
+    // A restart: a new feed, remembering nothing, carries on from there.
+    let mut restarted = TraceFeed::new("pages", 1_000, 2);
+    restarted.poll(&source, s, LATER).await.unwrap();
+    assert_eq!(s.span_count().await.unwrap(), 7);
+}
+
+async fn feed_reads_both_versions_of_a_span_across_a_page_boundary(s: &impl FactStore) {
+    let spans = in_read_order("thread_happy", "boundary");
+    let source = Rows::default();
+    for span in spans.clone() {
+        source.add(span);
+    }
+    // A conflicting redelivery: the same span, ending at the same time.
+    let mut changed = spans[1].clone();
+    changed
+        .attributes
+        .insert("supabuild.step.id".into(), "changed".into());
+    source.add(changed);
+    // Pages of two end between the two versions, whichever sorts first.
+    let mut feed = TraceFeed::new("boundary", 1_000, 2);
+    let r = feed.poll(&source, s, LATER).await.unwrap();
+    assert_eq!((r.stats.spans_inserted, r.stats.spans_quarantined), (7, 1));
 }
 
 async fn feed_passes_what_cannot_be_stored(s: &impl FactStore) {
@@ -382,16 +605,13 @@ async fn feed_passes_what_cannot_be_stored(s: &impl FactStore) {
             end_unix_nano: after,
             trace_id: "zz".into(),
             span_id: "".into(),
+            content_hash: 0,
         },
         span: Err("span without TraceId or SpanId".into()),
     });
-    let refusing = Refusing {
-        inner: s,
-        span_id: Box::leak(second.into_boxed_str()),
-        outage_times: (-1000).into(),
-    };
+    let store = Faulty::new(s).fail(&second, Fault::BadData);
     let mut feed = TraceFeed::new("faults", 1_000, 3);
-    let r = feed.poll(&source, &refusing, LATER).await.unwrap();
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
     assert_eq!(
         (r.stats.spans_inserted, r.rejected.len()),
         (6, 2),
@@ -399,9 +619,40 @@ async fn feed_passes_what_cannot_be_stored(s: &impl FactStore) {
         r.rejected
     );
     // Reported once: the next poll re-reads both without reporting them again.
-    let r = feed.poll(&source, &refusing, LATER).await.unwrap();
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
     assert_eq!(r, Default::default());
     assert_eq!(s.span_count().await.unwrap(), 6);
+}
+
+async fn feed_stops_at_a_row_whose_end_time_cannot_be_read(s: &impl FactStore) {
+    let source = JsonRows::default();
+    for span in &fixture("thread_happy") {
+        source.add(span);
+    }
+    // The second row in read order comes back with an end time that is not
+    // a number. Pages of two end on it.
+    let mut original = serde_json::Value::Null;
+    source.edit(1, |row| {
+        original = row["end_nanos"].clone();
+        row["end_nanos"] = "2026-11-05 12:00:00.000000000".into();
+    });
+    let mut feed = TraceFeed::new("end-times", 1_000, 2);
+    let polled = tokio::time::timeout(Duration::from_secs(5), feed.poll(&source, s, LATER))
+        .await
+        .expect("the poll ends rather than paging from the start again");
+    assert!(matches!(polled, Err(PollError::Source(_))), "{polled:?}");
+    assert!(feed.take_report().rejected.is_empty(), "nothing is passed");
+    assert_eq!(
+        s.get_checkpoint("end-times")
+            .await
+            .unwrap()
+            .watermark_unix_nano,
+        0
+    );
+    // Once the row reads, every span is stored.
+    source.edit(1, |row| row["end_nanos"] = original);
+    let r = feed.poll(&source, s, LATER).await.unwrap();
+    assert_eq!((r.stats.spans_inserted, r.rejected.len()), (7, 0));
 }
 
 async fn feed_watermark_never_passes_now(s: &impl FactStore) {
@@ -432,6 +683,56 @@ async fn feed_watermark_never_passes_now(s: &impl FactStore) {
     );
 }
 
+async fn feed_reads_from_now_when_the_watermark_is_ahead(s: &impl FactStore) {
+    let now = 2_000_000_000_000_000_000;
+    // Saved ahead of the clock, as a feed that did not bound it could.
+    let ahead = Checkpoint {
+        watermark_unix_nano: now + 86_400_000_000_000,
+        ..Default::default()
+    };
+    s.set_checkpoint("ahead", &ahead).await.unwrap();
+    let source = Rows::default();
+    let mut span = model_call(&fixture("thread_happy"));
+    span.span_id = "just-ended".into();
+    span.end_unix_nano = now - 1_000;
+    source.add(span);
+    let mut feed = TraceFeed::new("ahead", 10_000, 10);
+    let r = feed.poll(&source, s, now).await.unwrap();
+    assert_eq!(r.stats.spans_inserted, 1);
+    assert_eq!(
+        feed.poll(&source, s, now).await.unwrap(),
+        Default::default()
+    );
+}
+
+async fn feed_watermark_only_moves_forward(s: &impl FactStore) {
+    let source = Rows::default();
+    let spans = in_read_order("thread_happy", "forward");
+    let last_end = spans.last().unwrap().end_unix_nano;
+    for span in spans {
+        source.add(span);
+    }
+    // A row that cannot be read ends last: the watermark passes it too.
+    source.push(PageRow {
+        position: SpanPosition {
+            end_unix_nano: last_end + 1_000,
+            trace_id: "unreadable".into(),
+            span_id: "row".into(),
+            content_hash: 0,
+        },
+        span: Err("span without TraceId or SpanId".into()),
+    });
+    let mut feed = TraceFeed::new("forward", 1_000_000, 3);
+    feed.poll(&source, s, LATER).await.unwrap();
+    let cp = s.get_checkpoint("forward").await.unwrap();
+    assert_eq!(cp.watermark_unix_nano, last_end + 1_000);
+    // A clock behind the watermark (set back, or another host's) does not
+    // move it back.
+    feed.poll(&source, s, last_end - 10_000).await.unwrap();
+    let cp = s.get_checkpoint("forward").await.unwrap();
+    assert_eq!(cp.watermark_unix_nano, last_end + 1_000);
+}
+
 async fn retried_call_takes_the_usage_it_reported(s: &impl FactStore) {
     let mut ok = model_call(&fixture("thread_happy"));
     ok.attributes
@@ -456,15 +757,6 @@ async fn retried_call_takes_the_usage_it_reported(s: &impl FactStore) {
             Some(ok.attributes["supabuild.cost.usd"].parse().unwrap())
         )
     );
-}
-
-async fn nul_characters_are_stored_as_replacements(s: &impl FactStore) {
-    let mut span = model_call(&fixture("thread_happy"));
-    span.span_id = "with-nul".into();
-    span.attributes
-        .insert("check.id".into(), "bad\0check".into());
-    let stats = ingest(s, &[span.without_nul()]).await.unwrap();
-    assert_eq!(stats.spans_inserted, 1);
 }
 
 /// A model call on `thread` with these ids and usage.
@@ -595,6 +887,24 @@ async fn models_sort_by_bytes(s: &impl FactStore) {
     );
 }
 
+async fn operation_name_decides_a_model_call(s: &impl FactStore) {
+    // A `chat` span name counts only when the operation name does not say
+    // otherwise.
+    let spans: Vec<RawSpan> = ["execute_tool", "embeddings", "text_completion"]
+        .iter()
+        .enumerate()
+        .map(|(i, op)| {
+            let mut c = call("ops", &format!("op{i}"), None, "x", None);
+            c.span_name = "chat x".into();
+            c.attributes
+                .insert("gen_ai.operation.name".into(), (*op).into());
+            c
+        })
+        .collect();
+    ingest(s, &spans).await.unwrap();
+    assert_eq!(s.thread_summary("ops").await.unwrap().model_calls, 1);
+}
+
 async fn plain_genai_spans_group_by_conversation(s: &impl FactStore) {
     // A model call from any GenAI instrumentation: no supabuild attributes,
     // only the OTel conversation id.
@@ -657,13 +967,66 @@ suite!(
     thread_summary_counts_each_call_once,
     feed_reads_new_and_late_spans,
     feed_keeps_spans_through_an_outage,
+    feed_stops_on_a_store_error_not_about_the_data,
+    feed_reports_what_it_passed_when_a_poll_fails,
+    feed_saves_its_place_after_every_page,
+    feed_reads_both_versions_of_a_span_across_a_page_boundary,
     feed_passes_what_cannot_be_stored,
+    feed_stops_at_a_row_whose_end_time_cannot_be_read,
     feed_watermark_never_passes_now,
+    feed_reads_from_now_when_the_watermark_is_ahead,
+    feed_watermark_only_moves_forward,
     retried_call_takes_the_usage_it_reported,
     thread_summary_adds_each_calls_usage_once,
     only_post_acceptance_corrections_count,
     supabuild_thread_wins_over_conversation,
     models_sort_by_bytes,
-    nul_characters_are_stored_as_replacements,
+    operation_name_decides_a_model_call,
     plain_genai_spans_group_by_conversation
 );
+
+/// On Postgres itself: a span whose data it cannot hold is passed and
+/// reported, while a server that is read-only (as during a failover) stops
+/// the poll, and the spans are stored once it is writable again.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_refusing_data_differs_from_postgres_failing(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    connect_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let writable = PgFactStore::from_pool(
+        pool_opts
+            .clone()
+            .connect_with(connect_opts.clone())
+            .await
+            .unwrap(),
+    );
+    let read_only = PgFactStore::from_pool(
+        pool_opts
+            .connect_with(connect_opts.options([("default_transaction_read_only", "on")]))
+            .await
+            .unwrap(),
+    );
+    let source = Rows::default();
+    let spans = fixture("thread_happy");
+    // NUL, which Postgres cannot store in text; only the readers replace it.
+    let mut nul = model_call(&spans);
+    nul.span_id = "with-nul".into();
+    nul.attributes
+        .insert("check.id".into(), "bad\0check".into());
+    for span in spans.into_iter().chain([nul]) {
+        source.add(span);
+    }
+    let mut feed = TraceFeed::new("postgres", 1_000, 100);
+    let polled = feed.poll(&source, &read_only, LATER).await;
+    assert!(
+        matches!(polled, Err(PollError::Store(StoreError::Unavailable(_)))),
+        "{polled:?}"
+    );
+    assert!(feed.take_report().rejected.is_empty(), "nothing is passed");
+
+    let r = feed.poll(&source, &writable, LATER).await.unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert_eq!(r.rejected[0].position.span_id, "with-nul");
+    assert_eq!(writable.span_count().await.unwrap(), 7);
+}
