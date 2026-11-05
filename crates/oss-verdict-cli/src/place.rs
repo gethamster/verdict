@@ -47,7 +47,7 @@ impl Place {
     }
 
     fn store(url: &str, from: &str) -> Result<Self> {
-        match StoreUrl::parse(&expand_home(url)) {
+        match StoreUrl::parse(&expand_home(url, from)?) {
             Ok(url) => Ok(Self::Local(url)),
             Err(e) => Err(Error::Usage(format!("{from}: {e}"))),
         }
@@ -162,15 +162,23 @@ pub fn default_store_path() -> Result<PathBuf> {
 }
 
 /// `sqlite://~/x` means a path under the home directory, as in a shell: `$HOME`,
-/// else `%USERPROFILE%` on Windows.
-fn expand_home(url: &str) -> String {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("USERPROFILE").ok().filter(|_| cfg!(windows)));
-    match (url.strip_prefix("sqlite://~/"), home) {
-        (Some(rest), Some(home)) if !home.is_empty() => format!("sqlite://{home}/{rest}"),
-        _ => url.to_owned(),
+/// else `%USERPROFILE%` on Windows. Without either, `~` is refused rather
+/// than read as a folder named `~`.
+fn expand_home(url: &str, from: &str) -> Result<String> {
+    let Some(rest) = url.strip_prefix("sqlite://~/") else {
+        return Ok(url.to_owned());
+    };
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    match set("HOME").or_else(|| set("USERPROFILE").filter(|_| cfg!(windows))) {
+        Some(home) => Ok(format!("sqlite://{home}/{rest}")),
+        None => Err(Error::Usage(format!(
+            "{from}: `~` needs $HOME{}; write the path out instead",
+            if cfg!(windows) {
+                " or %USERPROFILE%"
+            } else {
+                ""
+            }
+        ))),
     }
 }
 
@@ -199,9 +207,10 @@ fn in_words(e: &std::io::Error) -> String {
     }
 }
 
-/// Create `dir` and its parents. Folders this creates are private to the user
-/// (mode 0700). On Windows they inherit the access of the folder they are in,
-/// and `%LOCALAPPDATA%` is the user's alone.
+/// Create `dir` and its parents. On Unix, folders this creates are private to
+/// the user (mode 0700). On Windows they inherit the access of the folder
+/// they are in: private under the default `%LOCALAPPDATA%`, not necessarily
+/// elsewhere.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);

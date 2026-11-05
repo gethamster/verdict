@@ -51,14 +51,12 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ## Checks
 
-- A check runs as `sh -c <run>` in the project directory, in a session of its own.
+- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in an absolute directory on PATH, so the files being judged cannot supply it.
 - **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
 - A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
 - Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
-- When a check's shell exits, its process group is killed.
-- On Windows, `sh` is the `sh.exe` from Git for Windows: the one on PATH, else the one installed with the `git` on PATH. Without it, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
-- On Windows, a check runs in a job object with a console of its own instead of a session, and the job is what is killed. Ctrl-C and Ctrl-Break stop the checks and exit 3.
+- When a check's shell exits, its process group is killed. [On Windows](#on-windows) it is a job object.
 - Checks must not write into the files they judge. If they do, the run stops with exit 3 and names what changed: commit lock files and git-ignore build output.
 
 ## The artifact
@@ -66,10 +64,10 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 The verdict judges the project's files, identified by a digest:
 
 - **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
+- Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
-- On Windows, files have no executable bit, so outside git every file's mode in the manifest is `100644`, and a project with executable files gets a different manifest digest than on macOS or Linux.
 
 [How to recompute either digest](verdict-predicate-v1.md#artifact-digest).
 
@@ -91,7 +89,7 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 
 - Nothing is written into the project, and a store inside the judged files is refused.
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
-- In `sqlite://~/…`, `~` is your home directory.
+- In `sqlite://~/…`, `~` is your home directory: `$HOME`, else `%USERPROFILE%` on Windows. Without either, it is refused.
 - `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
 - Errors name what failed and how to fix it, never a password.
@@ -111,3 +109,17 @@ The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architectur
 | 4 | the store or service is unavailable | Retry. |
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted. Unknown and inconclusive states come from evidence posted through the [service's API](server.md).
+
+## On Windows
+
+Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a contract means the same as on macOS and Linux. The differences:
+
+- `sh` is the first `sh.exe` in an absolute directory on PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on PATH. Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
+- A check that waits for keyboard input waits until its timeout.
+- Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
+- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed.
+- Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
+- sh rewrites arguments that look like Unix paths (`/x`) when it starts a Windows program. Set `MSYS_NO_PATHCONV=1` in the check to pass them as written.
+- Files have no executable bit. Outside git every file's mode in the manifest is `100644`, so a project with executable files gets a different digest than on macOS or Linux. Under git, modes come from the index.
+- The default store is in `%LOCALAPPDATA%\oss-verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.
