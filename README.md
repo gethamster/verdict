@@ -10,7 +10,6 @@ Agents say "done" when the tests never ran, when "done" was never pinned down, o
 
 > Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries, native Windows, a pull request check, reading OpenTelemetry traces, and tracking accepted work that later comes back.
 
-<!-- demo -->
 ```text
 $ oss-verdict demo
 Sample project in /tmp/oss-verdict-demo-VWN5mj (deleted afterwards), held in memory.
@@ -51,7 +50,6 @@ Next: repair or reject
 
 Same contract, two artifacts, two verdicts. On your own project: `oss-verdict init`, `oss-verdict freeze` before the work, and `oss-verdict run` after it.
 ```
-<!-- /demo -->
 
 ## Highlights
 
