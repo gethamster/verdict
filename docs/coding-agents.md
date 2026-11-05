@@ -117,7 +117,9 @@ OTEL_RESOURCE_ATTRIBUTES=verdict.thread.id=<thread>,verdict.run.id=<run>
 OSS_VERDICT_TRACE_THREAD=<thread>
 ```
 
-- Use ids of letters, digits, `.`, `-` and `_`: `OTEL_RESOURCE_ATTRIBUTES` can't carry spaces, commas, quotes, semicolons or backslashes.
+- Use ids of letters, digits, `.`, `-` and `_`: `OTEL_RESOURCE_ATTRIBUTES` can't carry spaces, commas, quotes, semicolons or backslashes, and an SDK that can't parse it drops the whole variable.
+- If `OTEL_RESOURCE_ATTRIBUTES` is already set, append to it (`…,verdict.thread.id=<thread>`) rather than replacing it.
+- Checks inherit these variables too. A check that itself exports OpenTelemetry, such as an instrumented eval that calls a model, is then counted on the agent's thread; unset `OTEL_RESOURCE_ATTRIBUTES` in that check's `run` if it shouldn't be.
 - Every span the agent exports then carries the thread and run as resource attributes, which oss-verdict reads like span attributes. The agent's own session id (for example `gen_ai.conversation.id`) stays on its spans, but the thread is now `<thread>`: look the work up with `oss-verdict traces <thread>`, not by the session id.
 - A correction on the thread becomes a boomerang on the latest work accepted on that thread before the correction. This needs the run recorded to the service that reads the traces (`--server`, or that service's Postgres with `--store`). When several deliveries share a thread, a correction attaches to the latest of them; give each delivery its own thread when corrections must land on the right one.
 
