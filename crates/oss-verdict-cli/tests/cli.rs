@@ -227,41 +227,84 @@ async fn the_judged_files_cannot_supply_git() {
     assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
 }
 
-/// `bin/<name>` in `dir`, a program that exits 0 (and on Windows a script
-/// Git for Windows' sh runs), and a PATH that reaches it first: as a relative
-/// entry and as an absolute one inside the project.
-fn planted(dir: &Path, name: &str, rest: &[std::path::PathBuf]) -> std::ffi::OsString {
-    std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let program = dir.join("bin").join(name);
+/// `<folder>/<name>` in `dir`: a program that exits 0 (on Windows, a script
+/// Git for Windows' sh runs).
+fn plant(dir: &Path, folder: &str, name: &str) -> std::path::PathBuf {
+    let folder = dir.join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join(name);
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let mut path = vec!["bin".into(), dir.join("bin")];
-    path.extend_from_slice(rest);
-    std::env::join_paths(path).unwrap()
+    folder
+}
+
+/// A PATH of `first`, then this process's own PATH.
+fn path_first(first: &[std::path::PathBuf]) -> std::ffi::OsString {
+    let own = std::env::var_os("PATH").unwrap();
+    let rest = std::env::split_paths(&own);
+    std::env::join_paths(first.iter().cloned().chain(rest)).unwrap()
+}
+
+/// The limitations on a verdict printed with `--format json`.
+fn limitations(r: &Ran) -> Vec<String> {
+    let record: Value = serde_json::from_str(&r.stdout).unwrap();
+    serde_json::from_value(record["limitations"].clone()).unwrap()
 }
 
 #[tokio::test]
-async fn the_judged_files_cannot_supply_a_checks_commands() {
-    // The check's own `grep`, planted in the project, would turn a reject
-    // into an accept.
+async fn a_checks_commands_from_inside_the_files_are_named() {
+    // A `grep` planted in the project accepts anything. Through a relative
+    // PATH entry, read in the project, it is never run; through an absolute
+    // folder inside the files it is, and the verdict says so.
     let dir = project_dir("planted-grep", "grep -q yes answer.txt");
     std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
-    #[cfg(unix)]
-    let rest = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
-    // Only the sh that does not put its own folders first.
-    #[cfg(windows)]
-    let rest = vec![git_root().join(r"usr\bin")];
+    plant(&dir, "bin", "grep");
+    let judge = |first: std::path::PathBuf| {
+        // On Windows, with the sh that does not put its own folders first.
+        #[cfg(windows)]
+        let path = std::env::join_paths([first, git_root().join(r"usr\bin")]).unwrap();
+        #[cfg(unix)]
+        let path = path_first(&[first]);
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet", "--format", "json"])
+            .arg(&*dir)
+            .current_dir(&*dir)
+            .env("PATH", path);
+        ran(c)
+    };
+    let relative = judge("bin".into()).await;
+    assert_eq!(relative.code, 1, "{}{}", relative.stdout, relative.stderr);
+    assert_eq!(limitations(&relative), Vec::<String>::new());
+    let inside = judge(dir.join("bin")).await;
+    assert_eq!(inside.code, 0, "{}{}", inside.stdout, inside.stderr);
+    let named = limitations(&inside);
+    assert!(named.iter().any(|l| l.ends_with(": bin")), "{named:?}");
+}
+
+#[tokio::test]
+async fn an_activated_venv_is_used_and_named() {
+    // A Python project judged with its .venv activated: the check `init`
+    // writes runs that venv's pytest, and the verdict names its folder.
+    let dir = empty("venv");
+    std::fs::write(dir.join("pyproject.toml"), "").unwrap();
+    let init = cli(&["init"], Some(&dir)).await;
+    assert_eq!(init.code, 0, "{}", init.stderr);
+    let venv_bin = plant(&dir, ".venv/bin", "pytest");
     let mut c = bin();
-    c.args(["run", "--store", "memory", "--quiet"])
+    c.args(["run", "--store", "memory", "--quiet", "--format", "json"])
         .arg(&*dir)
-        .current_dir(&*dir)
-        .env("PATH", planted(&dir, "grep", &rest));
+        .env("PATH", path_first(&[venv_bin]));
     let r = ran(c).await;
-    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let named = limitations(&r);
+    assert!(
+        named.iter().any(|l| l.ends_with(": .venv/bin")),
+        "{named:?}"
+    );
 }
 
 /// A committed project whose `answer.txt` git hashes through the filter
@@ -332,8 +375,8 @@ async fn the_judged_files_cannot_supply_a_global_filters_program() {
         "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n",
     )
     .unwrap();
-    let rest: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
-    let path = planted(&dir, "git-lfs", &rest);
+    // Reachable as a relative entry and as an absolute folder in the files.
+    let path = path_first(&["bin".into(), plant(&dir, "bin", "git-lfs")]);
     std::fs::write(
         dir.join("bin/git-lfs"),
         format!("#!/bin/sh\necho ran > '{}'\ncat\n", sh_path(&mark)),

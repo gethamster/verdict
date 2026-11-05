@@ -1,9 +1,10 @@
 //! Run a check and classify what happened.
 //!
 //! A check is `sh -c <run>` in the project directory, and its result is the
-//! exit status sh reports. sh is found, and the check runs with a PATH of,
-//! only directories outside the files being judged (see [`Tools`]), so they
-//! cannot supply sh or a command the check runs by name.
+//! exit status sh reports. sh is found only in PATH directories outside the
+//! files being judged (see [`Tools`]), so they cannot supply it. The check's
+//! own commands may come from absolute PATH directories inside them (an
+//! activated `.venv`); the verdict then names those directories.
 //!
 //! - exit 0, with the `expect` text in its output when one is set: **pass**;
 //! - exit 0 without the `expect` text, or any other status not listed below:
@@ -159,8 +160,8 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
 }
 
 /// Run `check` in `dir` with `sh` (from [`sh`]), with a PATH of only the
-/// directories outside the files (see [`Tools`]). With `echo`, its output is
-/// copied to stderr as it arrives.
+/// absolute directories on PATH (see [`Tools::check_path`]). With `echo`,
+/// its output is copied to stderr as it arrives.
 pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
@@ -182,7 +183,7 @@ pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Out
             cmd.env("MSYS", kept.join(" "));
         }
     }
-    cmd.env("PATH", Tools::for_files(dir).path());
+    cmd.env("PATH", Tools::for_files(dir).check_path());
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

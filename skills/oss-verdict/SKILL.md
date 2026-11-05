@@ -61,7 +61,7 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 
 - Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
 - `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name, or keep the has-tests check `init` writes.
-- Checks run with a PATH of only directories outside the project, so run a tool installed in the project by its path (`.venv/bin/pytest`, `./node_modules/.bin/jest`).
+- A check's commands may come from PATH directories inside the project (an activated `.venv`, say); the verdict lists those directories as a limitation. Relative PATH entries are dropped.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
 - Commit lock files, and git-ignore build output. If a check creates or changes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
 - Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:

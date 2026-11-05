@@ -53,8 +53,9 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ## Checks
 
-- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in a PATH directory that is absolute and outside the judged files (the git work tree holding the project, else the project directory), and the check runs with a PATH of only those directories. So the files being judged cannot supply `sh` or a command the check runs by name: run a tool from the project by its path (`.venv/bin/pytest`, `./node_modules/.bin/jest`).
-- What is trusted is the machine: the programs in PATH directories outside the files, and your global and system git config.
+- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in a PATH directory that is absolute and outside the judged files (the git work tree holding the project, else the project directory), so the files being judged never supply it.
+- The check's PATH keeps every absolute directory, in order, and drops relative ones, which would be read in the project. So its other commands may come from PATH directories inside the files, such as an activated `.venv` or `node_modules/.bin`; the verdict then lists those directories as a limitation.
+- What is trusted: the programs in PATH directories outside the files, your global and system git config, and the in-project PATH directories the verdict lists.
 - **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
 - A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
@@ -68,7 +69,7 @@ The verdict judges the project's files, identified by a digest:
 
 - **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
 - Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
-- `git` is found like `sh` and runs with the same PATH, so the files being judged cannot supply it or a program it runs, such as a filter driver. A repository whose own config defines a filter driver (`filter.<name>.clean` or `.process`) is refused, since git would hash the files through it; drivers from your global or system git config, such as Git LFS, are used.
+- `git` is found like `sh` and runs with a PATH of only the directories outside the files, so the files being judged never supply it or a program it runs, such as a filter driver. A repository whose own config defines a filter driver (`filter.<name>.clean` or `.process`) is refused, since git would hash the files through it; drivers from your global or system git config, such as Git LFS, are used.
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
