@@ -272,7 +272,8 @@ pub struct NewVerdict {
     pub contract_version: i32,
     pub artifact_digest: String,
     /// The environment the verdict was judged in; only evidence collected
-    /// there was weighed.
+    /// there was weighed. Empty for a verdict a Postgres store issued before
+    /// environments were recorded (migration 0010).
     pub environment_id: String,
     pub evaluator_version: String,
     pub decision: String,

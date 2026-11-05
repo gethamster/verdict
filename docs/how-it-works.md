@@ -54,7 +54,7 @@ The decision looks only at mandatory obligations and never averages:
 - else any mandatory `unknown` or `inconclusive`: `gather_evidence` (the CLI calls it undecided);
 - else: `accept`, with the accepted scope (artifact and environment) recorded.
 
-A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. 
+A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. A verdict that a Postgres store issued before environments were recorded has an empty `environment_id`: it is listed by decision and takes outcomes, but no read by environment finds it. 
 
 ### Verdicts by decision
 
