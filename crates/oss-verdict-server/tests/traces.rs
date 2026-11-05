@@ -32,7 +32,7 @@ async fn with_fixture(name: &str) -> Arc<dyn FactStore> {
 #[tokio::test]
 async fn a_threads_traces_are_summarized() {
     let facts = with_fixture("thread_correction_day3").await;
-    let app = oss_verdict_server::app_with_facts(Arc::new(MemStore::new()), Some(facts));
+    let app = oss_verdict_server::app_with_facts(Arc::new(MemStore::new()), Some(facts), None);
 
     let (code, s) = get(&app, "/v1/traces/threads/thr_correction").await;
     assert_eq!(code, 200, "{s}");

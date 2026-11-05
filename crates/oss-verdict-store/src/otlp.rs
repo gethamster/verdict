@@ -29,6 +29,48 @@ pub struct RawSpan {
     pub events: Vec<RawEvent>,
 }
 
+impl RawSpan {
+    /// The span with every NUL character replaced by U+FFFD. Postgres cannot
+    /// store NUL in text, and OTLP lets it through, so both readers apply
+    /// this and their payload hashes still agree.
+    pub fn without_nul(mut self) -> Self {
+        fn clean(s: &mut String) {
+            if s.contains('\0') {
+                *s = s.replace('\0', "\u{FFFD}");
+            }
+        }
+        fn clean_map(m: &mut BTreeMap<String, String>) {
+            if m.iter().any(|(k, v)| k.contains('\0') || v.contains('\0')) {
+                *m = std::mem::take(m)
+                    .into_iter()
+                    .map(|(mut k, mut v)| {
+                        clean(&mut k);
+                        clean(&mut v);
+                        (k, v)
+                    })
+                    .collect();
+            }
+        }
+        for s in [
+            &mut self.trace_id,
+            &mut self.span_id,
+            &mut self.parent_span_id,
+            &mut self.span_name,
+            &mut self.service_name,
+        ] {
+            clean(s);
+        }
+        clean_map(&mut self.attributes);
+        for e in &mut self.events {
+            for s in [&mut e.trace_id, &mut e.span_id, &mut e.event_name] {
+                clean(s);
+            }
+            clean_map(&mut e.attributes);
+        }
+        self
+    }
+}
+
 /// A span event (or OTLP log record) flattened out of OTLP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawEvent {
@@ -165,17 +207,20 @@ pub fn parse_traces(req: &Value) -> Result<Vec<RawSpan>, ParseError> {
                         })
                     })
                     .collect::<Result<_, ParseError>>()?;
-                spans.push(RawSpan {
-                    parent_span_id: sp["parentSpanId"].as_str().unwrap_or_default().to_owned(),
-                    span_name: sp["name"].as_str().unwrap_or_default().to_owned(),
-                    service_name: service_name.clone(),
-                    start_unix_nano: nano(&sp, "startTimeUnixNano")?,
-                    end_unix_nano: nano(&sp, "endTimeUnixNano")?,
-                    trace_id,
-                    span_id,
-                    attributes: attrs,
-                    events,
-                });
+                spans.push(
+                    RawSpan {
+                        parent_span_id: sp["parentSpanId"].as_str().unwrap_or_default().to_owned(),
+                        span_name: sp["name"].as_str().unwrap_or_default().to_owned(),
+                        service_name: service_name.clone(),
+                        start_unix_nano: nano(&sp, "startTimeUnixNano")?,
+                        end_unix_nano: nano(&sp, "endTimeUnixNano")?,
+                        trace_id,
+                        span_id,
+                        attributes: attrs,
+                        events,
+                    }
+                    .without_nul(),
+                );
             }
         }
     }

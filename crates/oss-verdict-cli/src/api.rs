@@ -78,7 +78,7 @@ impl Api {
         label: &str,
     ) -> Self {
         Self(Transport::Memory {
-            app: oss_verdict_server::app_with_facts(store.clone(), facts),
+            app: oss_verdict_server::app_with_facts(store.clone(), facts, None),
             store,
             label: label.to_owned(),
         })

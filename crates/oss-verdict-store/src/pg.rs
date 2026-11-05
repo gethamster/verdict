@@ -1084,13 +1084,14 @@ impl FactStore for PgFactStore {
         .fetch_one(&self.pool)
         .await
         .map_err(unavailable)?;
-        // One model call per key; the earliest span carries its usage.
+        // One model call per key. Its usage is the earliest attempt that
+        // reported any: a failed first attempt usually reports none.
         let calls = sqlx::query(
             "SELECT count(*) AS calls,
                     coalesce(sum(input_tokens), 0)::BIGINT AS input_tokens,
                     coalesce(sum(output_tokens), 0)::BIGINT AS output_tokens,
                     coalesce(sum(cached_tokens), 0)::BIGINT AS cached_tokens,
-                    coalesce(sum(cost_usd), 0)::DOUBLE PRECISION AS cost_usd
+                    sum(cost_usd)::DOUBLE PRECISION AS cost_usd
              FROM (
                  SELECT DISTINCT ON (coalesce('key:' || idempotency_key,
                                               'span:' || trace_id || ':' || span_id))
@@ -1099,6 +1100,7 @@ impl FactStore for PgFactStore {
                  WHERE thread_id = $1 AND is_model_call
                  ORDER BY coalesce('key:' || idempotency_key,
                                    'span:' || trace_id || ':' || span_id),
+                          (input_tokens IS NULL AND output_tokens IS NULL AND cost_usd IS NULL),
                           start_unix_nano, span_id
              ) AS one_per_call",
         )
@@ -1107,8 +1109,9 @@ impl FactStore for PgFactStore {
         .await
         .map_err(unavailable)?;
         let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM oss_verdict.span_facts
-             WHERE thread_id = $1 AND is_model_call AND model IS NOT NULL ORDER BY model",
+            "SELECT model FROM oss_verdict.span_facts
+             WHERE thread_id = $1 AND is_model_call AND model IS NOT NULL
+             GROUP BY model ORDER BY model COLLATE \"C\"",
         )
         .bind(thread_id)
         .fetch_all(&self.pool)
@@ -1125,14 +1128,16 @@ impl FactStore for PgFactStore {
         .await
         .map_err(unavailable)?
         .into_iter()
-        .map(|r| TraceCheck {
-            contract_id: r.get("contract_id"),
-            check_id: r.get("check_id"),
-            verdict: r.get("verdict"),
-            confidence: r.get("confidence"),
-            start_unix_nano: r.get::<Option<i64>, _>("start_unix_nano").unwrap_or(0),
+        .map(|r| {
+            Ok(TraceCheck {
+                contract_id: r.try_get("contract_id").map_err(decode)?,
+                check_id: r.try_get("check_id").map_err(decode)?,
+                verdict: r.try_get("verdict").map_err(decode)?,
+                confidence: r.try_get("confidence").map_err(decode)?,
+                start_unix_nano: r.try_get("start_unix_nano").map_err(decode)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, StoreError>>()?;
         let mut events = std::collections::BTreeMap::new();
         for r in sqlx::query(
             "SELECT event_name, count(*) AS n FROM oss_verdict.event_facts
@@ -1143,7 +1148,10 @@ impl FactStore for PgFactStore {
         .await
         .map_err(unavailable)?
         {
-            events.insert(r.get::<String, _>("event_name"), r.get::<i64, _>("n"));
+            events.insert(
+                r.try_get::<String, _>("event_name").map_err(decode)?,
+                r.try_get::<i64, _>("n").map_err(decode)?,
+            );
         }
         let corrections: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM oss_verdict.event_facts
@@ -1156,18 +1164,18 @@ impl FactStore for PgFactStore {
         .map_err(unavailable)?;
         Ok(ThreadSummary {
             thread_id: thread_id.to_owned(),
-            spans: totals.get("spans"),
-            model_calls: calls.get("calls"),
-            input_tokens: calls.get("input_tokens"),
-            output_tokens: calls.get("output_tokens"),
-            cached_tokens: calls.get("cached_tokens"),
-            cost_usd: calls.get("cost_usd"),
+            spans: totals.try_get("spans").map_err(decode)?,
+            model_calls: calls.try_get("calls").map_err(decode)?,
+            input_tokens: calls.try_get("input_tokens").map_err(decode)?,
+            output_tokens: calls.try_get("output_tokens").map_err(decode)?,
+            cached_tokens: calls.try_get("cached_tokens").map_err(decode)?,
+            cost_usd: calls.try_get("cost_usd").map_err(decode)?,
             models,
             checks,
             events,
             corrections_after_acceptance: corrections,
-            first_unix_nano: totals.get("first_nano"),
-            last_unix_nano: totals.get("last_nano"),
+            first_unix_nano: totals.try_get("first_nano").map_err(decode)?,
+            last_unix_nano: totals.try_get("last_nano").map_err(decode)?,
         })
     }
 

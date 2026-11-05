@@ -24,7 +24,10 @@ With a Postgres store, the service can follow OpenTelemetry traces from ClickHou
 | `OSS_VERDICT_CLICKHOUSE_URL` | ClickHouse's HTTP endpoint, for example `http://otel:otel@localhost:8123`. Setting it turns traces on |
 | `OSS_VERDICT_CLICKHOUSE_DATABASE` | The database holding `otel_traces`. Default `otel` |
 | `OSS_VERDICT_TRACE_POLL_SECS` | How often to read new spans. Default 10 |
-| `OSS_VERDICT_TRACE_OVERLAP_SECS` | How far back each read starts, so spans that arrive late are still read. Default 600. A span that arrives later than this after its start is missed, so set it above your longest span plus export delay |
+| `OSS_VERDICT_TRACE_OVERLAP_SECS` | How far back each read starts, so spans that reach ClickHouse late are still read. Default 600. Spans are read by when they ended, so this covers export delay only; a span that arrives later than this after it ended is missed |
+| `OSS_VERDICT_TRACE_MAX_SPAN_SECS` | The longest span that is read. Default 86400 (a day) |
+
+At start the service checks that it can read `otel_traces`: a wrong address, password, database or table stops it with the reason, while a ClickHouse that is not up yet is retried.
 
 The local stack in `deploy/local` runs ClickHouse and a Collector on these defaults (`docker compose -f deploy/local/docker-compose.yml up -d clickhouse otel-collector`, then send OTLP to `localhost:4318`).
 
@@ -50,7 +53,7 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first |
 | `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (default 50) and `window_days` (default 7) |
 | `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread (404 when it has none) |
-| `GET` | `/v1/traces/status` | How far trace reading has got, and what it quarantined |
+| `GET` | `/v1/traces/status` | Whether the service reads traces and how that is going (last success, last error, rows passed), how far it has read, and how many spans, events and conflicts it keeps. A service on SQLite answers 404 `traces_not_kept` |
 
 - Every write requires an `Idempotency-Key` header (without one it is a 400): the first write returns 202, a replay returns 200, and a changed body returns 409, as does a replay while the first write is still in progress.
 - Records are insert-only.

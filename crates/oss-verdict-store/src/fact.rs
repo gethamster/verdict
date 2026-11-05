@@ -53,7 +53,7 @@ pub struct EventConflict {
 /// Canonical state built from raw OTel. Implementations must be idempotent:
 /// offering the same fact twice is `DuplicateIdentical`, never a second row.
 #[async_trait]
-pub trait FactStore: Send + Sync + 'static {
+pub trait FactStore: Send + Sync {
     async fn upsert_span(&self, fact: &SpanFact) -> Result<UpsertOutcome, StoreError>;
     async fn upsert_event(&self, fact: &EventFact) -> Result<UpsertOutcome, StoreError>;
 
@@ -71,7 +71,7 @@ pub trait FactStore: Send + Sync + 'static {
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError>;
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError>;
 
-    /// What the traces say about one `supabuild.thread.id`.
+    /// What the traces say about one thread.
     async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
 
     /// Every `supabuild.correction` event marked `post_acceptance` that has a
@@ -88,10 +88,11 @@ pub struct TraceCorrection {
     pub time_unix_nano: i64,
 }
 
-/// What the traces say about one thread: its spans, its model calls (each
-/// counted once, by `supabuild.idempotency_key`, with that call's tokens and
-/// cost), the checks its spans report, and its events.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+/// What the traces say about one thread (`supabuild.thread.id`, else
+/// `gen_ai.conversation.id`): its spans, its model calls (each counted once,
+/// by `supabuild.idempotency_key` when spans carry one, with the usage of the
+/// attempt that reported it), the checks its spans report, and its events.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadSummary {
     pub thread_id: String,
     pub spans: i64,
@@ -99,10 +100,12 @@ pub struct ThreadSummary {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
-    pub cost_usd: f64,
+    /// Total cost, when any call reported one (`supabuild.cost.usd`); no
+    /// OpenTelemetry convention covers cost yet.
+    pub cost_usd: Option<f64>,
     /// Every model the thread called, sorted.
     pub models: Vec<String>,
-    /// `supabuild.check` spans, in time order.
+    /// Spans that carry `check.id` (normally `supabuild.check`), in time order.
     pub checks: Vec<TraceCheck>,
     /// How many of each event, by name.
     pub events: std::collections::BTreeMap<String, i64>,
@@ -114,7 +117,7 @@ pub struct ThreadSummary {
 }
 
 /// A check result reported by a span.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TraceCheck {
     pub contract_id: Option<String>,
     pub check_id: String,
@@ -252,10 +255,7 @@ impl FactStore for MemFactStore {
         let keys: std::collections::HashSet<String> = spans
             .values()
             .filter(|f| f.is_model_call)
-            .map(|f| match &f.idempotency_key {
-                Some(k) => format!("key:{k}"),
-                None => format!("span:{}:{}", f.trace_id, f.span_id),
-            })
+            .map(call_key)
             .collect();
         Ok(keys.len() as i64)
     }
@@ -304,9 +304,12 @@ impl FactStore for MemFactStore {
             last_unix_nano: spans.iter().map(|f| f.end_unix_nano).max(),
             ..Default::default()
         };
-        // One model call per key: the earliest span carries its usage.
+        // One model call per key. Its usage is the earliest attempt that
+        // reported any: a failed first attempt usually reports none.
         let mut calls = std::collections::BTreeSet::new();
-        for f in spans.iter().filter(|f| f.is_model_call) {
+        let mut by_usage: Vec<&SpanFact> = spans.iter().filter(|f| f.is_model_call).collect();
+        by_usage.sort_by_key(|f| !has_usage(f));
+        for f in by_usage {
             if !calls.insert(call_key(f)) {
                 continue;
             }
@@ -314,7 +317,9 @@ impl FactStore for MemFactStore {
             s.input_tokens += f.input_tokens.unwrap_or(0);
             s.output_tokens += f.output_tokens.unwrap_or(0);
             s.cached_tokens += f.cached_tokens.unwrap_or(0);
-            s.cost_usd += f.cost_usd.unwrap_or(0.0);
+            if let Some(c) = f.cost_usd {
+                *s.cost_usd.get_or_insert(0.0) += c;
+            }
         }
         let models: std::collections::BTreeSet<String> = spans
             .iter()
@@ -376,6 +381,11 @@ impl MemFactStore {
         out.sort_by(|a, b| (a.time_unix_nano, &a.event_id).cmp(&(b.time_unix_nano, &b.event_id)));
         out
     }
+}
+
+/// Whether a span reports any usage.
+fn has_usage(f: &SpanFact) -> bool {
+    f.input_tokens.is_some() || f.output_tokens.is_some() || f.cost_usd.is_some()
 }
 
 /// What makes two model-call spans the same call: the idempotency key, else

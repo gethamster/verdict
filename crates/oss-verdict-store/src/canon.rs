@@ -151,16 +151,25 @@ pub struct SpanFact {
     pub end_unix_nano: i64,
 }
 
+/// `gen_ai.operation.name` values that are model calls.
+const MODEL_OPERATIONS: [&str; 3] = ["chat", "text_completion", "generate_content"];
+
 impl SpanFact {
     pub fn from_raw(s: &RawSpan) -> Self {
         let a = &s.attributes;
-        let is_model_call = s.span_name.starts_with(span::CHAT_PREFIX);
+        // GenAI inference operations, by the conventions' operation name, or
+        // a `chat {model}` span name from instrumentations that set no name.
+        let is_model_call = match get(a, gen_ai::OPERATION_NAME).as_deref() {
+            Some(op) => MODEL_OPERATIONS.contains(&op),
+            None => s.span_name.starts_with(span::CHAT_PREFIX),
+        };
         let model = get(a, gen_ai::RESPONSE_MODEL)
             .or_else(|| get(a, gen_ai::REQUEST_MODEL))
             .or_else(|| {
-                s.span_name
-                    .strip_prefix(span::CHAT_PREFIX)
-                    .map(str::to_owned)
+                // `{operation} {model}`, the conventions' span name.
+                let (op, model) = s.span_name.split_once(' ')?;
+                (is_model_call && MODEL_OPERATIONS.contains(&op) && !model.is_empty())
+                    .then(|| model.to_owned())
             });
         let payload = span_body(s);
         SpanFact {

@@ -118,7 +118,7 @@ const DEFAULT_LAST: i64 = 50;
 const DEFAULT_WINDOW_DAYS: i64 = 7;
 
 /// The Boomerang Rate over the latest fully observed accepts.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BoomerangRate {
     pub tenant: String,
     pub last: i64,

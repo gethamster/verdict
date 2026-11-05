@@ -24,6 +24,10 @@ Start here:
 const EXIT_CODES: &str = "\
 Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
 
+const TRACE_EXIT_CODES: &str = "\
+Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
+that keeps no traces), 4 unavailable (retry).";
+
 /// Freeze what "done" means before the work, run the checks that prove it
 /// after, and get a verdict for the exact files.
 #[derive(Parser)]
@@ -109,7 +113,8 @@ enum Command {
         env: Option<String>,
         /// Show the verdict for a commit's files instead of the files in
         /// DIR, reading its contract from that commit. DIR may be a bare
-        /// repository; nothing is checked out
+        /// repository; nothing is checked out. With --contract, FILE is a
+        /// path inside the commit, relative to DIR
         #[arg(
             long,
             value_name = "REV",
@@ -128,12 +133,14 @@ enum Command {
     /// Show what the traces say about a thread
     ///
     /// Spans, model calls with their tokens and cost, the checks the spans
-    /// report, and events such as corrections after acceptance. Traces are
-    /// kept by a Postgres store or a service that reads them from ClickHouse.
-    /// Exits 0 when the thread has traces, 2 when it has none.
+    /// report, and events such as corrections after acceptance. Reads them
+    /// from a service that follows ClickHouse (`--server`), or from the
+    /// Postgres database such a service writes to (`--store postgres://…`).
+    #[command(after_help = TRACE_EXIT_CODES)]
     Traces {
-        /// The `supabuild.thread.id`
-        #[arg(value_name = "THREAD")]
+        /// The thread: its `gen_ai.conversation.id`, or `supabuild.thread.id`
+        /// where spans set it
+        #[arg(value_name = "THREAD", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         thread: String,
         /// How to print the summary
         #[arg(long, value_enum, default_value_t = TraceFormat::Markdown)]
@@ -402,11 +409,13 @@ async fn run(command: Command) -> Result<i32> {
             let (p, artifact) = match &commit {
                 None => (at.project()?, None),
                 Some(rev) => {
+                    // Resolved once, so the contract and the files are the same commit's.
+                    let tree = artifact::commit_tree(&at.dir, rev)?;
                     let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
-                    let text = artifact::file_at_commit(&at.dir, rev, &path)?;
+                    let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
                     let name = format!("{} in {rev}", path.display());
                     let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
-                    (p, Some(artifact::at_commit(&at.dir, rev)?))
+                    (p, Some(artifact::at_tree(&at.dir, &tree)?))
                 }
             };
             let api = at.connect(&p).await?;
@@ -453,7 +462,10 @@ async fn run(command: Command) -> Result<i32> {
             };
             let text = match format {
                 TraceFormat::Json => format!("{summary:#}\n"),
-                TraceFormat::Markdown => render::thread_summary(&summary),
+                TraceFormat::Markdown => render::thread_summary(&oss_verdict_cli::api::parse(
+                    &summary,
+                    "reading the thread's traces",
+                )?),
             };
             emit(text.as_bytes(), "the traces")?;
             Ok(0)
@@ -511,7 +523,10 @@ async fn run(command: Command) -> Result<i32> {
             let text = if json {
                 format!("{r:#}\n")
             } else {
-                render::boomerang_rate(&r)
+                render::boomerang_rate(&oss_verdict_cli::api::parse(
+                    &r,
+                    "reading the Boomerang Rate",
+                )?)
             };
             emit(text.as_bytes(), "the Boomerang Rate")?;
             Ok(0)

@@ -11,6 +11,20 @@ use std::sync::Arc;
 /// The checkpoint the server's ClickHouse feed keeps.
 pub const SOURCE: &str = "clickhouse.otel_traces";
 
+/// How reading traces is going, shared by the reading loop and the routes.
+pub type Feed = Arc<std::sync::Mutex<FeedHealth>>;
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct FeedHealth {
+    /// When a poll last finished, in Unix seconds.
+    pub last_ok_unix: Option<i64>,
+    /// The last poll's error, until a poll succeeds.
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    /// Rows and spans passed because they could never be stored.
+    pub rejected: i64,
+}
+
 fn facts(st: &AppState, rid: &str) -> Result<Arc<dyn FactStore>, ApiError> {
     st.facts.clone().ok_or_else(|| {
         ApiError::new(
@@ -23,8 +37,9 @@ fn facts(st: &AppState, rid: &str) -> Result<Arc<dyn FactStore>, ApiError> {
     })
 }
 
-/// `GET /v1/traces/threads/{thread_id}`: what the traces say about a
-/// `supabuild.thread.id`. A thread with no spans is a 404.
+/// `GET /v1/traces/threads/{thread_id}`: what the traces say about a thread
+/// (`supabuild.thread.id`, else `gen_ai.conversation.id`). A thread with no
+/// spans or events is a 404.
 pub async fn thread(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -43,8 +58,9 @@ pub async fn thread(
     Ok(Json(s))
 }
 
-/// `GET /v1/traces/status`: how far the ClickHouse feed has read, and what it
-/// quarantined.
+/// `GET /v1/traces/status`: whether this service reads traces and how that is
+/// going, how far it has read, and how many spans, events and conflicts it
+/// has kept.
 pub async fn status(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -52,7 +68,10 @@ pub async fn status(
     let f = facts(&st, &rid.0)?;
     let err = |e| ApiError::from_store(e, &rid.0);
     let cp = f.get_checkpoint(SOURCE).await.map_err(err)?;
+    let feed = st.feed.as_ref().map(|f| f.lock().expect("lock").clone());
     Ok(Json(json!({
+        "reading": feed.is_some(),
+        "feed": feed,
         "source": SOURCE,
         "watermark_unix_nano": cp.watermark_unix_nano,
         "overlap_nanos": cp.overlap_nanos,

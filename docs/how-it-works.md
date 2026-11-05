@@ -82,9 +82,12 @@ Trace tools show what happened in a run, and eval tools score an output. oss-ver
 Nothing here needs a particular agent or platform:
 
 - Spans arrive over OTLP through any OTel Collector, using its standard ClickHouse exporter.
-- Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a `chat {model}` span, `gen_ai.request.model` or `gen_ai.response.model`, and `gen_ai.usage.*` tokens.
+- Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content` (or, with no operation name, a `chat {model}` span name), with `gen_ai.request.model` or `gen_ai.response.model` and `gen_ai.usage.*` tokens.
 - The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `supabuild.thread.id`.
-- A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call and those fields stay empty.
+- A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call, cost shows as unknown, and no checks or corrections are listed.
+- A retried call counts once, with the usage of the attempt that reported it (a failed first attempt usually reports none).
+
+Spans are read in the order they ended, so a span that ran for hours is read once it ends. Each read starts the overlap before the last span read, to catch spans that reach ClickHouse late. A row that cannot be read, or a span the store cannot keep, is logged and passed rather than read again forever; a NUL character, which Postgres cannot store, becomes U+FFFD. `GET /v1/traces/status` shows whether the service is reading traces, when it last read them, and its last error.
 
 If you already send GenAI spans to a tracing tool, the Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
 

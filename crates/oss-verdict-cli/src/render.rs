@@ -135,85 +135,71 @@ fn cell(s: &str) -> String {
 }
 
 /// A thread's trace summary (`GET /v1/traces/threads/{thread}`) for people.
-pub fn thread_summary(s: &Value) -> String {
-    let n = |k: &str| s[k].as_i64().unwrap_or(0);
-    let models: Vec<&str> = s["models"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+pub fn thread_summary(s: &oss_verdict_store::ThreadSummary) -> String {
     let mut out = format!(
-        "## Traces: {}\n\n| | |\n|---|---|\n",
-        cell(s["thread_id"].as_str().unwrap_or("?"))
+        "## Traces: {}\n\n| | |\n|---|---|\n| Spans | {} |\n",
+        cell(&s.thread_id),
+        s.spans
     );
-    out += &format!("| Spans | {} |\n", n("spans"));
-    out += &format!(
-        "| Model calls | {}{} |\n",
-        n("model_calls"),
-        if models.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", cell(&models.join(", ")))
-        }
-    );
+    let models = if s.models.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", cell(&s.models.join(", ")))
+    };
+    out += &format!("| Model calls | {}{models} |\n", s.model_calls);
     out += &format!(
         "| Tokens | {} in, {} out, {} cached |\n",
-        n("input_tokens"),
-        n("output_tokens"),
-        n("cached_tokens")
+        s.input_tokens, s.output_tokens, s.cached_tokens
     );
-    out += &format!("| Cost | ${:.4} |\n", s["cost_usd"].as_f64().unwrap_or(0.0));
+    let cost = s
+        .cost_usd
+        .map_or_else(|| "unknown".to_owned(), |c| format!("${c:.4}"));
+    out += &format!("| Cost | {cost} |\n");
     out += &format!(
         "| Corrections after acceptance | {} |\n",
-        n("corrections_after_acceptance")
+        s.corrections_after_acceptance
     );
-    if let Some(checks) = s["checks"].as_array().filter(|c| !c.is_empty()) {
+    if !s.checks.is_empty() {
         out += "\n| Check | Contract | Result | Confidence |\n|---|---|---|---|\n";
-        for c in checks {
-            let text = |k: &str| cell(c[k].as_str().unwrap_or("-"));
+        for c in &s.checks {
+            let text = |v: &Option<String>| cell(v.as_deref().unwrap_or("-"));
             out += &format!(
                 "| {} | {} | {} | {} |\n",
-                text("check_id"),
-                text("contract_id"),
-                text("verdict"),
-                c["confidence"]
-                    .as_f64()
-                    .map(|f| format!("{f}"))
-                    .unwrap_or_else(|| "-".into())
+                cell(&c.check_id),
+                text(&c.contract_id),
+                text(&c.verdict),
+                c.confidence
+                    .map_or_else(|| "-".to_owned(), |f| f.to_string())
             );
         }
     }
-    if let Some(events) = s["events"].as_object().filter(|e| !e.is_empty()) {
+    if !s.events.is_empty() {
         out += "\n| Event | Count |\n|---|---|\n";
-        for (name, count) in events {
-            out += &format!("| {} | {} |\n", cell(name), count);
+        for (name, count) in &s.events {
+            out += &format!("| {} | {count} |\n", cell(name));
         }
     }
     out
 }
 
 /// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.
-pub fn boomerang_rate(r: &Value) -> String {
-    let n = |k: &str| r[k].as_i64().unwrap_or(0);
-    let rate = match r["rate"].as_f64() {
-        Some(f) => format!("{:.1}%", f * 100.0),
-        None => "none yet".into(),
-    };
+pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
+    let rate = r
+        .rate
+        .map_or_else(|| "none yet".to_owned(), |f| format!("{:.1}%", f * 100.0));
     let mut out = format!(
         "## Boomerang Rate: {rate}\n\n| | |\n|---|---|\n\
          | Came back | {} of {} fully observed accepts |\n\
          | Still being observed | {} |\n\
          | Counting | the latest {}, watched for {} days |\n",
-        n("boomerangs"),
-        n("observed"),
-        n("pending"),
-        n("last"),
-        n("window_days"),
+        r.boomerangs, r.observed, r.pending, r.last, r.window_days,
     );
-    if let Some(ids) = r["boomerang_verdict_ids"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-    {
-        let ids: Vec<String> = ids.iter().map(|v| format!("#{v}")).collect();
+    if !r.boomerang_verdict_ids.is_empty() {
+        let ids: Vec<String> = r
+            .boomerang_verdict_ids
+            .iter()
+            .map(|v| format!("#{v}"))
+            .collect();
         out += &format!("| Verdicts that came back | {} |\n", ids.join(", "));
     }
     out

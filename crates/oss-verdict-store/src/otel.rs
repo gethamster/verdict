@@ -3,38 +3,20 @@
 //! only reads ClickHouse; it never writes there. Dedup happens downstream in
 //! the Postgres [`crate::fact::FactStore`], not with read-side `argMax`.
 
+use crate::feed::{PageRow, SpanPosition};
 use crate::otlp::{RawEvent, RawSpan};
 use crate::StoreError;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// One span row with its attributes flattened. Kept for the M1 trait surface.
+/// One span row with its attributes flattened, for [`OtelReader`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanRow {
     pub trace_id: String,
     pub span_id: String,
     pub span_name: String,
     pub attributes: BTreeMap<String, String>,
-}
-
-/// Where a span sits in the order spans are read in. Fields are in that
-/// order, so comparing positions compares read order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SpanPosition {
-    pub start_unix_nano: i64,
-    pub trace_id: String,
-    pub span_id: String,
-}
-
-impl SpanPosition {
-    pub fn of(s: &RawSpan) -> Self {
-        Self {
-            start_unix_nano: s.start_unix_nano,
-            trace_id: s.trace_id.clone(),
-            span_id: s.span_id.clone(),
-        }
-    }
 }
 
 /// Read-only: implementations must never write to ClickHouse.
@@ -53,7 +35,11 @@ pub struct ClickHouseOtelReader {
     user: Option<String>,
     pass: Option<String>,
     database: String,
+    max_span_nanos: i64,
 }
+
+/// How long a span may last and still be read, by default: a day.
+pub const DEFAULT_MAX_SPAN_NANOS: i64 = 86_400 * 1_000_000_000;
 
 /// Times come back as integer nanoseconds (DateTime64 would serialize as a
 /// date string), and resource attributes are read so they can be folded in the
@@ -67,15 +53,46 @@ const SELECT_COLS: &str = "TraceId, SpanId, ParentSpanId, SpanName, ServiceName,
 
 impl ClickHouseOtelReader {
     /// Build a reader from a `CLICKHOUSE_URL`-style string.
+    /// `url` must be `http://` or `https://`. A request that does not connect
+    /// in 10 s or finish in 60 s fails as unavailable.
     pub fn from_url(url: &str, database: &str) -> Result<Self, StoreError> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(StoreError::Internal(
+                "the ClickHouse URL must start with http:// or https://".into(),
+            ));
+        }
         let (base, user, pass) = split_userinfo(url);
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| StoreError::Internal(format!("building the ClickHouse client: {e}")))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             base,
             user,
             pass,
             database: database.to_owned(),
+            max_span_nanos: DEFAULT_MAX_SPAN_NANOS,
         })
+    }
+
+    /// Read spans that lasted up to `nanos` (default a day). Longer spans are
+    /// not read: each page looks back this far from its start bound.
+    pub fn with_max_span(mut self, nanos: i64) -> Self {
+        self.max_span_nanos = nanos.max(0);
+        self
+    }
+
+    /// Check that `otel_traces` can be read: a 4xx (bad credentials, unknown
+    /// database or table) is `Internal`, an outage `Unavailable`.
+    pub async fn probe(&self) -> Result<(), StoreError> {
+        self.query_json_each_row(&format!(
+            "SELECT 1 FROM {}.otel_traces LIMIT 0",
+            self.database
+        ))
+        .await
+        .map(|_| ())
     }
 
     async fn query_json_each_row(&self, sql: &str) -> Result<Vec<Value>, StoreError> {
@@ -106,42 +123,59 @@ impl ClickHouseOtelReader {
         text.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
-                serde_json::from_str(l)
-                    .map_err(|e| StoreError::Internal(format!("clickhouse row: {e}: {l}")))
+                serde_json::from_str(l).map_err(|e| {
+                    StoreError::Internal(format!("clickhouse returned a row that is not JSON: {e}"))
+                })
             })
             .collect()
     }
 
-    /// One page of raw spans (with events) that started at or after
-    /// `since_unix_nano`, in `(start, trace id, span id)` order, after the
-    /// span `after` when given. May include at-least-once duplicates; dedup
-    /// is the [`crate::fact::FactStore`]'s job.
+    /// One page of span rows that ended at or after `since_unix_nano`, in
+    /// `(end, trace id, span id)` order, after the position `after` when
+    /// given. Each row is a span, or why it could not be read, with its
+    /// position either way, so a bad row is reported and passed rather than
+    /// read again forever. May include at-least-once duplicates; dedup is the
+    /// [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_page(
         &self,
         since_unix_nano: i64,
         after: Option<&SpanPosition>,
         limit: u32,
-    ) -> Result<Vec<RawSpan>, StoreError> {
+    ) -> Result<Vec<PageRow>, StoreError> {
         let after = match after {
             None => String::new(),
             Some(a) => format!(
-                " AND (start_nanos, TraceId, SpanId) > ({}, '{}', '{}')",
-                a.start_unix_nano,
+                " AND (end_nanos, TraceId, SpanId) > ({}, '{}', '{}')",
+                a.end_unix_nano,
                 escape(&a.trace_id),
                 escape(&a.span_id)
             ),
         };
+        // The start bound lets ClickHouse skip old parts; a span counts by
+        // when it ended, so one that ran long is still read.
+        let started = since_unix_nano.saturating_sub(self.max_span_nanos).max(0);
         let sql = format!(
             "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE Timestamp >= fromUnixTimestamp64Nano(toInt64({since_unix_nano})){after} \
-             ORDER BY start_nanos, TraceId, SpanId LIMIT {limit}",
+             WHERE Timestamp >= fromUnixTimestamp64Nano(toInt64({started})) \
+             AND end_nanos >= {since_unix_nano}{after} \
+             ORDER BY end_nanos, TraceId, SpanId LIMIT {limit}",
             db = self.database
         );
-        self.query_json_each_row(&sql)
+        Ok(self
+            .query_json_each_row(&sql)
             .await?
             .iter()
-            .map(row_to_raw_span)
-            .collect()
+            .map(|row| {
+                let id = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                let position = SpanPosition {
+                    end_unix_nano: as_i64(&row["end_nanos"], "end_nanos").unwrap_or(0),
+                    trace_id: id("TraceId"),
+                    span_id: id("SpanId"),
+                };
+                let span = row_to_raw_span(row).map_err(|e| e.to_string());
+                PageRow { position, span }
+            })
+            .collect())
     }
 
     /// Raw spans (with events) for one `supabuild.thread.id`. May include
@@ -266,7 +300,8 @@ fn row_to_raw_span(row: &Value) -> Result<RawSpan, StoreError> {
         span_id,
         attributes,
         events,
-    })
+    }
+    .without_nul())
 }
 
 #[cfg(test)]

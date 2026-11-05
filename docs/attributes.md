@@ -1,6 +1,6 @@
 # Attributes
 
-The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-works.md#traces)). Standard OpenTelemetry comes first: GenAI model calls, and `gen_ai.conversation.id` as the thread. The `supabuild.*` and unprefixed names below are oss-verdict's own, all optional, for what OpenTelemetry has no convention for yet. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
+The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-works.md#traces)). Standard OpenTelemetry is enough: GenAI model calls, and `gen_ai.conversation.id` as the thread. The `supabuild.*` and unprefixed names below are oss-verdict's own, all optional, for what OpenTelemetry has no convention for yet. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
 
 ## Thread, run and retry key (any span)
 
@@ -11,11 +11,13 @@ The OTel attributes oss-verdict reads from traces ([how traces are used](how-it-
 | `supabuild.run.id` | string |
 | `supabuild.step.id` | string |
 | `supabuild.agent.role` | string |
-| `supabuild.harness.config_version` | string |
-| `supabuild.shims` | string array (JSON string) |
+| `supabuild.harness.config_version` | string, stored but not used yet |
+| `supabuild.shims` | string array (JSON string), stored but not used yet |
 | `supabuild.idempotency_key` | string, also on every event |
 
-## Model calls (`chat {model}` spans)
+## Model calls
+
+A span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content`, or, with no operation name, a span named `chat {model}`.
 
 GenAI semantic conventions, version pinned in `oss-verdict-schema`:
 
@@ -27,7 +29,7 @@ GenAI semantic conventions, version pinned in `oss-verdict-schema`:
 | `supabuild.cost.usd` | double | optional |
 | `supabuild.cost.source` | `estimate` or `invoice` | optional |
 
-## Checks (`supabuild.check` spans)
+## Checks (any span with `check.id`, normally `supabuild.check`)
 
 | Attribute | Type |
 |---|---|

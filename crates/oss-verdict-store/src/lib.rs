@@ -18,12 +18,12 @@ use serde::{Deserialize, Serialize};
 
 pub use fact::{
     ingest, Checkpoint, EventConflict, FactStore, IngestStats, MemFactStore, SpanConflict,
-    ThreadSummary, TraceCheck, UpsertOutcome,
+    ThreadSummary, TraceCheck, TraceCorrection, UpsertOutcome,
 };
-pub use feed::{SpanSource, TraceFeed};
+pub use feed::{PageRow, PollReport, Rejected, SpanPosition, SpanSource, TraceFeed};
 pub use mem::MemStore;
 pub use open::{redact_url, OpenError, StoreUrl};
-pub use otel::{ClickHouseOtelReader, OtelReader, SpanPosition, SpanRow};
+pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};
 pub use pg::{PgFactStore, PgStore};
 pub use sqlite::SqliteStore;
 

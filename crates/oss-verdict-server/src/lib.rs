@@ -24,16 +24,23 @@ pub struct AppState {
     pub store: Arc<dyn Store>,
     /// Trace facts, where the store keeps them.
     pub facts: Option<Arc<dyn FactStore>>,
+    /// How reading traces is going, when this service reads them.
+    pub feed: Option<traces::Feed>,
 }
 
 /// Build the router over a store that keeps no traces.
 pub fn app(store: Arc<dyn Store>) -> Router {
-    app_with_facts(store, None)
+    app_with_facts(store, None, None)
 }
 
 /// Build the router. Write routes go through the Idempotency-Key layer.
-pub fn app_with_facts(store: Arc<dyn Store>, facts: Option<Arc<dyn FactStore>>) -> Router {
-    let state = AppState { store, facts };
+/// `feed` is set when this service itself reads traces into `facts`.
+pub fn app_with_facts(
+    store: Arc<dyn Store>,
+    facts: Option<Arc<dyn FactStore>>,
+    feed: Option<traces::Feed>,
+) -> Router {
+    let state = AppState { store, facts, feed };
     let writes = Router::new()
         .route("/v1/contracts", post(contracts::freeze))
         .route("/v1/attempts", post(attempts::record))

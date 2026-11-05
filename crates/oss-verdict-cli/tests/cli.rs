@@ -1251,3 +1251,72 @@ async fn outcomes_feed_the_boomerang_rate() {
     let r = cli(&at(&["outcome", "99", "clean"], &store), None).await;
     one_line_fix(&r, 3, &["no verdict 99"], "unknown verdict");
 }
+
+#[tokio::test]
+async fn show_commit_finds_a_projects_contract_in_a_subdirectory() {
+    let repo = temp("subdir");
+    std::fs::remove_dir(repo.join(".oss-verdict")).unwrap();
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(sub.join(".oss-verdict")).unwrap();
+    std::fs::write(sub.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&repo);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    let s = store.as_str();
+    assert_eq!(cli(&["freeze", "--store", s], Some(&sub)).await.code, 0);
+    let ran = cli(
+        &[
+            "run", "--quiet", "--store", s, "--env", "ci", "--format", "json",
+        ],
+        Some(&sub),
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let id = |r: &Ran| serde_json::from_str::<Value>(&r.stdout).unwrap_or_default()["id"].clone();
+    let show = [
+        "show", "--store", s, "--env", "ci", "--format", "json", "--commit", "HEAD",
+    ];
+
+    // From the project's directory in a work tree.
+    let r = cli(&show, Some(&sub)).await;
+    assert_eq!((r.code, id(&r)), (0, id(&ran)), "{}", r.stderr);
+
+    // From a bare repository, naming the contract's path in the commit.
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        bare.path(),
+        &["clone", "-q", "--bare", repo.to_str().unwrap(), "p.git"],
+    );
+    let mut args = show.to_vec();
+    args.extend(["--contract", "sub/.oss-verdict/contract.toml"]);
+    let r = cli(&args, Some(&bare.path().join("p.git"))).await;
+    assert_eq!((r.code, id(&r)), (0, id(&ran)), "{}", r.stderr);
+
+    // A commit without the contract, a path outside the commit, and a
+    // directory that is not a repository are errors that say so.
+    let r = cli(&show, Some(&bare.path().join("p.git"))).await;
+    one_line_fix(&r, 3, &["has no .oss-verdict/contract.toml"], "no contract");
+    let mut args = show.to_vec();
+    args.extend(["--contract", "/etc/passwd"]);
+    one_line_fix(
+        &cli(&args, Some(&sub)).await,
+        3,
+        &["inside the commit"],
+        "absolute",
+    );
+    let plain = tempfile::tempdir().unwrap();
+    let r = cli(&show, Some(plain.path())).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("not a git repository"),
+        "git's own reason: {}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn traces_from_a_store_that_keeps_none_is_an_error() {
+    let r = cli(&["traces", "some-thread", "--store", "memory"], None).await;
+    one_line_fix(&r, 3, &["traces_not_kept"], "memory store");
+    assert!(r.stdout.is_empty());
+}
