@@ -97,10 +97,12 @@ impl ClickHouseOtelReader {
             self.database
         );
         self.query(&sql).await.map(|_| ()).map_err(|f| ProbeError {
-            status: match f {
-                Failure::Status(status, _) => Some(status),
-                _ => None,
+            status: match &f {
+                Failure::NoAnswer(_) | Failure::BrokenOff(_) => None,
+                Failure::Status { status, .. } => Some(*status),
+                Failure::Exception { .. } | Failure::NotJson(_) => Some(200),
             },
+            code: f.code(),
             message: f.to_string(),
         })
     }
@@ -120,12 +122,22 @@ impl ClickHouseOtelReader {
             .await
             .map_err(|e| Failure::NoAnswer(with_causes(&e)))?;
         let status = resp.status().as_u16();
+        let header_code = resp
+            .headers()
+            .get("x-clickhouse-exception-code")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok());
         let text = resp
             .text()
             .await
             .map_err(|e| Failure::BrokenOff(with_causes(&e)))?;
         if !(200..300).contains(&status) {
-            return Err(Failure::Status(status, first_line(&text)));
+            let reason = first_line(&text);
+            return Err(Failure::Status {
+                status,
+                code: header_code.or_else(|| exception_code(&reason)),
+                reason,
+            });
         }
         json_each_row(&text)
     }
@@ -208,17 +220,48 @@ pub struct ProbeError {
     /// The HTTP status ClickHouse (or a proxy in front of it) answered with,
     /// when it answered.
     pub status: Option<u16>,
+    /// ClickHouse's exception code, when it gave one.
+    pub code: Option<u32>,
     /// The connection error with its causes, or the status and the first
     /// line of the reply.
     pub message: String,
 }
 
-impl ProbeError {
+/// What a failed probe points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeCause {
+    /// No answer: a wrong host or port, or ClickHouse is not up yet.
+    Unreachable,
     /// ClickHouse refused the user (HTTP 401 or 403): wrong credentials, or
-    /// no right to read the table. Unlike a missing table or an unreachable
-    /// host, waiting will not fix it.
+    /// no right to read the table. Unlike the others, waiting will not fix
+    /// it.
+    AccessRefused,
+    /// No such database (code 81).
+    NoDatabase,
+    /// No `otel_traces` table (code 60): the Collector creates it when it
+    /// first writes.
+    NoTable,
+    /// `otel_traces` lacks a column the reader selects (code 47).
+    ColumnsDiffer,
+    /// Anything else.
+    Other,
+}
+
+impl ProbeError {
+    pub fn cause(&self) -> ProbeCause {
+        match (self.status, self.code) {
+            (None, _) => ProbeCause::Unreachable,
+            (Some(401 | 403), _) => ProbeCause::AccessRefused,
+            (_, Some(81)) => ProbeCause::NoDatabase,
+            (_, Some(60)) => ProbeCause::NoTable,
+            (_, Some(47)) => ProbeCause::ColumnsDiffer,
+            _ => ProbeCause::Other,
+        }
+    }
+
+    /// See [`ProbeCause::AccessRefused`].
     pub fn access_refused(&self) -> bool {
-        matches!(self.status, Some(401 | 403))
+        self.cause() == ProbeCause::AccessRefused
     }
 }
 
@@ -235,35 +278,62 @@ enum Failure {
     NoAnswer(String),
     /// The reply broke off before it was complete.
     BrokenOff(String),
-    /// An answer that is not a success: the status, and the first line.
-    Status(u16, String),
+    /// An answer that is not a success: its status, ClickHouse's exception
+    /// code when it gave one, and the first line of the reply.
+    Status {
+        status: u16,
+        code: Option<u32>,
+        reason: String,
+    },
     /// A success that ClickHouse ended with an exception part way through.
-    Exception(String),
+    Exception { code: Option<u32>, text: String },
     /// A row that is not JSON.
     NotJson(String),
 }
+
+/// ClickHouse exception codes that a retry may get past: timeouts (159,
+/// 209), too many queries (202), network errors (210), memory limits (241,
+/// 242), too many parts (252), all connection tries failed (279), a
+/// cancelled query (394) and a Keeper error (999).
+const PASSING_CODES: [u32; 10] = [159, 202, 209, 210, 241, 242, 252, 279, 394, 999];
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoAnswer(m) => write!(f, "ClickHouse did not answer: {m}"),
             Self::BrokenOff(m) => write!(f, "ClickHouse's reply broke off: {m}"),
-            Self::Status(status, m) => write!(f, "ClickHouse answered HTTP {status}: {m}"),
-            Self::Exception(m) => write!(f, "ClickHouse failed part way through its reply: {m}"),
+            Self::Status { status, reason, .. } => {
+                write!(f, "ClickHouse answered HTTP {status}: {reason}")
+            }
+            Self::Exception { text, .. } => {
+                write!(f, "ClickHouse failed part way through its reply: {text}")
+            }
             Self::NotJson(m) => write!(f, "ClickHouse returned a row that is not JSON: {m}"),
         }
     }
 }
 
 impl Failure {
-    /// An outage worth retrying is `Unavailable`: no answer, a timeout
-    /// (408), a rate limit (429), a server or proxy error (5xx), or a query
-    /// that failed after it started. Anything else is `Internal`.
+    fn code(&self) -> Option<u32> {
+        match self {
+            Self::Status { code, .. } | Self::Exception { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    /// An outage a retry may get past is `Unavailable`: no answer, or an
+    /// exception whose code is one of [`PASSING_CODES`], or, without a code,
+    /// a timeout or busy answer (408, 429, 502, 503, 504). Anything else,
+    /// such as a missing table, a refused user or a query ClickHouse cannot
+    /// run, is `Internal`: retrying will meet it again.
     fn into_store_error(self) -> StoreError {
-        let outage = match &self {
-            Self::NoAnswer(_) | Self::BrokenOff(_) | Self::Exception(_) => true,
-            Self::Status(status, _) => matches!(status, 408 | 429 | 500..=599),
-            Self::NotJson(_) => false,
+        let outage = match (&self, self.code()) {
+            (Self::NoAnswer(_) | Self::BrokenOff(_), _) => true,
+            (_, Some(code)) => PASSING_CODES.contains(&code),
+            (Self::Status { status, .. }, None) => {
+                matches!(status, 408 | 429 | 502 | 503 | 504)
+            }
+            _ => false,
         };
         if outage {
             StoreError::Unavailable(self.to_string())
@@ -271,6 +341,15 @@ impl Failure {
             StoreError::Internal(self.to_string())
         }
     }
+}
+
+/// The code in a ClickHouse exception's text: `Code: 159. DB::Exception: ...`.
+fn exception_code(text: &str) -> Option<u32> {
+    let rest = &text[text.find("Code: ")? + "Code: ".len()..];
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
 }
 
 /// An error with its causes, `error: cause: cause`, so a refused connection
@@ -339,15 +418,22 @@ fn json_each_row(text: &str) -> Result<Vec<Value>, Failure> {
             Err(e) => {
                 return Err(lines()
                     .find_map(exception)
-                    .map_or_else(|| Failure::NotJson(e.to_string()), Failure::Exception))
+                    .map_or_else(|| Failure::NotJson(e.to_string()), cut_short))
             }
         };
         if let Some(e) = exception_row(&row) {
-            return Err(Failure::Exception(e));
+            return Err(cut_short(e));
         }
         rows.push(row);
     }
     Ok(rows)
+}
+
+fn cut_short(text: String) -> Failure {
+    Failure::Exception {
+        code: exception_code(&text),
+        text,
+    }
 }
 
 /// A page of rows as ClickHouse returns them (`JSONEachRow`, with the
@@ -358,11 +444,14 @@ fn json_each_row(text: &str) -> Result<Vec<Value>, Failure> {
 pub fn page_rows(rows: &[Value]) -> Result<Vec<PageRow>, StoreError> {
     rows.iter()
         .map(|row| {
-            let id = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+            let id = |k: &str| match row.get(k) {
+                Some(Value::String(s)) => Ok(s.clone()),
+                other => Err(bad(format_args!("{k} is not a string: {other:?}"))),
+            };
             let position = SpanPosition {
                 end_unix_nano: as_i64(&row["end_nanos"], "end_nanos")?,
-                trace_id: id("TraceId"),
-                span_id: id("SpanId"),
+                trace_id: id("TraceId")?,
+                span_id: id("SpanId")?,
                 content_hash: as_u64(&row["row_hash"], "row_hash")?,
             };
             let span = row_to_raw_span(row).map_err(|e| e.to_string());
@@ -541,22 +630,118 @@ mod tests {
             "{row}\n{{\"exception\": \"Code: 159. DB::Exception: Timeout exceeded. (TIMEOUT_EXCEEDED)\"}}\n"
         );
         match json_each_row(&ended) {
-            Err(Failure::Exception(e)) => assert!(e.starts_with("Code: 159."), "{e}"),
+            Err(Failure::Exception { code, text }) => {
+                assert_eq!(code, Some(159));
+                assert!(text.starts_with("Code: 159."), "{text}");
+            }
             other => panic!("{other:?}"),
         }
         // Cut off part way through a row, with the exception in plain text.
         let cut = format!("{row}\n{{\"TraceId\":\"t2\nCode: 241. DB::Exception: Memory limit\n");
-        assert!(matches!(json_each_row(&cut), Err(Failure::Exception(_))));
+        assert!(matches!(
+            json_each_row(&cut),
+            Err(Failure::Exception {
+                code: Some(241),
+                ..
+            })
+        ));
         assert_eq!(json_each_row(&format!("{row}\n{row}\n")).unwrap().len(), 2);
-        // A failure is an outage only when retrying may get past it.
+    }
+
+    #[test]
+    fn only_failures_a_retry_may_get_past_are_outages() {
+        let outage = |f: Failure| matches!(f.into_store_error(), StoreError::Unavailable(_));
+        let status = |status, code| Failure::Status {
+            status,
+            code,
+            reason: String::new(),
+        };
+        let exception = |text: &str| cut_short(text.into());
+        // By ClickHouse's exception code, whatever the status.
+        for code in PASSING_CODES {
+            assert!(outage(status(500, Some(code))), "{code}");
+        }
+        for code in [47, 60, 62, 81, 192, 497, 516] {
+            assert!(!outage(status(500, Some(code))), "{code}");
+            assert!(!outage(status(404, Some(code))), "{code}");
+        }
+        assert!(outage(exception(
+            "Code: 159. DB::Exception: Timeout exceeded"
+        )));
+        assert!(!outage(exception("Code: 395. DB::Exception: throwIf")));
+        assert!(!outage(exception("DB::Exception without a code")));
+        // Without a code, by the status: a proxy's busy or timed-out answer.
+        for s in [408, 429, 502, 503, 504] {
+            assert!(outage(status(s, None)), "{s}");
+        }
+        for s in [300, 400, 401, 403, 404, 413, 500, 501] {
+            assert!(!outage(status(s, None)), "{s}");
+        }
+        assert!(outage(Failure::NoAnswer("connection refused".into())));
+        assert!(outage(Failure::BrokenOff("connection reset".into())));
+        assert!(!outage(Failure::NotJson("expected value".into())));
+    }
+
+    #[test]
+    fn a_probe_names_what_it_points_to() {
+        let cause = |status, code| {
+            ProbeError {
+                status,
+                code,
+                message: String::new(),
+            }
+            .cause()
+        };
+        assert_eq!(cause(None, None), ProbeCause::Unreachable);
+        assert_eq!(cause(Some(401), None), ProbeCause::AccessRefused);
+        assert_eq!(cause(Some(403), Some(516)), ProbeCause::AccessRefused);
+        assert_eq!(cause(Some(404), Some(81)), ProbeCause::NoDatabase);
+        assert_eq!(cause(Some(404), Some(60)), ProbeCause::NoTable);
+        assert_eq!(cause(Some(404), Some(47)), ProbeCause::ColumnsDiffer);
+        assert_eq!(cause(Some(404), None), ProbeCause::Other);
+        assert_eq!(cause(Some(500), Some(241)), ProbeCause::Other);
+    }
+
+    /// A server on a free port that answers every request with `reply`.
+    fn answering(reply: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 65536]);
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn the_exception_code_header_decides_an_outage() {
+        let read = |reply: &'static str| async move {
+            ClickHouseOtelReader::from_url(&answering(reply), "otel")
+                .unwrap()
+                .raw_spans_page(0, None, 10)
+                .await
+        };
+        let unknown_table = "HTTP/1.1 500 Internal Server Error\r\n\
+            X-ClickHouse-Exception-Code: 60\r\ncontent-length: 21\r\nconnection: close\r\n\r\n\
+            Unknown table, say so";
         assert!(matches!(
-            Failure::Status(408, String::new()).into_store_error(),
-            StoreError::Unavailable(_)
+            read(unknown_table).await,
+            Err(StoreError::Internal(_))
         ));
+        let memory = "HTTP/1.1 500 Internal Server Error\r\n\
+            X-ClickHouse-Exception-Code: 241\r\ncontent-length: 13\r\nconnection: close\r\n\r\n\
+            Memory limit.";
         assert!(matches!(
-            Failure::Status(404, String::new()).into_store_error(),
-            StoreError::Internal(_)
+            read(memory).await,
+            Err(StoreError::Unavailable(_))
         ));
+        let busy = "HTTP/1.1 503 Service Unavailable\r\n\
+            content-length: 4\r\nconnection: close\r\n\r\nbusy";
+        assert!(matches!(read(busy).await, Err(StoreError::Unavailable(_))));
     }
 
     #[test]
@@ -570,9 +755,16 @@ mod tests {
                 .end_unix_nano,
             2
         );
-        let mut bad = row;
+        let mut bad = row.clone();
         bad["end_nanos"] = "2026-11-05 12:00:00.000000000".into();
         assert!(page_rows(&[bad]).is_err());
+        for id in ["TraceId", "SpanId"] {
+            let mut bad = row.clone();
+            bad[id] = serde_json::json!(7);
+            assert!(page_rows(&[bad.clone()]).is_err(), "{id} not a string");
+            bad.as_object_mut().unwrap().remove(id);
+            assert!(page_rows(&[bad]).is_err(), "{id} missing");
+        }
     }
 
     #[test]

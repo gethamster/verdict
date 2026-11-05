@@ -33,6 +33,16 @@ fn decode(e: sqlx::Error) -> StoreError {
     StoreError::Internal(e.to_string())
 }
 
+/// Classify a failed read by SQLSTATE, as [`write_err`] does: a connection,
+/// resource or contention error is `Unavailable`, while a missing table or
+/// privilege is `Internal`, since retrying meets it again.
+fn read_err(e: sqlx::Error) -> StoreError {
+    match write_err(e) {
+        StoreError::Conflict(m) | StoreError::Refused(m) => StoreError::Internal(m),
+        other => other,
+    }
+}
+
 /// Classify a failed write by SQLSTATE:
 /// - an integrity violation (class 23) is the caller's `Conflict`;
 /// - a value Postgres cannot hold (class 22, data exception) or a row over
@@ -926,7 +936,7 @@ impl FactStore for PgFactStore {
         .bind(&f.span_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .try_get("payload_hash")
         .map_err(decode)?;
         if existing == f.payload_hash {
@@ -991,7 +1001,7 @@ impl FactStore for PgFactStore {
                 .bind(&f.event_id)
                 .fetch_one(&self.pool)
                 .await
-                .map_err(unavailable)?
+                .map_err(read_err)?
                 .try_get("payload_hash")
                 .map_err(decode)?;
         if existing == f.payload_hash {
@@ -1087,7 +1097,7 @@ impl FactStore for PgFactStore {
         .bind(source)
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         let Some(r) = row else {
             return Ok(Checkpoint::default());
         };

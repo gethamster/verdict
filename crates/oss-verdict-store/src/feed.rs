@@ -11,10 +11,11 @@
 //!   already ahead of the clock (saved by an earlier version, or before the
 //!   clock was set back) is read from the current time, so a span from a
 //!   clock that runs ahead cannot hide the spans after it.
-//! - A row that cannot be read, or a span whose data the store refuses
-//!   ([`StoreError::refuses_the_data`]), is reported in
-//!   [`PollReport::rejected`] and passed. Any other error stops the poll, and
-//!   the next one starts again from the last saved page.
+//! - A row that cannot be read is reported in [`PollReport::rejected`] and
+//!   passed. So is a span, or one of its events, whose data the store
+//!   refuses ([`StoreError::refuses_the_data`]): each fact is stored or
+//!   passed on its own. Any other error stops the poll, and the next one
+//!   starts again from the last saved page.
 //! - A page's rows count as handled, and what it passed is reported, only
 //!   once its watermark is saved, so a poll that stops part way loses
 //!   nothing. What polls did is kept until it is returned: by the next poll
@@ -22,7 +23,7 @@
 //!   was cancelled.
 
 use crate::canon::{EventFact, SpanFact};
-use crate::fact::{ingest, FactStore, IngestStats};
+use crate::fact::{FactStore, IngestStats};
 use crate::otel::ClickHouseOtelReader;
 use crate::otlp::RawSpan;
 use crate::StoreError;
@@ -90,11 +91,22 @@ impl SpanSource for ClickHouseOtelReader {
     }
 }
 
-/// A row or span that was passed rather than stored, and why.
+/// What was not stored, and why: a row that cannot be read, a span, or one
+/// of a span's events. The span's other facts are stored all the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub position: SpanPosition,
+    /// The event, when it was one of the span's events.
+    pub event: Option<RejectedEvent>,
     pub reason: String,
+}
+
+/// An event that was not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedEvent {
+    pub name: String,
+    /// Its stable id ([`crate::canon::stable_event_id`]).
+    pub id: String,
 }
 
 /// What polls did: spans and events stored, and rows passed.
@@ -155,6 +167,8 @@ pub struct TraceFeed {
     recent: HashMap<RowKey, i64>,
     /// What polls did that no poll has returned yet.
     pending: PollReport,
+    /// Pages saved since this feed was made.
+    pages_saved: u64,
 }
 
 impl TraceFeed {
@@ -167,7 +181,14 @@ impl TraceFeed {
             page_size: page_size.max(1),
             recent: HashMap::new(),
             pending: PollReport::default(),
+            pages_saved: 0,
         }
+    }
+
+    /// How many pages this feed has saved its place after: it moves while
+    /// a long read makes progress, even before the poll finishes.
+    pub fn pages_saved(&self) -> u64 {
+        self.pages_saved
     }
 
     /// Read everything new from `from` into `into`, and return what this
@@ -215,25 +236,27 @@ impl TraceFeed {
                 if self.recent.contains_key(&key) || handled.contains_key(&key) {
                     continue;
                 }
-                let passed = match row.span {
-                    Err(reason) => Some(reason),
-                    Ok(span) => match ingest(into, std::slice::from_ref(&span)).await {
-                        Ok(s) => {
-                            add(&mut page, &s);
-                            add(&mut self.pending.stats, &s);
-                            None
-                        }
-                        Err(e) if e.refuses_the_data() => Some(e.to_string()),
-                        // Not this span's fault: stop, and start again from
-                        // the last saved page.
-                        Err(e) => return Err(PollError::Store(e)),
-                    },
-                };
-                if let Some(reason) = passed {
-                    rejected.push(Rejected {
+                match row.span {
+                    Err(reason) => rejected.push(Rejected {
                         position: row.position.clone(),
+                        event: None,
                         reason,
-                    });
+                    }),
+                    Ok(span) => {
+                        let mut stats = IngestStats::default();
+                        let stored = store_facts(into, &span, &mut stats).await;
+                        add(&mut page, &stats);
+                        add(&mut self.pending.stats, &stats);
+                        // Not the data's fault: stop, and start again from
+                        // the last saved page.
+                        for (event, reason) in stored.map_err(PollError::Store)? {
+                            rejected.push(Rejected {
+                                position: row.position.clone(),
+                                event,
+                                reason,
+                            });
+                        }
+                    }
                 }
                 handled.insert(key, row.position.end_unix_nano);
             }
@@ -246,6 +269,7 @@ impl TraceFeed {
             into.set_checkpoint(&self.source, &cp)
                 .await
                 .map_err(PollError::Store)?;
+            self.pages_saved += 1;
             // The page is saved: its rows are not handled again, and what it
             // passed is reported.
             self.recent.extend(handled);
@@ -265,6 +289,39 @@ impl TraceFeed {
     pub fn take_report(&mut self) -> PollReport {
         std::mem::take(&mut self.pending)
     }
+}
+
+/// Offer a span and then each of its events to the store, one fact at a
+/// time, counting each in `stats`. A fact whose data the store refuses is
+/// passed, and the rest are still offered: returns what was passed (the
+/// event, or `None` for the span) and why. Any other error stops at once.
+async fn store_facts(
+    into: &dyn FactStore,
+    span: &RawSpan,
+    stats: &mut IngestStats,
+) -> Result<Vec<(Option<RejectedEvent>, String)>, StoreError> {
+    let mut passed = Vec::new();
+    let fact = SpanFact::from_raw(span);
+    match into.upsert_span(&fact).await {
+        Ok(o) => stats.record_span(o),
+        Err(e) if e.refuses_the_data() => passed.push((None, e.to_string())),
+        Err(e) => return Err(e),
+    }
+    for e in &span.events {
+        let event = EventFact::from_raw(e, fact.thread_id.clone());
+        match into.upsert_event(&event).await {
+            Ok(o) => stats.record_event(o),
+            Err(err) if err.refuses_the_data() => passed.push((
+                Some(RejectedEvent {
+                    name: e.event_name.clone(),
+                    id: event.event_id,
+                }),
+                err.to_string(),
+            )),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(passed)
 }
 
 /// The span's payload hash with its events', so a redelivery that changes

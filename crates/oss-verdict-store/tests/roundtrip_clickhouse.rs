@@ -12,7 +12,7 @@ use oss_verdict_store::canon::span_payload_hash;
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otlp::RawSpan;
 use oss_verdict_store::{
-    Checkpoint, ClickHouseOtelReader, FactStore, MemFactStore, SpanPosition, TraceFeed,
+    Checkpoint, ClickHouseOtelReader, FactStore, MemFactStore, ProbeCause, SpanPosition, TraceFeed,
     UpsertOutcome,
 };
 use serde_json::Value;
@@ -389,7 +389,7 @@ async fn pages_come_back_in_order_and_the_feed_reads_them() {
 async fn both_versions_of_a_span_are_read_across_a_page_boundary() {
     let Some(env) = env() else { return };
     let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
-    let (body, _, thread) = happy_now("bd");
+    let (body, trace_id, thread) = happy_now("bd");
     // The chat span again, ending at the same time, with another cost.
     let mut conflicting = body.clone();
     for s in spans_mut(&mut conflicting) {
@@ -404,16 +404,116 @@ async fn both_versions_of_a_span_are_read_across_a_page_boundary() {
     // Pages of one: every page ends between the two versions.
     let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
     let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    assert_eq!(facts.thread_summary(&thread).await.unwrap().spans, 7);
+    // Only this test's conflicts: the feed reads every row from `first` on.
+    let ours = facts
+        .span_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.trace_id == trace_id)
+        .count();
+    assert_eq!(ours, 1);
+}
+
+/// Read every row from `first` on with pages of one, into a fresh store.
+async fn read_pages_of_one(reader: &ClickHouseOtelReader, first: i64) -> MemFactStore {
     let facts = MemFactStore::new();
     let from = Checkpoint {
         watermark_unix_nano: first,
         ..Default::default()
     };
-    facts.set_checkpoint("boundary", &from).await.unwrap();
-    let mut feed = TraceFeed::new("boundary", 0, 1);
-    feed.poll(&reader, &facts, i64::MAX).await.unwrap();
+    facts.set_checkpoint("pages-of-one", &from).await.unwrap();
+    let mut feed = TraceFeed::new("pages-of-one", 0, 1);
+    feed.poll(reader, &facts, i64::MAX).await.unwrap();
+    facts
+}
+
+#[tokio::test]
+async fn a_version_that_differs_only_in_an_event_is_read_across_a_page_boundary() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, _, thread) = happy_now("a1");
+    let mut changed = body.clone();
+    let mut done = false;
+    for s in spans_mut(&mut changed) {
+        if let Some(e) = s["events"].as_array_mut().and_then(|a| a.first_mut()) {
+            e["attributes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"key": "extra", "value": {"stringValue": "x"}}));
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the fixture has an event");
+    post_traces(&env.otlp, &body).await;
+    post_traces(&env.otlp, &changed).await;
+    assert_eq!(poll_spans(&reader, &thread, 14).await.len(), 14);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    // Only this test's event: the feed reads every row from `first` on.
+    let event = oss_verdict_store::otlp::parse_traces(&changed)
+        .unwrap()
+        .into_iter()
+        .find_map(|s| s.events.into_iter().next())
+        .unwrap();
+    let id = oss_verdict_store::canon::stable_event_id(&event);
+    let ours = facts
+        .event_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.event_id == id)
+        .count();
+    assert_eq!(ours, 1);
+}
+
+#[tokio::test]
+async fn a_version_that_differs_only_in_its_resource_is_read_across_a_page_boundary() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let (body, trace_id, thread) = happy_now("b2");
+    let mut changed = body.clone();
+    for rs in changed["resourceSpans"].as_array_mut().unwrap() {
+        let attrs = rs["resource"]["attributes"].as_array_mut().unwrap();
+        attrs.push(serde_json::json!({"key": "host.name", "value": {"stringValue": "other"}}));
+    }
+    post_traces(&env.otlp, &body).await;
+    post_traces(&env.otlp, &changed).await;
+    assert_eq!(poll_spans(&reader, &thread, 14).await.len(), 14);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
+    let ours = facts
+        .span_conflicts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.trace_id == trace_id)
+        .count();
+    assert_eq!(ours, sent.len());
+}
+
+#[tokio::test]
+async fn a_span_as_long_as_the_longest_read_is_read_on_any_page() {
+    let Some(env) = env() else { return };
+    // The fixture's spans last 5 s each.
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel")
+        .unwrap()
+        .with_max_span(5_000_000_000);
+    let (body, _, thread) = happy_now("c3");
+    post_traces(&env.otlp, &body).await;
+    assert_eq!(poll_spans(&reader, &thread, 7).await.len(), 7);
+    let sent = oss_verdict_store::otlp::parse_traces(&body).unwrap();
+    assert!(sent
+        .iter()
+        .all(|s| s.end_unix_nano - s.start_unix_nano == 5_000_000_000));
+    let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
+    let facts = read_pages_of_one(&reader, first).await;
     assert_eq!(facts.thread_summary(&thread).await.unwrap().spans, 7);
-    assert_eq!(facts.span_conflicts().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -430,10 +530,10 @@ async fn probe_tells_refused_access_from_not_readable_yet() {
     let wrong_db = probe(env.clickhouse.clone(), "no_such_database")
         .await
         .unwrap_err();
-    assert_eq!(
-        (wrong_db.status, wrong_db.access_refused()),
-        (Some(404), false)
-    );
+    assert_eq!(wrong_db.cause(), ProbeCause::NoDatabase);
+    // A database without the table: ClickHouse's own `system` has none.
+    let no_table = probe(env.clickhouse.clone(), "system").await.unwrap_err();
+    assert_eq!(no_table.cause(), ProbeCause::NoTable);
 
     let (scheme, rest) = env.clickhouse.split_once("://").unwrap();
     let (user, host) = match rest.split_once('@') {
@@ -448,5 +548,5 @@ async fn probe_tells_refused_access_from_not_readable_yet() {
     let closed = probe("http://127.0.0.1:1".into(), "otel")
         .await
         .unwrap_err();
-    assert_eq!((closed.status, closed.access_refused()), (None, false));
+    assert_eq!(closed.cause(), ProbeCause::Unreachable);
 }

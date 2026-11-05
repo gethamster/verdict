@@ -145,14 +145,14 @@ pub struct IngestStats {
 }
 
 impl IngestStats {
-    fn record_span(&mut self, o: UpsertOutcome) {
+    pub(crate) fn record_span(&mut self, o: UpsertOutcome) {
         match o {
             UpsertOutcome::Inserted => self.spans_inserted += 1,
             UpsertOutcome::DuplicateIdentical => self.spans_duplicate += 1,
             UpsertOutcome::Quarantined => self.spans_quarantined += 1,
         }
     }
-    fn record_event(&mut self, o: UpsertOutcome) {
+    pub(crate) fn record_event(&mut self, o: UpsertOutcome) {
         match o {
             UpsertOutcome::Inserted => self.events_inserted += 1,
             UpsertOutcome::DuplicateIdentical => self.events_duplicate += 1,

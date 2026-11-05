@@ -15,7 +15,9 @@
 //!   sure to be read (default 86400); a longer one may be missed.
 
 use oss_verdict_server::traces::{self, Feed, FeedHealth};
-use oss_verdict_store::{ClickHouseOtelReader, FactStore, PollReport, Store, StoreUrl, TraceFeed};
+use oss_verdict_store::{
+    ClickHouseOtelReader, FactStore, PollReport, ProbeCause, Store, StoreUrl, TraceFeed,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,13 +72,20 @@ async fn serve() -> Result<(), String> {
                 ))
             }
             Err(e) => {
-                let check = match e.status {
-                    None => "; check the host and port in OSS_VERDICT_CLICKHOUSE_URL",
-                    Some(404) => {
-                        "; check OSS_VERDICT_CLICKHOUSE_DATABASE (the Collector creates \
-                         otel_traces when it first writes)"
+                let check = match e.cause() {
+                    ProbeCause::Unreachable => {
+                        "; check the host and port in OSS_VERDICT_CLICKHOUSE_URL"
                     }
-                    Some(_) => "",
+                    ProbeCause::NoDatabase => "; check OSS_VERDICT_CLICKHOUSE_DATABASE",
+                    ProbeCause::NoTable => {
+                        "; the Collector creates otel_traces when it first writes, or check \
+                         OSS_VERDICT_CLICKHOUSE_DATABASE"
+                    }
+                    ProbeCause::ColumnsDiffer => {
+                        "; otel_traces does not have the columns of the Collector's ClickHouse \
+                         exporter that this service reads"
+                    }
+                    ProbeCause::AccessRefused | ProbeCause::Other => "",
                 };
                 tracing::warn!(
                     clickhouse = %t.at,
@@ -86,6 +95,7 @@ async fn serve() -> Result<(), String> {
         }
         let health: Feed = Arc::new(std::sync::Mutex::new(FeedHealth::new(
             t.poll.as_secs(),
+            POLL_DEADLINE.as_secs(),
             now_nanos() / 1_000_000_000,
         )));
         feed = Some(health.clone());
@@ -193,7 +203,7 @@ async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>, health: Feed) {
     let mut feed = TraceFeed::new(traces::SOURCE, t.overlap_nanos, 1000);
     loop {
         // What a poll did is reported even when it stopped part way.
-        let (r, failed) = traces::poll_once(
+        let (r, polled) = traces::poll_once(
             &mut feed,
             &t.reader,
             facts.as_ref(),
@@ -203,10 +213,13 @@ async fn follow(t: TraceSettings, facts: Arc<dyn FactStore>, health: Feed) {
         )
         .await;
         log_report(&r);
-        match failed {
-            Some(f) if f.unavailable => tracing::warn!("reading traces, retrying: {}", f.message),
-            Some(f) => tracing::error!("reading traces, retrying: {}", f.message),
-            None => {}
+        // An outage is a warning until it has lasted a while.
+        if let traces::Polled::Failed { failure: f, .. } = polled {
+            if f.alarming {
+                tracing::error!("reading traces, retrying: {}", f.message)
+            } else {
+                tracing::warn!("reading traces, retrying: {}", f.message)
+            }
         }
         tokio::time::sleep(t.poll).await;
     }
@@ -277,12 +290,22 @@ fn log_report(r: &PollReport) {
         );
     }
     for x in &r.rejected {
-        tracing::error!(
-            trace_id = %x.position.trace_id,
-            span_id = %x.position.span_id,
-            end_unix_nano = x.position.end_unix_nano,
-            reason = %x.reason,
-            "trace span passed: it cannot be stored"
-        );
+        match &x.event {
+            Some(event) => tracing::error!(
+                trace_id = %x.position.trace_id,
+                span_id = %x.position.span_id,
+                event_name = %event.name,
+                event_id = %event.id,
+                reason = %x.reason,
+                "trace event not stored; the rest of its span is"
+            ),
+            None => tracing::error!(
+                trace_id = %x.position.trace_id,
+                span_id = %x.position.span_id,
+                end_unix_nano = x.position.end_unix_nano,
+                reason = %x.reason,
+                "trace span not stored"
+            ),
+        }
     }
 }

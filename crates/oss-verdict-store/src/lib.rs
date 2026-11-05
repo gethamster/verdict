@@ -20,10 +20,12 @@ pub use fact::{
     ingest, Checkpoint, EventConflict, FactStore, IngestStats, MemFactStore, SpanConflict,
     ThreadSummary, TraceCheck, TraceCorrection, UpsertOutcome,
 };
-pub use feed::{PageRow, PollError, PollReport, Rejected, SpanPosition, SpanSource, TraceFeed};
+pub use feed::{
+    PageRow, PollError, PollReport, Rejected, RejectedEvent, SpanPosition, SpanSource, TraceFeed,
+};
 pub use mem::MemStore;
 pub use open::{redact_url, OpenError, StoreUrl};
-pub use otel::{ClickHouseOtelReader, OtelReader, ProbeError, SpanRow};
+pub use otel::{ClickHouseOtelReader, OtelReader, ProbeCause, ProbeError, SpanRow};
 pub use pg::{PgFactStore, PgStore};
 pub use sqlite::SqliteStore;
 

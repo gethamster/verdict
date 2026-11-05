@@ -15,23 +15,32 @@ pub const SOURCE: &str = "clickhouse.otel_traces";
 /// How reading traces is going, shared by the reading loop and the routes.
 pub type Feed = Arc<std::sync::Mutex<FeedHealth>>;
 
-/// How many poll intervals may pass without a successful poll before
-/// reading counts as stalled.
-pub const STALLED_AFTER_POLLS: u64 = 3;
+/// Failures in a row after which even an outage is logged as an error.
+pub const ALARM_AFTER_FAILURES: u32 = 6;
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct FeedHealth {
     /// How often the loop polls, in seconds.
     pub poll_secs: u64,
+    /// How long reading may go without progress before it counts as
+    /// stalled: three poll intervals, or a poll that runs out of time and
+    /// the interval after it, whichever is longer.
+    pub stall_after_secs: u64,
     /// When reading started, in Unix seconds.
     pub started_unix: i64,
-    /// When a poll last succeeded, in Unix seconds.
+    /// When a poll last read everything there was, in Unix seconds.
     pub last_ok_unix: Option<i64>,
-    /// The last poll's error, until a poll succeeds.
+    /// When reading last made progress, in Unix seconds: a poll read
+    /// everything there was, or saved its place at least once.
+    pub last_progress_unix: Option<i64>,
+    /// The last poll ran out of time part way through a backlog, after
+    /// saving its place; the next poll carries on.
+    pub catching_up: bool,
+    /// The last poll's error, until a poll succeeds or makes progress.
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
-    /// Rows and spans passed because they cannot be stored, counted since
-    /// this process started.
+    /// Rows, spans and events not stored because they cannot be, counted
+    /// since this process started.
     pub rejected: i64,
     /// The reading loop has stopped, and does not restart until the service
     /// does.
@@ -81,27 +90,45 @@ pub fn health(feed: &Feed) -> std::sync::MutexGuard<'_, FeedHealth> {
 }
 
 impl FeedHealth {
-    /// A loop that polls every `poll_secs` seconds, started at `started_unix`.
-    pub fn new(poll_secs: u64, started_unix: i64) -> Self {
+    /// A loop that polls every `poll_secs` seconds, gives a poll up to
+    /// `deadline_secs`, and started at `started_unix`.
+    pub fn new(poll_secs: u64, deadline_secs: u64, started_unix: i64) -> Self {
         Self {
             poll_secs,
+            stall_after_secs: poll_secs
+                .saturating_mul(3)
+                .max(deadline_secs.saturating_add(poll_secs)),
             started_unix,
             ..Self::default()
         }
     }
 
-    /// Record one poll, finished at `now_unix`: the rows it passed, and why
-    /// it failed, if it did.
-    pub fn record(&mut self, report: &PollReport, failed: Option<&PollFailure>, now_unix: i64) {
+    /// Record one poll, which ended at `now_unix` as `polled`, and the rows,
+    /// spans and events it did not store.
+    pub fn record(&mut self, report: &PollReport, polled: &Polled, now_unix: i64) {
         self.rejected += report.rejected.len() as i64;
-        match failed {
-            None => {
+        match polled {
+            Polled::Finished => {
                 self.last_ok_unix = Some(now_unix);
+                self.last_progress_unix = Some(now_unix);
+                self.catching_up = false;
                 self.last_error = None;
                 self.consecutive_failures = 0;
             }
-            Some(f) => {
-                self.last_error = Some(f.message.clone());
+            Polled::CutShort => {
+                self.last_progress_unix = Some(now_unix);
+                self.catching_up = true;
+                self.last_error = None;
+                self.consecutive_failures = 0;
+            }
+            Polled::Failed {
+                failure,
+                progressed,
+            } => {
+                if *progressed {
+                    self.last_progress_unix = Some(now_unix);
+                }
+                self.last_error = Some(failure.message.clone());
                 self.consecutive_failures += 1;
             }
         }
@@ -113,23 +140,30 @@ impl FeedHealth {
         self.last_error = Some(why);
     }
 
-    /// No poll has succeeded for [`STALLED_AFTER_POLLS`] poll intervals
-    /// (counted from the start, before the first success).
+    /// Reading has made no progress for longer than `stall_after_secs`
+    /// (counted from the start, before any progress).
     pub fn stalled(&self, now_unix: i64) -> bool {
-        let since = self.last_ok_unix.unwrap_or(self.started_unix);
-        let limit = STALLED_AFTER_POLLS.saturating_mul(self.poll_secs.max(1));
-        now_unix.saturating_sub(since) > i64::try_from(limit).unwrap_or(i64::MAX)
+        let since = self.last_progress_unix.unwrap_or(self.started_unix);
+        now_unix.saturating_sub(since) > i64::try_from(self.stall_after_secs).unwrap_or(i64::MAX)
+    }
+
+    /// How far behind reading is, in seconds: from the later of the last
+    /// poll that read everything there was and the end of the last span
+    /// read (`watermark_unix_nano`), to `now_unix`.
+    pub fn behind_secs(&self, watermark_unix_nano: i64, now_unix: i64) -> i64 {
+        let read_to = (watermark_unix_nano / 1_000_000_000).max(self.last_ok_unix.unwrap_or(0));
+        now_unix.saturating_sub(read_to).max(0)
     }
 
     /// Why traces may be missing from the store because reading them is not
-    /// working, or `None` while it works.
+    /// working, or not done, or `None` while it works.
     pub fn trouble(&self, now_unix: i64) -> Option<&'static str> {
         if self.stopped {
             Some("has stopped reading traces")
-        } else if self.last_ok_unix.is_none() {
-            Some("has not read traces successfully yet")
         } else if self.last_error.is_some() {
             Some("is failing to read traces")
+        } else if self.last_ok_unix.is_none() || self.catching_up {
+            Some("has not caught up with the traces yet")
         } else if self.stalled(now_unix) {
             Some("has not read traces for a while")
         } else {
@@ -138,17 +172,35 @@ impl FeedHealth {
     }
 }
 
+/// How one poll ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Polled {
+    /// It read everything there was.
+    Finished,
+    /// It ran out of time after saving its place at least once: progress
+    /// through a backlog, which the next poll carries on. Not a failure.
+    CutShort,
+    /// It failed; `progressed` when it saved its place at least once first.
+    Failed {
+        failure: PollFailure,
+        progressed: bool,
+    },
+}
+
 /// Why a poll failed, as the reading loop reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollFailure {
     /// It looks like an outage, likely to pass on its own.
     pub unavailable: bool,
+    /// Worth an error rather than a warning: it does not look like an
+    /// outage, or one has lasted [`ALARM_AFTER_FAILURES`] polls.
+    pub alarming: bool,
     pub message: String,
 }
 
 /// Poll `feed` once, giving up after `deadline`, and record how it went in
-/// `shared`. Returns what the poll did, even if it stopped part way, and why
-/// it failed, if it did.
+/// `shared`. Returns what the poll did, even if it stopped part way, and how
+/// it ended.
 pub async fn poll_once(
     feed: &mut TraceFeed,
     from: &dyn SpanSource,
@@ -156,30 +208,49 @@ pub async fn poll_once(
     now_unix_nano: i64,
     deadline: Duration,
     shared: &Feed,
-) -> (PollReport, Option<PollFailure>) {
+) -> (PollReport, Polled) {
+    let pages = feed.pages_saved();
     let polled = tokio::time::timeout(deadline, feed.poll(from, into, now_unix_nano)).await;
-    let (report, failed) = match polled {
-        Ok(Ok(r)) => (r, None),
+    let progressed = feed.pages_saved() > pages;
+    let failed = |unavailable, message| Polled::Failed {
+        failure: PollFailure {
+            unavailable,
+            alarming: false,
+            message,
+        },
+        progressed,
+    };
+    let (report, mut polled) = match polled {
+        Ok(Ok(r)) => (r, Polled::Finished),
         Ok(Err(e)) => (
             feed.take_report(),
-            Some(PollFailure {
-                unavailable: e.is_unavailable(),
-                message: e.to_string(),
-            }),
+            failed(e.is_unavailable(), e.to_string()),
         ),
+        Err(_) if progressed => {
+            tracing::info!(
+                "a poll took over {} seconds and was stopped after saving its place; \
+                 the next poll carries on",
+                deadline.as_secs()
+            );
+            (feed.take_report(), Polled::CutShort)
+        }
         Err(_) => (
             feed.take_report(),
-            Some(PollFailure {
-                unavailable: true,
-                message: format!(
-                    "a poll took over {} seconds and was stopped",
+            failed(
+                true,
+                format!(
+                    "a poll took over {} seconds without saving its place, and was stopped",
                     deadline.as_secs()
                 ),
-            }),
+            ),
         ),
     };
-    health(shared).record(&report, failed.as_ref(), now_unix());
-    (report, failed)
+    let mut h = health(shared);
+    h.record(&report, &polled, now_unix());
+    if let Polled::Failed { failure, .. } = &mut polled {
+        failure.alarming = !failure.unavailable || h.consecutive_failures >= ALARM_AFTER_FAILURES;
+    }
+    (report, polled)
 }
 
 fn now_unix() -> i64 {
@@ -248,9 +319,10 @@ pub async fn status(
     let feed = st.feed.as_ref().map(|f| health(f).clone());
     let reading = feed.as_ref().is_some_and(|h| !h.stopped);
     let feed = feed.map(|h| {
-        let stalled = h.stalled(now_unix());
+        let now = now_unix();
         let mut v = json!(h);
-        v["stalled"] = stalled.into();
+        v["stalled"] = h.stalled(now).into();
+        v["behind_secs"] = h.behind_secs(cp.watermark_unix_nano, now).into();
         v
     });
     Ok(Json(json!({

@@ -4,14 +4,15 @@
 //! A fixture sent twice counts once; a conflicting redelivery is quarantined
 //! once, with its payload, and the first-seen fact stays authoritative.
 
+use oss_verdict_store::canon::stable_event_id;
 use oss_verdict_store::canon::{EventFact, SpanFact};
 use oss_verdict_store::fact::ingest;
 use oss_verdict_store::otel::page_rows;
 use oss_verdict_store::otlp::{parse_traces, RawEvent, RawSpan};
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
-    Checkpoint, FactStore, MemFactStore, PageRow, PgFactStore, PollError, SpanPosition, SpanSource,
-    StoreError, TraceFeed, UpsertOutcome,
+    Checkpoint, FactStore, MemFactStore, PageRow, PgFactStore, PollError, PollReport,
+    RejectedEvent, SpanPosition, SpanSource, StoreError, TraceFeed, UpsertOutcome,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -246,7 +247,7 @@ fn clickhouse_row(s: &RawSpan) -> serde_json::Value {
     })
 }
 
-/// How [`Faulty`] fails on a span.
+/// How [`Faulty`] fails on a span or event.
 #[derive(Clone, Copy)]
 enum Fault {
     /// An outage, once.
@@ -254,16 +255,32 @@ enum Fault {
     /// A store error that is not about the data (no right to write, say),
     /// once.
     NotTheData,
-    /// The store refuses the span's data, every time.
+    /// The store refuses the fact's data, every time.
     BadData,
     /// The store never answers, once.
     Hang,
 }
 
-/// A store that fails on chosen spans, and on saving the checkpoint.
+impl Fault {
+    async fn fail(self) -> Result<UpsertOutcome, StoreError> {
+        match self {
+            Fault::Outage => Err(StoreError::Unavailable("connection reset".into())),
+            Fault::NotTheData => Err(StoreError::Internal(
+                "42501: permission denied for table span_facts".into(),
+            )),
+            Fault::BadData => Err(StoreError::Refused(
+                "22021: invalid byte sequence for encoding \"UTF8\": 0x00".into(),
+            )),
+            Fault::Hang => std::future::pending().await,
+        }
+    }
+}
+
+/// A store that fails on chosen spans (by span id) and events (by event
+/// id), and on saving the checkpoint.
 struct Faulty<'a, S> {
     inner: &'a S,
-    spans: std::sync::Mutex<Vec<(String, Fault)>>,
+    facts: std::sync::Mutex<Vec<(String, Fault)>>,
     checkpoint_failures: AtomicU32,
 }
 
@@ -271,47 +288,43 @@ impl<'a, S> Faulty<'a, S> {
     fn new(inner: &'a S) -> Self {
         Self {
             inner,
-            spans: Default::default(),
+            facts: Default::default(),
             checkpoint_failures: 0.into(),
         }
     }
-    fn fail(self, span_id: &str, fault: Fault) -> Self {
-        self.spans.lock().unwrap().push((span_id.to_owned(), fault));
+    fn fail(self, id: &str, fault: Fault) -> Self {
+        self.facts.lock().unwrap().push((id.to_owned(), fault));
         self
     }
     fn fail_checkpoint(self, times: u32) -> Self {
         self.checkpoint_failures.store(times, Ordering::SeqCst);
         self
     }
+    /// The fault for this fact, if any; one that happens once is used up.
+    fn fault(&self, id: &str) -> Option<Fault> {
+        let mut v = self.facts.lock().unwrap();
+        let i = v.iter().position(|(f, _)| f == id)?;
+        let fault = v[i].1;
+        if !matches!(fault, Fault::BadData) {
+            v.remove(i);
+        }
+        Some(fault)
+    }
 }
 
 #[async_trait::async_trait]
 impl<S: FactStore> FactStore for Faulty<'_, S> {
     async fn upsert_span(&self, f: &SpanFact) -> Result<UpsertOutcome, StoreError> {
-        let fault = {
-            let mut v = self.spans.lock().unwrap();
-            v.iter().position(|(id, _)| *id == f.span_id).map(|i| {
-                let fault = v[i].1;
-                if !matches!(fault, Fault::BadData) {
-                    v.remove(i);
-                }
-                fault
-            })
-        };
-        match fault {
+        match self.fault(&f.span_id) {
             None => self.inner.upsert_span(f).await,
-            Some(Fault::Outage) => Err(StoreError::Unavailable("connection reset".into())),
-            Some(Fault::NotTheData) => Err(StoreError::Internal(
-                "42501: permission denied for table span_facts".into(),
-            )),
-            Some(Fault::BadData) => Err(StoreError::Refused(
-                "22021: invalid byte sequence for encoding \"UTF8\": 0x00".into(),
-            )),
-            Some(Fault::Hang) => std::future::pending().await,
+            Some(fault) => fault.fail().await,
         }
     }
     async fn upsert_event(&self, f: &EventFact) -> Result<UpsertOutcome, StoreError> {
-        self.inner.upsert_event(f).await
+        match self.fault(&f.event_id) {
+            None => self.inner.upsert_event(f).await,
+            Some(fault) => fault.fail().await,
+        }
     }
     async fn span_count(&self) -> Result<i64, StoreError> {
         self.inner.span_count().await
@@ -456,22 +469,54 @@ async fn feed_reads_new_and_late_spans(s: &impl FactStore) {
     assert_eq!(s.span_count().await.unwrap(), 8);
 }
 
-async fn feed_keeps_spans_through_an_outage(s: &impl FactStore) {
+/// A model call with three events, keyed `{tag}-1` to `{tag}-3`.
+fn with_three_events(tag: &str) -> RawSpan {
+    let mut span = model_call(&fixture("thread_happy"));
+    span.span_id = format!("{tag}-span");
+    span.events = (1..=3)
+        .map(|i| RawEvent {
+            trace_id: span.trace_id.clone(),
+            span_id: span.span_id.clone(),
+            event_name: format!("verdict.event-{i}"),
+            time_unix_nano: span.end_unix_nano,
+            attributes: [("verdict.idempotency_key".to_owned(), format!("{tag}-{i}"))].into(),
+        })
+        .collect();
+    span
+}
+
+async fn feed_stores_or_passes_each_fact_on_its_own(s: &impl FactStore) {
+    // The store refuses the second event's data: the span and the other
+    // events are stored, and only that event is reported.
+    let span = with_three_events("refused");
+    let second = &span.events[1];
     let source = Rows::default();
-    let spans = fixture("thread_happy");
-    let third = spans[2].span_id.clone();
-    for span in spans {
-        source.add(span);
-    }
-    let store = Faulty::new(s).fail(&third, Fault::Outage);
-    let mut feed = TraceFeed::new("outage", 1_000, 100);
-    assert!(matches!(
-        feed.poll(&source, &store, LATER).await,
-        Err(PollError::Store(StoreError::Unavailable(_)))
-    ));
-    // The next poll offers what was not stored, and nothing is lost.
-    feed.poll(&source, &store, LATER).await.unwrap();
-    assert_eq!(s.span_count().await.unwrap(), 7);
+    source.add(span.clone());
+    let store = Faulty::new(s).fail(&stable_event_id(second), Fault::BadData);
+    let mut feed = TraceFeed::new("per-fact", 1_000, 100);
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.stats.spans_inserted, r.stats.events_inserted), (1, 2));
+    let passed: Vec<_> = r.rejected.iter().map(|x| x.event.clone()).collect();
+    assert_eq!(
+        passed,
+        [Some(RejectedEvent {
+            name: second.event_name.clone(),
+            id: stable_event_id(second),
+        })]
+    );
+
+    // An outage at the second event stops the poll; what was stored before
+    // it is counted, and the next poll stores the rest.
+    let span = with_three_events("outage");
+    let source = Rows::default();
+    source.add(span.clone());
+    let store = Faulty::new(s).fail(&stable_event_id(&span.events[1]), Fault::Outage);
+    let mut feed = TraceFeed::new("per-fact-outage", 1_000, 100);
+    assert!(feed.poll(&source, &store, LATER).await.is_err());
+    let r = feed.take_report();
+    assert_eq!((r.stats.spans_inserted, r.stats.events_inserted), (1, 1));
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.stats.events_inserted, r.rejected.len()), (2, 0));
 }
 
 async fn feed_stops_on_a_store_error_not_about_the_data(s: &impl FactStore) {
@@ -528,8 +573,16 @@ async fn feed_reports_what_it_passed_when_a_poll_fails(s: &impl FactStore) {
     assert!(feed.poll(&source, &store, LATER).await.is_err());
     let failed = feed.take_report();
     let r = feed.poll(&source, &store, LATER).await.unwrap();
-    assert_eq!(failed.rejected.len() + r.rejected.len(), 1);
-    assert_eq!(r.rejected[0].position.span_id, spans[0].span_id);
+    let passed = |r: &PollReport| {
+        r.rejected
+            .iter()
+            .map(|x| x.position.span_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (passed(&failed), passed(&r)),
+        (vec![], vec![spans[0].span_id.clone()])
+    );
     assert_eq!(failed.stats.spans_inserted + r.stats.spans_inserted, 6);
 
     // The poll is cancelled, as by a timeout, while the store hangs.
@@ -548,6 +601,47 @@ async fn feed_reports_what_it_passed_when_a_poll_fails(s: &impl FactStore) {
     let r = feed.poll(&source, &store, LATER).await.unwrap();
     assert_eq!((r.rejected.len(), r.stats.spans_inserted), (0, 5));
     assert_eq!(s.span_count().await.unwrap(), 18);
+}
+
+/// What a failed poll did, if no one takes it, comes back with the next poll
+/// that succeeds.
+async fn a_failed_polls_work_comes_back_with_the_next_poll(s: &impl FactStore) {
+    let spans = in_read_order("thread_happy", "carried");
+    let source = Rows::default();
+    for span in spans.clone() {
+        source.add(span);
+    }
+    let store = Faulty::new(s)
+        .fail(&spans[0].span_id, Fault::BadData)
+        .fail(&spans[2].span_id, Fault::Outage);
+    let mut feed = TraceFeed::new("carried", 1_000, 2);
+    assert!(feed.poll(&source, &store, LATER).await.is_err());
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!((r.rejected.len(), r.stats.spans_inserted), (1, 6));
+}
+
+/// A row delivered twice into one page is handled once: stored once, and
+/// reported once if it cannot be stored.
+async fn a_row_twice_in_one_page_is_handled_once(s: &impl FactStore) {
+    let source = Rows::default();
+    let unreadable = PageRow {
+        position: SpanPosition {
+            end_unix_nano: 5,
+            trace_id: "t".into(),
+            span_id: "s".into(),
+            content_hash: 0,
+        },
+        span: Err("span without TraceId or SpanId".into()),
+    };
+    source.push(unreadable.clone());
+    source.push(unreadable);
+    let span = in_read_order("thread_happy", "twice")[0].clone();
+    source.add(span.clone());
+    source.add(span);
+    let mut feed = TraceFeed::new("twice", 1_000, 100);
+    let r = feed.poll(&source, s, LATER).await.unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert_eq!((r.stats.spans_inserted, r.stats.spans_duplicate), (1, 0));
 }
 
 async fn feed_saves_its_place_after_every_page(s: &impl FactStore) {
@@ -1012,9 +1106,11 @@ suite!(
     events_dedup_and_conflicts_are_visible,
     thread_summary_counts_each_call_once,
     feed_reads_new_and_late_spans,
-    feed_keeps_spans_through_an_outage,
+    feed_stores_or_passes_each_fact_on_its_own,
     feed_stops_on_a_store_error_not_about_the_data,
     feed_reports_what_it_passed_when_a_poll_fails,
+    a_failed_polls_work_comes_back_with_the_next_poll,
+    a_row_twice_in_one_page_is_handled_once,
     feed_saves_its_place_after_every_page,
     feed_reads_both_versions_of_a_span_across_a_page_boundary,
     feed_passes_what_cannot_be_stored,
@@ -1075,4 +1171,58 @@ async fn postgres_refusing_data_differs_from_postgres_failing(
     assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
     assert_eq!(r.rejected[0].position.span_id, "with-nul");
     assert_eq!(writable.span_count().await.unwrap(), 7);
+}
+
+/// On Postgres: a span with a value too large to index (SQLSTATE 54000) is
+/// passed and reported like any data Postgres cannot hold, and reading goes on.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_passes_a_span_too_large_to_index(pool: sqlx::PgPool) {
+    let store = PgFactStore::from_pool(pool);
+    let source = Rows::default();
+    let spans = fixture("thread_happy");
+    let mut huge = model_call(&spans);
+    huge.span_id = "huge-thread".into();
+    // Incompressible hex, so the index entry stays over Postgres's limit.
+    let thread: String = (0u64..1000)
+        .flat_map(|i| {
+            let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (0..16)
+                .rev()
+                .map(move |d| char::from_digit(((x >> (d * 4)) & 0xf) as u32, 16).unwrap_or('0'))
+        })
+        .collect();
+    huge.attributes.insert("verdict.thread.id".into(), thread);
+    for span in spans.into_iter().chain([huge]) {
+        source.add(span);
+    }
+    let mut feed = TraceFeed::new("too-large", 1_000, 100);
+    let r = feed.poll(&source, &store, LATER).await.unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert_eq!(r.rejected[0].position.span_id, "huge-thread");
+    assert!(
+        r.rejected[0].reason.contains("54000"),
+        "{}",
+        r.rejected[0].reason
+    );
+    assert_eq!(store.span_count().await.unwrap(), 7);
+}
+
+/// On Postgres: a missing checkpoint table is a fault to fix, not an outage
+/// to wait out.
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_without_its_checkpoint_table_is_not_an_outage(pool: sqlx::PgPool) {
+    sqlx::query("DROP TABLE oss_verdict.ingest_checkpoints")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = PgFactStore::from_pool(pool);
+    let source = Rows::default();
+    let mut feed = TraceFeed::new("no-table", 1_000, 100);
+    let polled = feed.poll(&source, &store, LATER).await;
+    assert!(
+        matches!(polled, Err(PollError::Store(StoreError::Internal(_)))),
+        "{polled:?}"
+    );
 }
