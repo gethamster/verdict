@@ -125,12 +125,60 @@ enum Command {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+    /// Show what the traces say about a thread
+    ///
+    /// Spans, model calls with their tokens and cost, the checks the spans
+    /// report, and events such as corrections after acceptance. Traces are
+    /// kept by a Postgres store or a service that reads them from ClickHouse.
+    /// Exits 0 when the thread has traces, 2 when it has none.
+    Traces {
+        /// The `supabuild.thread.id`
+        #[arg(value_name = "THREAD")]
+        thread: String,
+        /// How to print the summary
+        #[arg(long, value_enum, default_value_t = TraceFormat::Markdown)]
+        format: TraceFormat,
+        #[command(flatten)]
+        records: Records,
+    },
     /// Print the agent skill: how an agent uses oss-verdict
     ///
     /// The copy that matches this binary. Put it where your agent reads skills,
     /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
     /// .claude/skills/oss-verdict/SKILL.md`.
     Skill,
+}
+
+/// How to print a trace summary.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TraceFormat {
+    /// For people, terminals and GitHub
+    Markdown,
+    /// The summary as the service returned it
+    Json,
+}
+
+/// Where the records are, for commands that judge no files.
+#[derive(clap::Args)]
+struct Records {
+    /// Where records are kept: postgres://…, sqlite://PATH or memory.
+    /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
+    #[arg(
+        long,
+        value_name = "URL",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    store: Option<String>,
+    /// Use a running oss-verdict-server instead of a local store. Default:
+    /// $OSS_VERDICT_SERVER
+    #[arg(
+        long,
+        value_name = "URL",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    server: Option<String>,
 }
 
 /// Which files, contract and records.
@@ -329,6 +377,31 @@ async fn run(command: Command) -> Result<i32> {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "oss-verdict", &mut script);
             emit(&script, "the completion script")?;
+            Ok(0)
+        }
+        Command::Traces {
+            thread,
+            format,
+            records,
+        } => {
+            let api = Place::choose(records.store, records.server)?
+                .connect()
+                .await?;
+            let path = format!(
+                "/v1/traces/threads/{}",
+                oss_verdict_cli::api::segment(&thread)
+            );
+            let got = api.get(&path, "reading the thread's traces").await;
+            api.close().await;
+            let Some(summary) = got? else {
+                eprintln!("oss-verdict: no traces for thread {thread}.");
+                return Ok(EXIT_UNDECIDED);
+            };
+            let text = match format {
+                TraceFormat::Json => format!("{summary:#}\n"),
+                TraceFormat::Markdown => render::thread_summary(&summary),
+            };
+            emit(text.as_bytes(), "the traces")?;
             Ok(0)
         }
         Command::Skill => {

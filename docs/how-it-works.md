@@ -68,11 +68,18 @@ Tracking accepted work that later comes back as a revert, a reopened ticket or a
 
 Trace tools show what happened in a run, and eval tools score an output. oss-verdict ties each verdict to one artifact and allows `unknown` as an answer.
 
-## Traces (not wired up yet)
+## Traces
 
-The store crate can read the OpenTelemetry spans an OTel Collector writes to ClickHouse, and keep one deduplicated fact per span. Neither `oss-verdict` nor `oss-verdict-server` reads traces yet: verdicts come only from checks and posted evidence.
+`oss-verdict-server` follows the OpenTelemetry spans an OTel Collector writes to ClickHouse and keeps one deduplicated fact per span in Postgres. Set `OSS_VERDICT_CLICKHOUSE_URL` to turn it on ([settings](server.md#traces)). Then `GET /v1/traces/threads/{thread}`, or `oss-verdict traces THREAD`, shows what a thread did: its spans, its model calls with tokens and cost, the checks its spans report, and events such as corrections after acceptance. Traces describe the work; verdicts still come only from checks and posted evidence.
 
-The reader takes standard OpenTelemetry spans and uses the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/) for model and tool calls, plus the `supabuild.*` attributes ([the attributes it reads](attributes.md)). If you already send GenAI spans to a tracing tool, an OTel Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
+Nothing here needs a particular agent or platform:
+
+- Spans arrive over OTLP through any OTel Collector, using its standard ClickHouse exporter.
+- Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a `chat {model}` span, `gen_ai.request.model` or `gen_ai.response.model`, and `gen_ai.usage.*` tokens.
+- The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `supabuild.thread.id`.
+- A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call and those fields stay empty.
+
+If you already send GenAI spans to a tracing tool, the Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
 
 ```
 agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)

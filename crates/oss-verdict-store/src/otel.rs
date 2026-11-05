@@ -18,6 +18,25 @@ pub struct SpanRow {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Where a span sits in the order spans are read in. Fields are in that
+/// order, so comparing positions compares read order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpanPosition {
+    pub start_unix_nano: i64,
+    pub trace_id: String,
+    pub span_id: String,
+}
+
+impl SpanPosition {
+    pub fn of(s: &RawSpan) -> Self {
+        Self {
+            start_unix_nano: s.start_unix_nano,
+            trace_id: s.trace_id.clone(),
+            span_id: s.span_id.clone(),
+        }
+    }
+}
+
 /// Read-only: implementations must never write to ClickHouse.
 #[async_trait]
 pub trait OtelReader: Send + Sync + 'static {
@@ -90,6 +109,38 @@ impl ClickHouseOtelReader {
                 serde_json::from_str(l)
                     .map_err(|e| StoreError::Internal(format!("clickhouse row: {e}: {l}")))
             })
+            .collect()
+    }
+
+    /// One page of raw spans (with events) that started at or after
+    /// `since_unix_nano`, in `(start, trace id, span id)` order, after the
+    /// span `after` when given. May include at-least-once duplicates; dedup
+    /// is the [`crate::fact::FactStore`]'s job.
+    pub async fn raw_spans_page(
+        &self,
+        since_unix_nano: i64,
+        after: Option<&SpanPosition>,
+        limit: u32,
+    ) -> Result<Vec<RawSpan>, StoreError> {
+        let after = match after {
+            None => String::new(),
+            Some(a) => format!(
+                " AND (start_nanos, TraceId, SpanId) > ({}, '{}', '{}')",
+                a.start_unix_nano,
+                escape(&a.trace_id),
+                escape(&a.span_id)
+            ),
+        };
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM {db}.otel_traces \
+             WHERE Timestamp >= fromUnixTimestamp64Nano(toInt64({since_unix_nano})){after} \
+             ORDER BY start_nanos, TraceId, SpanId LIMIT {limit}",
+            db = self.database
+        );
+        self.query_json_each_row(&sql)
+            .await?
+            .iter()
+            .map(row_to_raw_span)
             .collect()
     }
 

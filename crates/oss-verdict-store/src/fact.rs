@@ -70,6 +70,44 @@ pub trait FactStore: Send + Sync + 'static {
 
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError>;
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError>;
+
+    /// What the traces say about one `supabuild.thread.id`.
+    async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError>;
+}
+
+/// What the traces say about one thread: its spans, its model calls (each
+/// counted once, by `supabuild.idempotency_key`, with that call's tokens and
+/// cost), the checks its spans report, and its events.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub spans: i64,
+    pub model_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub cost_usd: f64,
+    /// Every model the thread called, sorted.
+    pub models: Vec<String>,
+    /// `supabuild.check` spans, in time order.
+    pub checks: Vec<TraceCheck>,
+    /// How many of each event, by name.
+    pub events: std::collections::BTreeMap<String, i64>,
+    /// `supabuild.correction` events marked `post_acceptance`: accepted work
+    /// that had to be corrected.
+    pub corrections_after_acceptance: i64,
+    pub first_unix_nano: Option<i64>,
+    pub last_unix_nano: Option<i64>,
+}
+
+/// A check result reported by a span.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TraceCheck {
+    pub contract_id: Option<String>,
+    pub check_id: String,
+    pub verdict: Option<String>,
+    pub confidence: Option<f64>,
+    pub start_unix_nano: i64,
 }
 
 /// Outcome tallies for one [`ingest`] batch.
@@ -233,5 +271,76 @@ impl FactStore for MemFactStore {
             .expect("lock")
             .insert(source.to_owned(), cp.clone());
         Ok(())
+    }
+
+    async fn thread_summary(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
+        let mine = |t: &Option<String>| t.as_deref() == Some(thread_id);
+        let mut spans: Vec<SpanFact> = self
+            .spans
+            .lock()
+            .expect("lock")
+            .values()
+            .filter(|f| mine(&f.thread_id))
+            .cloned()
+            .collect();
+        spans.sort_by(|a, b| (a.start_unix_nano, &a.span_id).cmp(&(b.start_unix_nano, &b.span_id)));
+        let mut s = ThreadSummary {
+            thread_id: thread_id.to_owned(),
+            spans: spans.len() as i64,
+            first_unix_nano: spans.iter().map(|f| f.start_unix_nano).min(),
+            last_unix_nano: spans.iter().map(|f| f.end_unix_nano).max(),
+            ..Default::default()
+        };
+        // One model call per key: the earliest span carries its usage.
+        let mut calls = std::collections::BTreeSet::new();
+        for f in spans.iter().filter(|f| f.is_model_call) {
+            if !calls.insert(call_key(f)) {
+                continue;
+            }
+            s.model_calls += 1;
+            s.input_tokens += f.input_tokens.unwrap_or(0);
+            s.output_tokens += f.output_tokens.unwrap_or(0);
+            s.cached_tokens += f.cached_tokens.unwrap_or(0);
+            s.cost_usd += f.cost_usd.unwrap_or(0.0);
+        }
+        let models: std::collections::BTreeSet<String> = spans
+            .iter()
+            .filter(|f| f.is_model_call)
+            .filter_map(|f| f.model.clone())
+            .collect();
+        s.models = models.into_iter().collect();
+        s.checks = spans
+            .iter()
+            .filter_map(|f| {
+                Some(TraceCheck {
+                    contract_id: f.contract_id.clone(),
+                    check_id: f.check_id.clone()?,
+                    verdict: f.verdict.clone(),
+                    confidence: f.confidence,
+                    start_unix_nano: f.start_unix_nano,
+                })
+            })
+            .collect();
+        for e in self.events.lock().expect("lock").values() {
+            if !mine(&e.thread_id) {
+                continue;
+            }
+            *s.events.entry(e.event_name.clone()).or_default() += 1;
+            if e.event_name == oss_verdict_schema::attrs::event::CORRECTION
+                && e.post_acceptance == Some(true)
+            {
+                s.corrections_after_acceptance += 1;
+            }
+        }
+        Ok(s)
+    }
+}
+
+/// What makes two model-call spans the same call: the idempotency key, else
+/// the span itself.
+fn call_key(f: &SpanFact) -> String {
+    match &f.idempotency_key {
+        Some(k) => format!("key:{k}"),
+        None => format!("span:{}:{}", f.trace_id, f.span_id),
     }
 }
