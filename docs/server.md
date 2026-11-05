@@ -22,7 +22,7 @@ With a Postgres store, the service can follow OpenTelemetry traces from ClickHou
 | Variable | Meaning |
 |---|---|
 | `OSS_VERDICT_CLICKHOUSE_URL` | ClickHouse's HTTP endpoint, for example `http://otel:otel@localhost:8123`. Setting it turns traces on |
-| `OSS_VERDICT_CLICKHOUSE_DATABASE` | The database holding `otel_traces`. Default `otel` |
+| `OSS_VERDICT_CLICKHOUSE_DATABASE` | The database holding `otel_traces`. Default `otel`; ClickStack keeps it in `default` |
 | `OSS_VERDICT_TRACE_POLL_SECS` | How often to read new spans. Default 10 |
 | `OSS_VERDICT_TRACE_OVERLAP_SECS` | The overlap: how far before the end of the last span read each read starts, so spans that reach ClickHouse late are still read. Default 600 (10 minutes). Spans are read by when they ended, so this covers export delay only; a span that reaches ClickHouse more than this after it ended is missed |
 | `OSS_VERDICT_TRACE_MAX_SPAN_SECS` | How long a span may last and still be sure to be read. Default 86400 (a day). Each read looks back this far for when spans started, from where it starts (the end of the last span read, less the overlap); a span that lasted longer may be missed |

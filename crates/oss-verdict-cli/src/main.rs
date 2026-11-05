@@ -375,11 +375,25 @@ async fn stop_signal() -> &'static str {
     }
 }
 
-#[cfg(not(unix))]
+/// Resolves with the event's name on Ctrl-C, Ctrl-Break or the console
+/// closing; never if the handlers cannot be installed, which it says.
+#[cfg(windows)]
 async fn stop_signal() -> &'static str {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => "Ctrl-C",
-        Err(_) => std::future::pending().await,
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let (mut c, mut brk, mut close) = match (ctrl_c(), ctrl_break(), ctrl_close()) {
+        (Ok(c), Ok(brk), Ok(close)) => (c, brk, close),
+        (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
+            eprintln!(
+                "oss-verdict: note: Ctrl-C cannot stop checks here ({e}); a check that hangs \
+                 stops at its timeout"
+            );
+            return std::future::pending().await;
+        }
+    };
+    tokio::select! {
+        _ = c.recv() => "Ctrl-C",
+        _ = brk.recv() => "Ctrl-Break",
+        _ = close.recv() => "the console closing",
     }
 }
 
@@ -398,7 +412,7 @@ async fn run(command: Command) -> Result<i32> {
             let p = at.project()?;
             let api = at.connect(&p).await?;
             let stored = flow::freeze(&api, &p).await;
-            api.close().await;
+            close(&api).await;
             let line = format!("{} {}\n", p.label(), stored?.contract.digest);
             emit(line.as_bytes(), "the frozen digest")?;
             Ok(0)
@@ -422,7 +436,7 @@ async fn run(command: Command) -> Result<i32> {
                 trace_thread: trace_thread_of(trace_thread)?,
             };
             let report = flow::run(&api, &p, &opts).await;
-            api.close().await;
+            close(&api).await;
             print(&report?, format)
         }
         Command::Show {
@@ -449,7 +463,7 @@ async fn run(command: Command) -> Result<i32> {
                 None => flow::show(&api, &p, Source::Auto, &env).await,
                 Some(a) => flow::show_artifact(&api, &p, a, &env).await,
             };
-            api.close().await;
+            close(&api).await;
             match shown? {
                 Some(report) => print(&report, format),
                 None => {
@@ -479,7 +493,7 @@ async fn run(command: Command) -> Result<i32> {
                 oss_verdict_cli::api::segment(&thread)
             );
             let got = api.get(&path, "reading the thread's traces").await;
-            api.close().await;
+            close(&api).await;
             let Some(summary) = got? else {
                 eprintln!("oss-verdict: no traces for thread {thread}.");
                 return Ok(EXIT_UNDECIDED);
@@ -530,7 +544,7 @@ async fn run(command: Command) -> Result<i32> {
                     )),
                     e => e,
                 });
-            api.close().await;
+            close(&api).await;
             match written? {
                 oss_verdict_cli::api::Written::Done(reply) => {
                     let already = if reply["replayed"] == true {
@@ -561,7 +575,7 @@ async fn run(command: Command) -> Result<i32> {
                 oss_verdict_cli::api::segment(&records.tenant)
             );
             let got = api.get(&path, "reading the Boomerang Rate").await;
-            api.close().await;
+            close(&api).await;
             let r = got?.ok_or_else(|| Error::Usage("the service has no Boomerang Rate".into()))?;
             let text = if json {
                 format!("{r:#}\n")
@@ -600,6 +614,14 @@ fn verdict_number(s: &str) -> std::result::Result<i64, String> {
         .unwrap_or(s)
         .parse()
         .map_err(|_| format!("{s:?} is not a verdict number; use the number in the Verdict row"))
+}
+
+/// Release the store. The records are already kept, so a failure here is a
+/// note, not the command's result.
+async fn close(api: &oss_verdict_cli::api::Api) {
+    if let Err(e) = api.close().await {
+        eprintln!("oss-verdict: note: {e}");
+    }
 }
 
 /// Print the report and return its exit code.

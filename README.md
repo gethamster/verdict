@@ -8,7 +8,7 @@ Freeze what "done" means before an agent starts, run the checks that prove it af
 
 Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
 
-> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries and native Windows.
+> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries.
 
 ```text
 $ oss-verdict demo
@@ -71,7 +71,7 @@ git clone https://github.com/gethamster/oss-verdict
 cargo install --locked --path oss-verdict/crates/oss-verdict-cli
 ```
 
-It needs a POSIX shell, and git for projects under git. It works on macOS, Linux and WSL.
+It needs a POSIX shell, and git for projects under git. It works on macOS, Linux, WSL and Windows, where it needs [Git for Windows](https://gitforwindows.org) for `sh`.
 
 ## Quick start
 

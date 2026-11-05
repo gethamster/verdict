@@ -105,9 +105,25 @@ pub fn exit_code(decision: Decision) -> i32 {
     }
 }
 
-/// A private directory (mode 0700, a random name, created exclusively) that is
-/// removed when dropped. Nothing planted in a shared temp directory can be
-/// followed or reused.
+/// `exe` in each absolute directory on PATH (`/usr/bin:/bin` when PATH is
+/// unset on Unix), in order. A relative entry would be read in the project,
+/// so the files being judged could supply the program that judges them.
+pub(crate) fn on_path(exe: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    let unset = if cfg!(unix) { "/usr/bin:/bin" } else { "" };
+    let path = std::env::var_os("PATH").unwrap_or_else(|| unset.into());
+    let dirs: Vec<_> = std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .collect();
+    dirs.into_iter()
+        .map(move |d| d.join(exe))
+        .filter(|p| p.is_file())
+}
+
+/// A private directory (mode 0700 on Unix, a random name, created
+/// exclusively) that is removed when dropped. Nothing planted in a shared
+/// temp directory can be followed or reused. On Windows it inherits the
+/// access of the temp folder: private under the default `%TEMP%`, not
+/// necessarily elsewhere.
 pub fn private_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
     let mut b = tempfile::Builder::new();
     b.prefix(prefix);

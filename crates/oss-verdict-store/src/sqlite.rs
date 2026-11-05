@@ -348,10 +348,26 @@ impl Store for SqliteStore {
             .map_err(unavailable)
     }
 
-    async fn close(&self) {
-        // Closing the last connection checkpoints the write-ahead log into
-        // the database file, so the file alone holds every record.
+    async fn close(&self) -> Result<(), StoreError> {
+        // Fold the write-ahead log into the database file first, so the file
+        // alone holds every record whatever other connections do. Closing
+        // the last connection does it too, but connections closing at once,
+        // or one still reading, leave it undone. FULL waits (up to the busy
+        // timeout) only for a writer or a reader of an older snapshot;
+        // TRUNCATE would also wait out readers of the latest one. Still busy
+        // after that, another process holds the file and folds in the rest
+        // when it closes.
+        let checkpoint = sqlx::query("PRAGMA wal_checkpoint(FULL)")
+            .fetch_one(&self.pool)
+            .await;
         self.pool.close().await;
+        match checkpoint {
+            Ok(_) => Ok(()),
+            Err(e) if is_busy(&e) => Ok(()),
+            Err(e) => Err(StoreError::Internal(format!(
+                "the write-ahead log could not be folded into the file: {e}"
+            ))),
+        }
     }
 
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {

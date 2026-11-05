@@ -427,8 +427,11 @@ pub enum IdemClaim {
 pub trait Store: Send + Sync + 'static {
     async fn ping(&self) -> Result<(), StoreError>;
     /// Finish writing and release the store. Records are durable before
-    /// this; a local file is left complete on its own.
-    async fn close(&self) {}
+    /// this; a local file is left complete on its own, and an error says why
+    /// it could not be.
+    async fn close(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Latest applied migration version, if any.
     async fn migration_version(&self) -> Result<Option<i64>, StoreError>;
 

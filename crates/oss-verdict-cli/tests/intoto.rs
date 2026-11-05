@@ -171,7 +171,7 @@ async fn documented_recipe_reproduces_the_subject() {
             "{}\necho \"after: ${{GIT_INDEX_FILE:-unset}} $#\"",
             recipe()
         );
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(oss_verdict_cli::check::sh().unwrap())
             .arg("-c")
             .arg(script)
             .current_dir(dir)

@@ -894,7 +894,7 @@ async fn a_newer_schema_is_refused() {
     .execute(s.pool())
     .await
     .unwrap();
-    s.close().await;
+    s.close().await.unwrap();
     let path = dir.path().join("verdicts.db");
     let url = StoreUrl::parse(&format!("sqlite://{}", path.display())).unwrap();
     match url.open(true).await {
@@ -903,6 +903,51 @@ async fn a_newer_schema_is_refused() {
         }
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
+}
+
+/// Once closed, the file alone holds every record, even while another
+/// connection is reading it (which keeps the connections closing from
+/// folding the write-ahead log in themselves).
+#[tokio::test]
+async fn a_closed_file_is_complete_on_its_own() {
+    use sqlx::{Connection, Row};
+    let (dir, s) = sqlite_file().await;
+    let path = dir.path().join("verdicts.db");
+    sqlx::query("CREATE TABLE kept (n INTEGER); INSERT INTO kept VALUES (7)")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let mut reader = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT n FROM kept")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    s.close().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "closing waited for a reader of the latest records"
+    );
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    let mut alone = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&copy),
+    )
+    .await
+    .unwrap();
+    let n: i64 = sqlx::query("SELECT n FROM kept")
+        .fetch_one(&mut alone)
+        .await
+        .expect("the file alone lacks the last write")
+        .get("n");
+    assert_eq!(n, 7);
 }
 
 /// A new file held by another process (an exclusive transaction while the
