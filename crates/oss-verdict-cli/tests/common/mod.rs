@@ -74,6 +74,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         source,
         echo: false,
         freeze: true,
+        trace_thread: None,
     }
 }
 
@@ -81,6 +82,7 @@ pub fn opts(env: &str, source: Source) -> Options {
 pub fn kept(env: &str, source: Source) -> Options {
     Options {
         freeze: false,
+        trace_thread: None,
         ..opts(env, source)
     }
 }
@@ -146,6 +148,7 @@ pub fn bin() -> tokio::process::Command {
         "OSS_VERDICT_SERVER",
         "OSS_VERDICT_STORE",
         "OSS_VERDICT_TENANT",
+        "OSS_VERDICT_TRACE_THREAD",
         "XDG_DATA_HOME",
         "GIT_DIR",
         "GIT_INDEX_FILE",

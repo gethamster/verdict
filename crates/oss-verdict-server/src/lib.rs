@@ -6,6 +6,7 @@ pub mod error;
 pub mod evidence;
 pub mod health;
 pub mod idempotency;
+pub mod outcomes;
 pub mod request_id;
 pub mod traces;
 pub mod verdicts;
@@ -23,21 +24,29 @@ pub struct AppState {
     pub store: Arc<dyn Store>,
     /// Trace facts, where the store keeps them.
     pub facts: Option<Arc<dyn FactStore>>,
+    /// How reading traces is going, when this service reads them.
+    pub feed: Option<traces::Feed>,
 }
 
 /// Build the router over a store that keeps no traces.
 pub fn app(store: Arc<dyn Store>) -> Router {
-    app_with_facts(store, None)
+    app_with_facts(store, None, None)
 }
 
 /// Build the router. Write routes go through the Idempotency-Key layer.
-pub fn app_with_facts(store: Arc<dyn Store>, facts: Option<Arc<dyn FactStore>>) -> Router {
-    let state = AppState { store, facts };
+/// `feed` is set when this service itself reads traces into `facts`.
+pub fn app_with_facts(
+    store: Arc<dyn Store>,
+    facts: Option<Arc<dyn FactStore>>,
+    feed: Option<traces::Feed>,
+) -> Router {
+    let state = AppState { store, facts, feed };
     let writes = Router::new()
         .route("/v1/contracts", post(contracts::freeze))
         .route("/v1/attempts", post(attempts::record))
         .route("/v1/evidence", post(evidence::attach))
         .route("/v1/verdicts", post(verdicts::issue))
+        .route("/v1/outcomes", post(outcomes::record))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             idempotency::layer,
@@ -51,6 +60,8 @@ pub fn app_with_facts(store: Arc<dyn Store>, facts: Option<Arc<dyn FactStore>>) 
         .route("/v1/attempts/{tenant}/{id}", get(attempts::get))
         .route("/v1/evidence", get(evidence::list))
         .route("/v1/verdicts", get(verdicts::by_decision))
+        .route("/v1/outcomes", get(outcomes::list))
+        .route("/v1/metrics/boomerang-rate", get(outcomes::boomerang_rate))
         .route("/v1/traces/status", get(traces::status))
         .route("/v1/traces/threads/{thread_id}", get(traces::thread))
         .route(

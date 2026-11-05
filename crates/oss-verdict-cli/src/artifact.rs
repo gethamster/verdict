@@ -66,7 +66,7 @@ pub enum Source {
     Manifest,
 }
 
-/// The files under evaluation. Built only by [`digest`], so the digest and
+/// The files under evaluation. Built only in this module, so the digest and
 /// what it was computed from always agree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
@@ -82,7 +82,8 @@ pub enum Kind {
         object_format: String,
         /// The tree object id, lowercase hex.
         tree: String,
-        /// Where the work tree is on this machine; not part of the identity.
+        /// A directory git runs in for this tree (the work tree, or the
+        /// repository for a commit); not part of the identity.
         top: PathBuf,
     },
     Manifest {
@@ -251,50 +252,22 @@ fn wrap(body: &Value) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
-/// The files of commit `rev` in the repository at `dir`, a work tree or a
-/// bare repository, without checking anything out. The digest is the one a
-/// clean checkout of that commit gets.
-pub fn at_commit(dir: &Path, rev: &str) -> Result<Artifact> {
-    let tree = commit_tree(dir, rev)?;
-    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
-    let body = json!({
-        "digest_version": 1, "kind": "git_tree",
-        "object_format": object_format, "tree": tree,
-    });
-    Ok(Artifact {
-        digest: wrap(&body),
-        kind: Kind::GitTree {
-            object_format,
-            tree,
-            top: dir.to_owned(),
-        },
-        ignored: Vec::new(),
-    })
-}
-
-/// The text of `path` in commit `rev`, where `path` is relative to the
-/// directory `dir` is in (the repository's top for a bare repository).
-pub fn file_at_commit(dir: &Path, rev: &str, path: &Path) -> Result<String> {
-    let tree = commit_tree(dir, rev)?;
-    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None).unwrap_or_default();
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
-    let spec = format!("{tree}:{prefix}{path}");
-    let out = run_git(dir, &["cat-file", "blob", &spec], None)?;
-    if !out.status.success() {
-        return Err(Error::Usage(format!("commit {rev} has no {prefix}{path}")));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|_| Error::Usage(format!("{prefix}{path} in commit {rev} is not UTF-8")))
-}
-
-/// The tree id of commit `rev`, or a usage error naming it.
-fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
+/// The tree of commit `rev` in the repository at `dir`, a work tree or a bare
+/// repository. Git's own errors (no git, not a repository, an untrusted
+/// owner) are reported as they are; only a name that is not a commit is
+/// this error.
+pub fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
+    git_out(dir, &["rev-parse", "--git-dir"], None)?;
     let spec = format!("{rev}^{{tree}}");
     git_out(
         dir,
-        &["rev-parse", "--verify", "--end-of-options", &spec],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
         None,
     )
     .map_err(|_| {
@@ -303,6 +276,81 @@ fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
             dir.display()
         ))
     })
+}
+
+/// The files of a commit's `tree` (from [`commit_tree`]), without checking
+/// anything out: the digest a clean checkout of that commit gets.
+pub fn at_tree(dir: &Path, tree: &str) -> Result<Artifact> {
+    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
+    Ok(git_tree_artifact(
+        object_format,
+        tree.to_owned(),
+        dir.to_owned(),
+        Vec::new(),
+    ))
+}
+
+/// The text of `path` in a commit's `tree`. `path` is relative to `dir`
+/// (the repository's top for a bare repository), and may not be absolute or
+/// climb out with `..`. `rev` names the commit in errors.
+pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<String> {
+    use std::path::Component;
+    if !path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::Usage(format!(
+            "with --commit, the contract is a path inside the commit, relative to the \
+             project directory: {} is not",
+            path.display()
+        )));
+    }
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
+    let full = format!("{prefix}{}", path.trim_start_matches("./"));
+    if git_out(
+        dir,
+        &["ls-tree", "--full-tree", "--name-only", tree, "--", &full],
+        None,
+    )?
+    .is_empty()
+    {
+        return Err(Error::Usage(format!("commit {rev} has no {full}")));
+    }
+    let bytes = run_git(dir, &["cat-file", "blob", &format!("{tree}:{full}")], None)?;
+    if !bytes.status.success() {
+        return Err(Error::Local(format!(
+            "git cat-file failed: {}",
+            String::from_utf8_lossy(&bytes.stderr).trim()
+        )));
+    }
+    String::from_utf8(bytes.stdout)
+        .map_err(|_| Error::Usage(format!("{full} in commit {rev} is not UTF-8")))
+}
+
+/// A git-tree artifact. Every git-tree digest is built here, so a work
+/// tree's and a commit's agree whenever their trees do.
+fn git_tree_artifact(
+    object_format: String,
+    tree: String,
+    top: PathBuf,
+    ignored: Vec<String>,
+) -> Artifact {
+    let body = json!({
+        "digest_version": 1, "kind": "git_tree",
+        "object_format": object_format, "tree": tree,
+    });
+    Artifact {
+        digest: wrap(&body),
+        kind: Kind::GitTree {
+            object_format,
+            tree,
+            top,
+        },
+        ignored,
+    }
 }
 
 /// The folder whose files make up the artifact: the top of the git work tree
@@ -515,19 +563,7 @@ fn git_artifact(dir: &Path) -> Result<Artifact> {
     .map(str::to_owned)
     .collect();
 
-    let body = json!({
-        "digest_version": 1, "kind": "git_tree",
-        "object_format": object_format, "tree": tree,
-    });
-    Ok(Artifact {
-        digest: wrap(&body),
-        kind: Kind::GitTree {
-            object_format,
-            tree,
-            top,
-        },
-        ignored,
-    })
+    Ok(git_tree_artifact(object_format, tree, top, ignored))
 }
 
 /// A nested repository or submodule counts at its checked-out commit, so

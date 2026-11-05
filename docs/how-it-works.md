@@ -60,9 +60,30 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 
 `GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first: `limit` (1 to 1000, default 100) per page, and `before=<id>`, the smallest id of the previous page, for the next one. Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list; an unknown parameter is a 400.
 
-## Coming
+## Outcomes and the Boomerang Rate
 
-Tracking accepted work that later comes back as a revert, a reopened ticket or a follow-up fix (a **boomerang**), and reporting the Boomerang Rate: the share of accepted work that came back.
+Accepted work can come back later as a revert, a reopened ticket or a follow-up fix: a **boomerang**. An outcome records what happened to one accepted verdict:
+
+- `boomerang`: it had to be corrected. `clean`: it was looked at later and held.
+- A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. VERDICT is the number in the Verdict row (`1` for `#1`). Only accepted verdicts have outcomes; the stores refuse any other.
+- Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`; traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
+- A trace records one by itself, when the service [reads traces](#traces) on Postgres:
+  - The event is a `verdict.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`verdict.thread.id`, else `gen_ai.conversation.id`).
+  - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
+  - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres with `--store`). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
+  - Without `--trace-thread`, the attempt records the contract's `thread`, which never matches a trace thread.
+  - A thread that matches accepted work in more than one organization links nothing, and neither does a correction with no match. Each is logged with the reason once per service run, and not retried until the service restarts.
+  - Each event records at most once across all organizations.
+  - The correction's time comes from the agent's clock and the verdict's from the store's, so skew between them can move or lose a link.
+
+The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract version, however many environments accepted it, and it came back if any of those verdicts has a boomerang.
+
+- Work is *fully observed* once its first accept is at least the window old (default 7 days), whatever was recorded before then. Counting work early because it already came back would make the rate read high.
+- The rate counts the latest fully observed work (default 50): the pieces with a boomerang, divided by all of them. It lists, for each piece that came back, the verdict that carries the boomerang.
+- Work still inside its window is reported as pending, with how much of it already came back. With nothing fully observed yet, there is no rate rather than 0%.
+- The rate says whether the service answering links trace corrections itself. Boomerangs that another service linked into the same store count either way.
+
+Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
 
 ## Compared with trace and eval tools
 
@@ -75,9 +96,12 @@ Trace tools show what happened in a run, and eval tools score an output. oss-ver
 Nothing here needs a particular agent or platform:
 
 - Spans arrive over OTLP through any OTel Collector, using its standard ClickHouse exporter.
-- Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a `chat {model}` span, `gen_ai.request.model` or `gen_ai.response.model`, and `gen_ai.usage.*` tokens.
-- The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `supabuild.thread.id`.
-- A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call and those fields stay empty.
+- Model calls follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/): a span whose `gen_ai.operation.name` is `chat`, `text_completion` or `generate_content` (or, with no operation name, a `chat {model}` span name), with `gen_ai.request.model` or `gen_ai.response.model` and `gen_ai.usage.*` tokens.
+- The thread is `gen_ai.conversation.id`, the conventions' own conversation id, unless a span carries `verdict.thread.id`.
+- A few things have no OpenTelemetry convention yet: a key that makes a retried call count once, cost, check results, and acceptance and correction events. For these oss-verdict reads its own optional attributes ([the list](attributes.md)). Without them, each span counts as its own call, cost shows as unknown, and no checks or corrections are listed.
+- A retried call counts once, with the usage of the attempt that reported it (a failed first attempt usually reports none).
+
+Spans are read in the order they ended, so a span that ran for hours is read once it ends. Each read starts the overlap (`OSS_VERDICT_TRACE_OVERLAP_SECS`, 10 minutes by default) before the end of the last span read, to catch spans that reach ClickHouse late. A span that lasted longer than `OSS_VERDICT_TRACE_MAX_SPAN_SECS` (a day by default) may be missed. A row that cannot be read, or a span or event whose data Postgres refuses, is logged as not stored and passed rather than read again forever; the rest of that span is stored all the same. A NUL character, which Postgres cannot store, becomes U+FFFD. Any other failure, of ClickHouse or of Postgres, stops that read, and the next one starts again from the last page it saved. A read that runs out of time part way through a backlog keeps what it saved, and the next carries on. `GET /v1/traces/status` shows whether the service is reading traces, when a read last read everything there was, how far behind it is, its last error, and whether reading has stalled or stopped.
 
 If you already send GenAI spans to a tracing tool, the Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
 
@@ -95,8 +119,8 @@ ClickHouse holds the raw OTel data, and oss-verdict only reads it.
 The OTel Collector delivers at least once, so ClickHouse can hold the same span more than once. oss-verdict turns that into one fact per span:
 
 - Spans are identified by trace id and span id. A redelivery with the same canonical payload is a no-op. A different payload under the same identity is **quarantined**: the first fact stays, and the conflicting payload is kept for inspection, once.
-- Span events have no native id, so each gets a stable id from its span, its name and its `supabuild.idempotency_key`, or its time when there is no key.
-- Model calls are counted by `supabuild.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
+- Span events have no native id, so each gets a stable id from its span, its name and its `verdict.idempotency_key`, or its time when there is no key.
+- Model calls are counted by `verdict.idempotency_key`, so a retry that arrives as a new span counts once. A call without a key counts once per span.
 
 ## Requests
 

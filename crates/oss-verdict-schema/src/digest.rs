@@ -6,7 +6,8 @@ use crate::obligation::{self, Obligation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Domain separator, prepended (with a NUL) to the canonical bytes.
+/// Domain separator, prepended (with a NUL) to the canonical bytes. It keeps
+/// the project's original name: changing it would change every digest.
 pub const DOMAIN: &str = "supabuild.eval-contract";
 /// Envelope version; bump on any change to what goes into the digest.
 pub const DIGEST_VERSION: u32 = 1;

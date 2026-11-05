@@ -3,38 +3,20 @@
 //! only reads ClickHouse; it never writes there. Dedup happens downstream in
 //! the Postgres [`crate::fact::FactStore`], not with read-side `argMax`.
 
+use crate::feed::{PageRow, SpanPosition};
 use crate::otlp::{RawEvent, RawSpan};
 use crate::StoreError;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// One span row with its attributes flattened. Kept for the M1 trait surface.
+/// One span row with its attributes flattened, for [`OtelReader`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanRow {
     pub trace_id: String,
     pub span_id: String,
     pub span_name: String,
     pub attributes: BTreeMap<String, String>,
-}
-
-/// Where a span sits in the order spans are read in. Fields are in that
-/// order, so comparing positions compares read order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SpanPosition {
-    pub start_unix_nano: i64,
-    pub trace_id: String,
-    pub span_id: String,
-}
-
-impl SpanPosition {
-    pub fn of(s: &RawSpan) -> Self {
-        Self {
-            start_unix_nano: s.start_unix_nano,
-            trace_id: s.trace_id.clone(),
-            span_id: s.span_id.clone(),
-        }
-    }
 }
 
 /// Read-only: implementations must never write to ClickHouse.
@@ -53,104 +35,157 @@ pub struct ClickHouseOtelReader {
     user: Option<String>,
     pass: Option<String>,
     database: String,
+    max_span_nanos: i64,
 }
+
+/// How long a span may last and still be read, by default: a day.
+pub const DEFAULT_MAX_SPAN_NANOS: i64 = 86_400 * 1_000_000_000;
 
 /// Times come back as integer nanoseconds (DateTime64 would serialize as a
 /// date string), and resource attributes are read so they can be folded in the
-/// same way the OTLP parser folds them.
+/// same way the OTLP parser folds them. `row_hash` covers every column read,
+/// so two versions of one span differ in it.
 const SELECT_COLS: &str = "TraceId, SpanId, ParentSpanId, SpanName, ServiceName, \
      toInt64(toUnixTimestamp64Nano(Timestamp)) AS start_nanos, \
      toInt64(toUnixTimestamp64Nano(Timestamp)) + toInt64(Duration) AS end_nanos, \
      ResourceAttributes, SpanAttributes, \
      arrayMap(t -> toInt64(toUnixTimestamp64Nano(t)), Events.Timestamp) AS ev_ts, \
-     Events.Name AS ev_name, Events.Attributes AS ev_attrs";
+     Events.Name AS ev_name, Events.Attributes AS ev_attrs, \
+     cityHash64(ParentSpanId, SpanName, ServiceName, Timestamp, Duration, \
+                ResourceAttributes, SpanAttributes, Events.Timestamp, Events.Name, \
+                Events.Attributes) AS row_hash";
 
 impl ClickHouseOtelReader {
     /// Build a reader from a `CLICKHOUSE_URL`-style string.
+    /// `url` must be `http://` or `https://`. A request that does not connect
+    /// in 10 s or finish in 60 s fails as unavailable.
     pub fn from_url(url: &str, database: &str) -> Result<Self, StoreError> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(StoreError::Internal(
+                "the ClickHouse URL must start with http:// or https://".into(),
+            ));
+        }
         let (base, user, pass) = split_userinfo(url);
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| StoreError::Internal(format!("building the ClickHouse client: {e}")))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             base,
             user,
             pass,
             database: database.to_owned(),
+            max_span_nanos: DEFAULT_MAX_SPAN_NANOS,
+        })
+    }
+
+    /// Spans that lasted up to `nanos` (default a day) are always read; a
+    /// longer one may be missed, because each page looks back only this far,
+    /// from where it starts, for when spans started.
+    pub fn with_max_span(mut self, nanos: i64) -> Self {
+        self.max_span_nanos = nanos.max(0);
+        self
+    }
+
+    /// Check that `otel_traces` can be read, with the columns the reader
+    /// selects.
+    pub async fn probe(&self) -> Result<(), ProbeError> {
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM {}.otel_traces LIMIT 0",
+            self.database
+        );
+        self.query(&sql).await.map(|_| ()).map_err(|f| ProbeError {
+            status: match &f {
+                Failure::NoAnswer(_) | Failure::BrokenOff(_) => None,
+                Failure::Status { status, .. } => Some(*status),
+                Failure::Exception { .. } | Failure::NotJson(_) => Some(200),
+            },
+            code: f.code(),
+            message: f.to_string(),
         })
     }
 
     async fn query_json_each_row(&self, sql: &str) -> Result<Vec<Value>, StoreError> {
+        self.query(sql).await.map_err(Failure::into_store_error)
+    }
+
+    async fn query(&self, sql: &str) -> Result<Vec<Value>, Failure> {
         let full = format!("{sql} FORMAT JSONEachRow");
         let mut req = self.client.post(&self.base).body(full);
         if let Some(u) = &self.user {
             req = req.basic_auth(u, self.pass.clone());
         }
-        // Transport failures and 5xx are outages worth retrying; a 4xx (bad SQL,
-        // auth) or an unreadable row is a fault that a retry will not fix.
         let resp = req
             .send()
             .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        let code = resp.status();
+            .map_err(|e| Failure::NoAnswer(with_causes(&e)))?;
+        let status = resp.status().as_u16();
+        let header_code = resp
+            .headers()
+            .get("x-clickhouse-exception-code")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok());
         let text = resp
             .text()
             .await
-            .map_err(|e| StoreError::Unavailable(format!("clickhouse {code}: {e}")))?;
-        if code.is_server_error() {
-            return Err(StoreError::Unavailable(format!(
-                "clickhouse {code}: {text}"
-            )));
+            .map_err(|e| Failure::BrokenOff(with_causes(&e)))?;
+        if !(200..300).contains(&status) {
+            let reason = first_line(&text);
+            return Err(Failure::Status {
+                status,
+                code: header_code.or_else(|| exception_code(&reason)),
+                reason,
+            });
         }
-        if !code.is_success() {
-            return Err(StoreError::Internal(format!("clickhouse {code}: {text}")));
-        }
-        text.lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                serde_json::from_str(l)
-                    .map_err(|e| StoreError::Internal(format!("clickhouse row: {e}: {l}")))
-            })
-            .collect()
+        json_each_row(&text)
     }
 
-    /// One page of raw spans (with events) that started at or after
-    /// `since_unix_nano`, in `(start, trace id, span id)` order, after the
-    /// span `after` when given. May include at-least-once duplicates; dedup
-    /// is the [`crate::fact::FactStore`]'s job.
+    /// One page of span rows that ended at or after `since_unix_nano`, in
+    /// [`SpanPosition`] order (end, trace id, span id, row hash), after the
+    /// position `after` when given. Each row is a span, or why it could not
+    /// be read, with its position either way, so a bad row is reported and
+    /// passed rather than read again forever. May include at-least-once
+    /// duplicates; dedup is the [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_page(
         &self,
         since_unix_nano: i64,
         after: Option<&SpanPosition>,
         limit: u32,
-    ) -> Result<Vec<RawSpan>, StoreError> {
+    ) -> Result<Vec<PageRow>, StoreError> {
+        // Every row of this page ends at or after `from`, so a span that
+        // lasted up to the longest span read started after `started`. That
+        // bound lets ClickHouse skip old parts.
+        let from = after.map_or(since_unix_nano, |a| a.end_unix_nano.max(since_unix_nano));
+        let started = from.saturating_sub(self.max_span_nanos).max(0);
         let after = match after {
             None => String::new(),
             Some(a) => format!(
-                " AND (start_nanos, TraceId, SpanId) > ({}, '{}', '{}')",
-                a.start_unix_nano,
+                " AND (end_nanos, TraceId, SpanId, row_hash) > ({}, '{}', '{}', {})",
+                a.end_unix_nano,
                 escape(&a.trace_id),
-                escape(&a.span_id)
+                escape(&a.span_id),
+                a.content_hash
             ),
         };
         let sql = format!(
             "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE Timestamp >= fromUnixTimestamp64Nano(toInt64({since_unix_nano})){after} \
-             ORDER BY start_nanos, TraceId, SpanId LIMIT {limit}",
+             WHERE Timestamp >= fromUnixTimestamp64Nano(toInt64({started})) \
+             AND end_nanos >= {since_unix_nano}{after} \
+             ORDER BY end_nanos, TraceId, SpanId, row_hash LIMIT {limit}",
             db = self.database
         );
-        self.query_json_each_row(&sql)
-            .await?
-            .iter()
-            .map(row_to_raw_span)
-            .collect()
+        page_rows(&self.query_json_each_row(&sql).await?)
     }
 
-    /// Raw spans (with events) for one `supabuild.thread.id`. May include
+    /// Raw spans (with events) for one `verdict.thread.id`. May include
     /// at-least-once duplicates; dedup is the [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_for_thread(&self, thread_id: &str) -> Result<Vec<RawSpan>, StoreError> {
         let esc = escape(thread_id);
         let sql = format!(
             "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE SpanAttributes['supabuild.thread.id'] = '{esc}' \
+             WHERE SpanAttributes['verdict.thread.id'] = '{esc}' \
              ORDER BY start_nanos, SpanId",
             db = self.database
         );
@@ -177,6 +212,252 @@ impl OtelReader for ClickHouseOtelReader {
             })
             .collect())
     }
+}
+
+/// Why [`ClickHouseOtelReader::probe`] could not read `otel_traces`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeError {
+    /// The HTTP status ClickHouse (or a proxy in front of it) answered with,
+    /// when it answered.
+    pub status: Option<u16>,
+    /// ClickHouse's exception code, when it gave one.
+    pub code: Option<u32>,
+    /// The connection error with its causes, or the status and the first
+    /// line of the reply.
+    pub message: String,
+}
+
+/// What a failed probe points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeCause {
+    /// No answer: a wrong host or port, or ClickHouse is not up yet.
+    Unreachable,
+    /// ClickHouse refused the user (HTTP 401 or 403): wrong credentials, or
+    /// no right to read the table. Unlike the others, waiting will not fix
+    /// it.
+    AccessRefused,
+    /// No such database (code 81).
+    NoDatabase,
+    /// No `otel_traces` table (code 60): the Collector creates it when it
+    /// first writes.
+    NoTable,
+    /// `otel_traces` lacks a column the reader selects (code 47).
+    ColumnsDiffer,
+    /// Anything else.
+    Other,
+}
+
+impl ProbeError {
+    pub fn cause(&self) -> ProbeCause {
+        match (self.status, self.code) {
+            (None, _) => ProbeCause::Unreachable,
+            (Some(401 | 403), _) => ProbeCause::AccessRefused,
+            (_, Some(81)) => ProbeCause::NoDatabase,
+            (_, Some(60)) => ProbeCause::NoTable,
+            (_, Some(47)) => ProbeCause::ColumnsDiffer,
+            _ => ProbeCause::Other,
+        }
+    }
+
+    /// See [`ProbeCause::AccessRefused`].
+    pub fn access_refused(&self) -> bool {
+        self.cause() == ProbeCause::AccessRefused
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Why a ClickHouse query failed.
+#[derive(Debug)]
+enum Failure {
+    /// No answer: the host is unreachable, or the request timed out.
+    NoAnswer(String),
+    /// The reply broke off before it was complete.
+    BrokenOff(String),
+    /// An answer that is not a success: its status, ClickHouse's exception
+    /// code when it gave one, and the first line of the reply.
+    Status {
+        status: u16,
+        code: Option<u32>,
+        reason: String,
+    },
+    /// A success that ClickHouse ended with an exception part way through.
+    Exception { code: Option<u32>, text: String },
+    /// A row that is not JSON.
+    NotJson(String),
+}
+
+/// ClickHouse exception codes that a retry may get past: timeouts (159,
+/// 209), too many queries (202), network errors (210), memory limits (241,
+/// 242), too many parts (252), all connection tries failed (279), a
+/// cancelled query (394) and a Keeper error (999).
+const PASSING_CODES: [u32; 10] = [159, 202, 209, 210, 241, 242, 252, 279, 394, 999];
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer(m) => write!(f, "ClickHouse did not answer: {m}"),
+            Self::BrokenOff(m) => write!(f, "ClickHouse's reply broke off: {m}"),
+            Self::Status { status, reason, .. } => {
+                write!(f, "ClickHouse answered HTTP {status}: {reason}")
+            }
+            Self::Exception { text, .. } => {
+                write!(f, "ClickHouse failed part way through its reply: {text}")
+            }
+            Self::NotJson(m) => write!(f, "ClickHouse returned a row that is not JSON: {m}"),
+        }
+    }
+}
+
+impl Failure {
+    fn code(&self) -> Option<u32> {
+        match self {
+            Self::Status { code, .. } | Self::Exception { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    /// An outage a retry may get past is `Unavailable`: no answer, or an
+    /// exception whose code is one of [`PASSING_CODES`], or, without a code,
+    /// a timeout or busy answer (408, 429, 502, 503, 504). Anything else,
+    /// such as a missing table, a refused user or a query ClickHouse cannot
+    /// run, is `Internal`: retrying will meet it again.
+    fn into_store_error(self) -> StoreError {
+        let outage = match (&self, self.code()) {
+            (Self::NoAnswer(_) | Self::BrokenOff(_), _) => true,
+            (_, Some(code)) => PASSING_CODES.contains(&code),
+            (Self::Status { status, .. }, None) => {
+                matches!(status, 408 | 429 | 502 | 503 | 504)
+            }
+            _ => false,
+        };
+        if outage {
+            StoreError::Unavailable(self.to_string())
+        } else {
+            StoreError::Internal(self.to_string())
+        }
+    }
+}
+
+/// The code in a ClickHouse exception's text: `Code: 159. DB::Exception: ...`.
+fn exception_code(text: &str) -> Option<u32> {
+    let rest = &text[text.find("Code: ")? + "Code: ".len()..];
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+/// An error with its causes, `error: cause: cause`, so a refused connection
+/// says so rather than only that a request failed.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let m = c.to_string();
+        if !text.contains(&m) {
+            text.push_str(": ");
+            text.push_str(&m);
+        }
+        cause = c.source();
+    }
+    text
+}
+
+/// The first line of ClickHouse's reply, which says what failed; the rest is
+/// help text. An `{"exception": ...}` line, as JSON formats wrap errors, is
+/// unwrapped.
+fn first_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("(an empty reply)");
+    let line = exception(line).unwrap_or_else(|| line.to_owned());
+    const MAX: usize = 500;
+    match line.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
+}
+
+/// The exception a line of a reply reports, if it is one:
+/// `{"exception": "..."}`, as ClickHouse wraps errors in JSON formats, or
+/// its plain-text form.
+fn exception(line: &str) -> Option<String> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(v) => exception_row(&v),
+        Err(_) => {
+            (line.starts_with("Code: ") || line.contains("DB::Exception")).then(|| line.to_owned())
+        }
+    }
+}
+
+fn exception_row(v: &Value) -> Option<String> {
+    let o = v.as_object()?;
+    match (o.len(), o.get("exception")) {
+        (1, Some(Value::String(e))) => Some(e.clone()),
+        _ => None,
+    }
+}
+
+/// The rows of a `JSONEachRow` reply. A reply that ClickHouse had to end
+/// with an exception part way through fails with that exception, rather
+/// than reading it as a row.
+fn json_each_row(text: &str) -> Result<Vec<Value>, Failure> {
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut rows = Vec::new();
+    for line in lines() {
+        let row = match serde_json::from_str::<Value>(line) {
+            Ok(row) => row,
+            // A reply cut short by an exception may end part way through a row.
+            Err(e) => {
+                return Err(lines()
+                    .find_map(exception)
+                    .map_or_else(|| Failure::NotJson(e.to_string()), cut_short))
+            }
+        };
+        if let Some(e) = exception_row(&row) {
+            return Err(cut_short(e));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn cut_short(text: String) -> Failure {
+    Failure::Exception {
+        code: exception_code(&text),
+        text,
+    }
+}
+
+/// A page of rows as ClickHouse returns them (`JSONEachRow`, with the
+/// columns the reader selects) as [`PageRow`]s. A row that is not a span is
+/// passed with its reason; a row whose position cannot be read fails the
+/// page, since paging on from a guessed position would read from the wrong
+/// place.
+pub fn page_rows(rows: &[Value]) -> Result<Vec<PageRow>, StoreError> {
+    rows.iter()
+        .map(|row| {
+            let id = |k: &str| match row.get(k) {
+                Some(Value::String(s)) => Ok(s.clone()),
+                other => Err(bad(format_args!("{k} is not a string: {other:?}"))),
+            };
+            let position = SpanPosition {
+                end_unix_nano: as_i64(&row["end_nanos"], "end_nanos")?,
+                trace_id: id("TraceId")?,
+                span_id: id("SpanId")?,
+                content_hash: as_u64(&row["row_hash"], "row_hash")?,
+            };
+            let span = row_to_raw_span(row).map_err(|e| e.to_string());
+            Ok(PageRow { position, span })
+        })
+        .collect()
 }
 
 /// Split `scheme://user:pass@host...` into (base-without-userinfo, user, pass).
@@ -214,7 +495,7 @@ fn str_map(v: &Value) -> Result<BTreeMap<String, String>, StoreError> {
         .collect()
 }
 
-/// ClickHouse JSON output quotes 64-bit integers; accept either form.
+/// ClickHouse JSON output may quote 64-bit integers; accept either form.
 fn as_i64(v: &Value, what: &str) -> Result<i64, StoreError> {
     match v {
         Value::String(s) => s.parse().ok(),
@@ -222,6 +503,15 @@ fn as_i64(v: &Value, what: &str) -> Result<i64, StoreError> {
         _ => None,
     }
     .ok_or_else(|| bad(format_args!("{what} is not an integer: {v}")))
+}
+
+fn as_u64(v: &Value, what: &str) -> Result<u64, StoreError> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+    .ok_or_else(|| bad(format_args!("{what} is not an unsigned integer: {v}")))
 }
 
 fn row_to_raw_span(row: &Value) -> Result<RawSpan, StoreError> {
@@ -266,7 +556,8 @@ fn row_to_raw_span(row: &Value) -> Result<RawSpan, StoreError> {
         span_id,
         attributes,
         events,
-    })
+    }
+    .without_nul())
 }
 
 #[cfg(test)]
@@ -283,9 +574,9 @@ mod tests {
             "ServiceName": "adam", "start_nanos": "1793300000000000001",
             "end_nanos": "1793300000000000002",
             "ResourceAttributes": {"service.name": "adam", "team.id": "org_1"},
-            "SpanAttributes": {"supabuild.cost.usd": "1"},
-            "ev_ts": ["1793300000000000003"], "ev_name": ["supabuild.acceptance"],
-            "ev_attrs": [{"supabuild.idempotency_key": "k"}]
+            "SpanAttributes": {"verdict.cost.usd": "1"},
+            "ev_ts": ["1793300000000000003"], "ev_name": ["verdict.acceptance"],
+            "ev_attrs": [{"verdict.idempotency_key": "k"}]
         });
         let otlp = serde_json::json!({ "resourceSpans": [{
             "resource": { "attributes": [
@@ -294,9 +585,9 @@ mod tests {
             "scopeSpans": [{ "spans": [{
                 "traceId": "t", "spanId": "s", "name": "chat m",
                 "startTimeUnixNano": "1793300000000000001", "endTimeUnixNano": "1793300000000000002",
-                "attributes": [{"key": "supabuild.cost.usd", "value": {"doubleValue": 1.0}}],
-                "events": [{ "name": "supabuild.acceptance", "timeUnixNano": "1793300000000000003",
-                    "attributes": [{"key": "supabuild.idempotency_key", "value": {"stringValue": "k"}}]}]
+                "attributes": [{"key": "verdict.cost.usd", "value": {"doubleValue": 1.0}}],
+                "events": [{ "name": "verdict.acceptance", "timeUnixNano": "1793300000000000003",
+                    "attributes": [{"key": "verdict.idempotency_key", "value": {"stringValue": "k"}}]}]
             }]}]
         }]});
         let from_ch = row_to_raw_span(&row).unwrap();
@@ -316,6 +607,164 @@ mod tests {
         assert!(row_to_raw_span(&row).is_ok());
         row["SpanId"] = "".into();
         assert!(row_to_raw_span(&row).is_err(), "empty span id");
+    }
+
+    #[test]
+    fn nul_characters_become_replacement_characters() {
+        let row = serde_json::json!({
+            "TraceId": "t", "SpanId": "s", "SpanName": "chat\u{0}m",
+            "start_nanos": "1", "end_nanos": "2",
+            "SpanAttributes": {"check.id": "bad\u{0}check"},
+            "ev_ts": ["2"], "ev_name": ["e"], "ev_attrs": [{"k\u{0}": "v"}]
+        });
+        let span = row_to_raw_span(&row).unwrap();
+        assert_eq!(span.span_name, "chat\u{FFFD}m");
+        assert_eq!(span.attributes["check.id"], "bad\u{FFFD}check");
+        assert!(span.events[0].attributes.contains_key("k\u{FFFD}"));
+    }
+
+    #[test]
+    fn a_reply_that_ends_in_an_exception_fails_with_it() {
+        let row = r#"{"TraceId":"t","SpanId":"s"}"#;
+        let ended = format!(
+            "{row}\n{{\"exception\": \"Code: 159. DB::Exception: Timeout exceeded. (TIMEOUT_EXCEEDED)\"}}\n"
+        );
+        match json_each_row(&ended) {
+            Err(Failure::Exception { code, text }) => {
+                assert_eq!(code, Some(159));
+                assert!(text.starts_with("Code: 159."), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Cut off part way through a row, with the exception in plain text.
+        let cut = format!("{row}\n{{\"TraceId\":\"t2\nCode: 241. DB::Exception: Memory limit\n");
+        assert!(matches!(
+            json_each_row(&cut),
+            Err(Failure::Exception {
+                code: Some(241),
+                ..
+            })
+        ));
+        assert_eq!(json_each_row(&format!("{row}\n{row}\n")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_failures_a_retry_may_get_past_are_outages() {
+        let outage = |f: Failure| matches!(f.into_store_error(), StoreError::Unavailable(_));
+        let status = |status, code| Failure::Status {
+            status,
+            code,
+            reason: String::new(),
+        };
+        let exception = |text: &str| cut_short(text.into());
+        // By ClickHouse's exception code, whatever the status.
+        for code in PASSING_CODES {
+            assert!(outage(status(500, Some(code))), "{code}");
+        }
+        for code in [47, 60, 62, 81, 192, 497, 516] {
+            assert!(!outage(status(500, Some(code))), "{code}");
+            assert!(!outage(status(404, Some(code))), "{code}");
+        }
+        assert!(outage(exception(
+            "Code: 159. DB::Exception: Timeout exceeded"
+        )));
+        assert!(!outage(exception("Code: 395. DB::Exception: throwIf")));
+        assert!(!outage(exception("DB::Exception without a code")));
+        // Without a code, by the status: a proxy's busy or timed-out answer.
+        for s in [408, 429, 502, 503, 504] {
+            assert!(outage(status(s, None)), "{s}");
+        }
+        for s in [300, 400, 401, 403, 404, 413, 500, 501] {
+            assert!(!outage(status(s, None)), "{s}");
+        }
+        assert!(outage(Failure::NoAnswer("connection refused".into())));
+        assert!(outage(Failure::BrokenOff("connection reset".into())));
+        assert!(!outage(Failure::NotJson("expected value".into())));
+    }
+
+    #[test]
+    fn a_probe_names_what_it_points_to() {
+        let cause = |status, code| {
+            ProbeError {
+                status,
+                code,
+                message: String::new(),
+            }
+            .cause()
+        };
+        assert_eq!(cause(None, None), ProbeCause::Unreachable);
+        assert_eq!(cause(Some(401), None), ProbeCause::AccessRefused);
+        assert_eq!(cause(Some(403), Some(516)), ProbeCause::AccessRefused);
+        assert_eq!(cause(Some(404), Some(81)), ProbeCause::NoDatabase);
+        assert_eq!(cause(Some(404), Some(60)), ProbeCause::NoTable);
+        assert_eq!(cause(Some(404), Some(47)), ProbeCause::ColumnsDiffer);
+        assert_eq!(cause(Some(404), None), ProbeCause::Other);
+        assert_eq!(cause(Some(500), Some(241)), ProbeCause::Other);
+    }
+
+    /// A server on a free port that answers every request with `reply`.
+    fn answering(reply: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 65536]);
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn the_exception_code_header_decides_an_outage() {
+        let read = |reply: &'static str| async move {
+            ClickHouseOtelReader::from_url(&answering(reply), "otel")
+                .unwrap()
+                .raw_spans_page(0, None, 10)
+                .await
+        };
+        let unknown_table = "HTTP/1.1 500 Internal Server Error\r\n\
+            X-ClickHouse-Exception-Code: 60\r\ncontent-length: 21\r\nconnection: close\r\n\r\n\
+            Unknown table, say so";
+        assert!(matches!(
+            read(unknown_table).await,
+            Err(StoreError::Internal(_))
+        ));
+        let memory = "HTTP/1.1 500 Internal Server Error\r\n\
+            X-ClickHouse-Exception-Code: 241\r\ncontent-length: 13\r\nconnection: close\r\n\r\n\
+            Memory limit.";
+        assert!(matches!(
+            read(memory).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        let busy = "HTTP/1.1 503 Service Unavailable\r\n\
+            content-length: 4\r\nconnection: close\r\n\r\nbusy";
+        assert!(matches!(read(busy).await, Err(StoreError::Unavailable(_))));
+    }
+
+    #[test]
+    fn a_page_fails_on_a_row_whose_position_cannot_be_read() {
+        let row = serde_json::json!({
+            "TraceId": "t", "SpanId": "s", "start_nanos": "1", "end_nanos": "2", "row_hash": "7"
+        });
+        assert_eq!(
+            page_rows(std::slice::from_ref(&row)).unwrap()[0]
+                .position
+                .end_unix_nano,
+            2
+        );
+        let mut bad = row.clone();
+        bad["end_nanos"] = "2026-11-05 12:00:00.000000000".into();
+        assert!(page_rows(&[bad]).is_err());
+        for id in ["TraceId", "SpanId"] {
+            let mut bad = row.clone();
+            bad[id] = serde_json::json!(7);
+            assert!(page_rows(&[bad.clone()]).is_err(), "{id} not a string");
+            bad.as_object_mut().unwrap().remove(id);
+            assert!(page_rows(&[bad]).is_err(), "{id} missing");
+        }
     }
 
     #[test]

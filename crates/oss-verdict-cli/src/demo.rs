@@ -54,6 +54,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         source: Source::Manifest,
         echo: false,
         freeze: true,
+        trace_thread: None,
     };
     let p = Project::load(dir, "local")?;
     let mut say = |s: &str| writeln!(out, "{s}").map_err(io);
