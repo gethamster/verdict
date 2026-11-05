@@ -1,0 +1,75 @@
+# CI and merge gates
+
+oss-verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to fingerprint the files, so this works the same with GitHub, Walgit, Gitea, a bare repository, or no git at all.
+
+## Two setups
+
+- **A shared service (a real gate).** An [`oss-verdict-server`](server.md) keeps contracts frozen before the work. CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So the change cannot rewrite what "done" means.
+- **No service (a report).** `oss-verdict run --store memory` freezes the contract from the checkout and runs it. Nothing is kept, and a change can edit its own contract, so treat the result as a report, not a gate.
+
+## Any CI
+
+```sh
+out=$(mktemp)                            # outside the checkout
+oss-verdict run --env ci-linux > "$out"   # with $OSS_VERDICT_SERVER set
+code=$?
+cat "$out"
+exit $code
+```
+
+- **Write the verdict outside the checkout.** The shell creates the output file before oss-verdict starts, so a file inside the checkout becomes part of the files being judged.
+- **Name the environment** with `--env`, so a gate can ask for that environment's verdict.
+- **Run on a clean checkout.** The judged files are then exactly the commit's tree (`git rev-parse HEAD^{tree}`), and the verdict lists no limitations.
+- Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup, 4 retry.
+
+## GitHub Actions (non-blocking)
+
+```yaml
+name: verdict
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  verdict:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The PR's own commit, not GitHub's merge preview, so a gate can find its verdict.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install oss-verdict
+        run: cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
+      - name: Verdict
+        continue-on-error: true   # report the verdict, never block the merge
+        env:
+          OSS_VERDICT_SERVER: ${{ vars.OSS_VERDICT_SERVER }}
+        run: |
+          set +e
+          oss-verdict run --env ci-linux > "$RUNNER_TEMP/verdict.md"
+          code=$?
+          cat "$RUNNER_TEMP/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+```
+
+- The verdict appears in the run's summary. The job stays green whatever the verdict. Remove `continue-on-error` if a reject should show as a failed check.
+- The runner must reach the service. A service on a private network needs a self-hosted runner on that network. Without one, use `--store memory` and treat the result as a report.
+- Until there are prebuilt binaries, the install step builds from source. That needs read access to this repository while it is private.
+
+## A merge gate on any git server
+
+Wherever a commit is promoted (a required check, a merge queue, or the job that pushes `main` to Walgit or a bare repository), check out that exact commit and read its verdict:
+
+```sh
+git checkout --detach "$COMMIT"
+oss-verdict show --env ci-linux    # with $OSS_VERDICT_SERVER set
+# Promote only on exit 0.
+```
+
+- `show` runs no checks. It reads the verdict for these files in that environment.
+- Exit 2 means these files have no verdict in that environment yet: run CI on the commit first.
+- `show` needs the files checked out. A server-side hook with no work tree has to check the commit out into a temporary directory first.
+
+## What to trust
+
+- The service has no authentication. Anyone who can reach it can freeze a contract, so keep it on a private network and keep freezing to the people or job you trust. [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
+- With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.

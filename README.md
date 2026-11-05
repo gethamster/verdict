@@ -8,7 +8,7 @@ Freeze what "done" means before an agent starts, run the checks that prove it af
 
 Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
 
-> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries, native Windows, a pull request check, reading OpenTelemetry traces, and tracking accepted work that later comes back.
+> Early stage: the CLI, the verdict rules and the HTTP API work. Coming: prebuilt binaries, native Windows, reading OpenTelemetry traces, and tracking accepted work that later comes back.
 
 ```text
 $ oss-verdict demo
@@ -133,6 +133,7 @@ The rules are in [docs/how-it-works.md](docs/how-it-works.md).
 | [Coding agents](docs/coding-agents.md) | The loop, the next task, the skill, the Claude Code Stop hook |
 | [How it works](docs/how-it-works.md) | Obligations, evidence and the verdict rules |
 | [Running the service](docs/server.md) | `oss-verdict-server` and its HTTP API |
+| [CI and merge gates](docs/ci-and-gates.md) | Running it in CI, GitHub Actions, and gating a merge on any git server |
 | [Verdict predicate](docs/verdict-predicate-v1.md) | The in-toto output, field by field |
 | [Attributes](docs/attributes.md) | The OpenTelemetry attributes the trace reader understands (not wired up yet) |
 
