@@ -1184,6 +1184,7 @@ name = "oss-verdict-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "hex",
  "http-body-util",
  "oss-verdict-schema",
