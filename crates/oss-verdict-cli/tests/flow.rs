@@ -172,7 +172,7 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
             "[[obligation]]\nid = \"o2\"",
             &format!(
                 "[[check]]\nid = \"d\"\nrun = \"{}\"\n\n[[obligation]]\nid = \"o2\"",
-                tool.display().to_string().replace('\\', "/")
+                sh_path(&tool)
             ),
         )
         .replacen("check = \"c\"\nmandatory = false", "check = \"d\"", 1);
@@ -256,8 +256,8 @@ async fn each_environment_gets_its_own_verdict() {
     let dir = temp("env-files");
     let check = format!(
         "echo x >> {} && test -f {}",
-        runs.display(),
-        ready.display()
+        sh_path(&runs),
+        sh_path(&ready)
     );
     let p = project(&dir, 1, "It works.", &check);
     let api = Api::memory();

@@ -56,6 +56,12 @@ mandatory = false
     )
 }
 
+/// `path` as a check's `run` can name it on every platform: with `/`, which
+/// TOML and Git for Windows' sh both read as is.
+pub fn sh_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 pub fn project(dir: &Path, version: u32, claim: &str, run: &str) -> Project {
     std::fs::write(dir.join(FILE), contract_text(version, claim, run)).unwrap();
     Project::load(dir, "local").unwrap()
