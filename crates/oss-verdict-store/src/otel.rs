@@ -179,15 +179,22 @@ impl ClickHouseOtelReader {
         page_rows(&self.query_json_each_row(&sql).await?)
     }
 
-    /// Raw spans (with events) for one `verdict.thread.id`. May include
-    /// at-least-once duplicates; dedup is the [`crate::fact::FactStore`]'s job.
+    /// Raw spans (with events) for one thread, found as the parsers find a
+    /// span's thread: its resource attributes overlaid by its span
+    /// attributes, then `verdict.thread.id`, else `gen_ai.conversation.id`.
+    /// May include at-least-once duplicates; dedup is the
+    /// [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_for_thread(&self, thread_id: &str) -> Result<Vec<RawSpan>, StoreError> {
         let esc = escape(thread_id);
         let sql = format!(
             "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE SpanAttributes['verdict.thread.id'] = '{esc}' \
+             WHERE if(mapContains(mapUpdate(ResourceAttributes, SpanAttributes), '{thread}'), \
+                      mapUpdate(ResourceAttributes, SpanAttributes)['{thread}'], \
+                      mapUpdate(ResourceAttributes, SpanAttributes)['{conversation}']) = '{esc}' \
              ORDER BY start_nanos, SpanId",
-            db = self.database
+            db = self.database,
+            thread = oss_verdict_schema::attrs::verdict::THREAD_ID,
+            conversation = oss_verdict_schema::attrs::gen_ai::CONVERSATION_ID,
         );
         self.query_json_each_row(&sql)
             .await?
@@ -291,11 +298,20 @@ enum Failure {
     NotJson(String),
 }
 
-/// ClickHouse exception codes that a retry may get past: timeouts (159,
-/// 209), too many queries (202), network errors (210), memory limits (241,
-/// 242), too many parts (252), all connection tries failed (279), a
-/// cancelled query (394) and a Keeper error (999).
-const PASSING_CODES: [u32; 10] = [159, 202, 209, 210, 241, 242, 252, 279, 394, 999];
+/// ClickHouse exception codes that a retry may get past:
+/// - timeouts: TIMEOUT_EXCEEDED (159), SOCKET_TIMEOUT (209);
+/// - load: TOO_MANY_SIMULTANEOUS_QUERIES (202), NO_FREE_CONNECTION (203),
+///   MEMORY_LIMIT_EXCEEDED (241), CANNOT_ALLOCATE_MEMORY (173),
+///   TOO_MANY_PARTS (252), CANNOT_SCHEDULE_TASK (439);
+/// - the network and replicas: NETWORK_ERROR (210),
+///   ALL_CONNECTION_TRIES_FAILED (279), TOO_FEW_LIVE_REPLICAS (285);
+/// - Keeper: NO_ZOOKEEPER (225), KEEPER_EXCEPTION (999), and
+///   TABLE_IS_READ_ONLY (242), which a replicated table is while Keeper is
+///   away;
+/// - QUERY_WAS_CANCELLED (394).
+const PASSING_CODES: [u32; 15] = [
+    159, 173, 202, 203, 209, 210, 225, 241, 242, 252, 279, 285, 394, 439, 999,
+];
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -321,18 +337,24 @@ impl Failure {
         }
     }
 
-    /// An outage a retry may get past is `Unavailable`: no answer, or an
-    /// exception whose code is one of [`PASSING_CODES`], or, without a code,
-    /// a timeout or busy answer (408, 429, 502, 503, 504). Anything else,
-    /// such as a missing table, a refused user or a query ClickHouse cannot
-    /// run, is `Internal`: retrying will meet it again.
+    /// An outage a retry may get past is `Unavailable`: no answer; a
+    /// timeout, rate limit or busy answer (408, 429, 502, 503, 504), whatever
+    /// code comes with it; an exception whose code is one of
+    /// [`PASSING_CODES`]; or a 500 with no code, as a proxy sends. Anything
+    /// else, such as a missing table, a refused user or a query ClickHouse
+    /// cannot run, is `Internal`: retrying will meet it again.
     fn into_store_error(self) -> StoreError {
         let outage = match (&self, self.code()) {
             (Self::NoAnswer(_) | Self::BrokenOff(_), _) => true,
+            (
+                Self::Status {
+                    status: 408 | 429 | 502 | 503 | 504,
+                    ..
+                },
+                _,
+            ) => true,
             (_, Some(code)) => PASSING_CODES.contains(&code),
-            (Self::Status { status, .. }, None) => {
-                matches!(status, 408 | 429 | 502 | 503 | 504)
-            }
+            (Self::Status { status: 500, .. }, None) => true,
             _ => false,
         };
         if outage {
@@ -391,9 +413,9 @@ fn first_line(text: &str) -> String {
 fn exception(line: &str) -> Option<String> {
     match serde_json::from_str::<Value>(line) {
         Ok(v) => exception_row(&v),
-        Err(_) => {
-            (line.starts_with("Code: ") || line.contains("DB::Exception")).then(|| line.to_owned())
-        }
+        // ClickHouse's own text starts with its code; a row cut off part way
+        // can hold "DB::Exception" in a value, and is not one.
+        Err(_) => line.starts_with("Code: ").then(|| line.to_owned()),
     }
 }
 
@@ -685,9 +707,13 @@ mod tests {
             reason: String::new(),
         };
         let exception = |text: &str| cut_short(text.into());
-        // By ClickHouse's exception code, whatever the status.
-        for code in PASSING_CODES {
+        // By ClickHouse's exception code: timeouts, load, the network,
+        // replicas, Keeper and a cancelled query.
+        for code in [
+            159, 173, 202, 203, 209, 210, 225, 241, 242, 252, 279, 285, 394, 439, 999,
+        ] {
             assert!(outage(status(500, Some(code))), "{code}");
+            assert!(outage(status(404, Some(code))), "{code}");
         }
         for code in [47, 60, 62, 81, 192, 497, 516] {
             assert!(!outage(status(500, Some(code))), "{code}");
@@ -698,11 +724,14 @@ mod tests {
         )));
         assert!(!outage(exception("Code: 395. DB::Exception: throwIf")));
         assert!(!outage(exception("DB::Exception without a code")));
-        // Without a code, by the status: a proxy's busy or timed-out answer.
+        // A timeout, rate limit or busy answer, whatever code comes with it.
         for s in [408, 429, 502, 503, 504] {
             assert!(outage(status(s, None)), "{s}");
+            assert!(outage(status(s, Some(60))), "{s} with a code");
         }
-        for s in [300, 400, 401, 403, 404, 413, 500, 501] {
+        // Without a code: a 500, as a proxy sends, is an outage too.
+        assert!(outage(status(500, None)));
+        for s in [300, 400, 401, 403, 404, 413, 501] {
             assert!(!outage(status(s, None)), "{s}");
         }
         assert!(outage(Failure::NoAnswer("connection refused".into())));
@@ -747,29 +776,53 @@ mod tests {
 
     #[tokio::test]
     async fn the_exception_code_header_decides_an_outage() {
-        let read = |reply: &'static str| async move {
-            ClickHouseOtelReader::from_url(&answering(reply), "otel")
-                .unwrap()
-                .raw_spans_page(0, None, 10)
-                .await
+        let read = |status: &str, header: Option<u32>, body: &str| {
+            let header = header
+                .map(|c| format!("X-ClickHouse-Exception-Code: {c}\r\n"))
+                .unwrap_or_default();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let url = answering(Box::leak(reply.into_boxed_str()));
+            async move {
+                ClickHouseOtelReader::from_url(&url, "otel")
+                    .unwrap()
+                    .raw_spans_page(0, None, 10)
+                    .await
+            }
         };
-        let unknown_table = "HTTP/1.1 500 Internal Server Error\r\n\
-            X-ClickHouse-Exception-Code: 60\r\ncontent-length: 21\r\nconnection: close\r\n\r\n\
-            Unknown table, say so";
-        assert!(matches!(
-            read(unknown_table).await,
-            Err(StoreError::Internal(_))
+        let outage = |r: Result<Vec<PageRow>, StoreError>| match r {
+            Err(StoreError::Unavailable(_)) => true,
+            Err(StoreError::Internal(_)) => false,
+            other => panic!("{other:?}"),
+        };
+        // The header and the body disagree: the header wins.
+        let permanent = read(
+            "500 Internal Server Error",
+            Some(60),
+            "Code: 241. DB::Exception",
+        );
+        assert!(!outage(permanent.await));
+        let passing = read("404 Not Found", Some(241), "Code: 60. DB::Exception");
+        assert!(outage(passing.await));
+        // No header: the code in the body decides.
+        let body_passing = read("404 Not Found", None, "Code: 241. DB::Exception");
+        assert!(outage(body_passing.await));
+        let body_permanent = read("500 Internal Server Error", None, "Code: 60. DB::Exception");
+        assert!(!outage(body_permanent.await));
+        // A busy answer stays an outage, whatever code it carries.
+        assert!(outage(
+            read("503 Service Unavailable", Some(60), "busy").await
         ));
-        let memory = "HTTP/1.1 500 Internal Server Error\r\n\
-            X-ClickHouse-Exception-Code: 241\r\ncontent-length: 13\r\nconnection: close\r\n\r\n\
-            Memory limit.";
-        assert!(matches!(
-            read(memory).await,
-            Err(StoreError::Unavailable(_))
-        ));
-        let busy = "HTTP/1.1 503 Service Unavailable\r\n\
-            content-length: 4\r\nconnection: close\r\n\r\nbusy";
-        assert!(matches!(read(busy).await, Err(StoreError::Unavailable(_))));
+    }
+
+    #[test]
+    fn a_row_cut_off_part_way_is_not_taken_for_an_exception() {
+        let row = r#"{"TraceId":"t","SpanId":"s"}"#;
+        let cut =
+            format!("{row}\n{{\"TraceId\":\"t2\",\"SpanAttributes\":{{\"m\":\"DB::Exception\n");
+        assert!(matches!(json_each_row(&cut), Err(Failure::NotJson(_))));
     }
 
     #[test]

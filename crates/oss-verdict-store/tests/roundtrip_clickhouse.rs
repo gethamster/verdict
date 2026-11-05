@@ -517,6 +517,68 @@ async fn a_span_as_long_as_the_longest_read_is_read_on_any_page() {
 }
 
 #[tokio::test]
+async fn a_threads_spans_are_found_as_the_parsers_find_its_thread() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let suffix = unique_suffix();
+    let thread = format!("thr_lookup_{suffix}");
+    let other = format!("thr_other_{suffix}");
+    let trace_id = format!(
+        "{:0>32}",
+        format!("1f{suffix}").chars().take(32).collect::<String>()
+    );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let attr = |k: &str, v: &str| serde_json::json!({"key": k, "value": {"stringValue": v}});
+    let span = |id: &str, attrs: Vec<Value>| {
+        serde_json::json!({
+            "traceId": trace_id, "spanId": format!("{id:0>16}"), "name": "step",
+            "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1).to_string(),
+            "attributes": attrs
+        })
+    };
+    let resource = |attrs: Vec<Value>, spans: Vec<Value>| {
+        serde_json::json!({
+            "resource": {"attributes": attrs},
+            "scopeSpans": [{"spans": spans}]
+        })
+    };
+    let body = serde_json::json!({ "resourceSpans": [
+        // The thread on the resource, or as the conversation: found.
+        resource(vec![attr("verdict.thread.id", &thread)], vec![span("a1", vec![])]),
+        resource(vec![], vec![span("b2", vec![attr("gen_ai.conversation.id", &thread)])]),
+        // The span's own thread wins over the resource's, and a thread wins
+        // over a conversation: not found.
+        resource(
+            vec![attr("verdict.thread.id", &thread)],
+            vec![span("c3", vec![attr("verdict.thread.id", &other)])],
+        ),
+        resource(
+            vec![attr("verdict.thread.id", &other)],
+            vec![span("d4", vec![attr("gen_ai.conversation.id", &thread)])],
+        ),
+    ]});
+    post_traces(&env.otlp, &body).await;
+    // Wait for every row, then look the thread up.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reader.raw_spans_for_thread(&other).await.unwrap().len() < 2 && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut found: Vec<String> = reader
+        .raw_spans_for_thread(&thread)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.span_id)
+        .collect();
+    found.sort();
+    assert_eq!(found, ["00000000000000a1", "00000000000000b2"]);
+}
+
+#[tokio::test]
 async fn probe_tells_refused_access_from_not_readable_yet() {
     let Some(env) = env() else { return };
     let probe = |url: String, db: &'static str| async move {

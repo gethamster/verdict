@@ -282,7 +282,19 @@ async fn a_poll_that_stops_after_saving_its_place_made_progress() {
             pages: 0.into(),
             hang,
         };
+        // Reading has been failing.
         let health = feed_health(10, now_unix());
+        let earlier = Polled::Failed {
+            failure: PollFailure {
+                unavailable: true,
+                alarming: false,
+                message: "connection refused".into(),
+            },
+            progressed: false,
+        };
+        for _ in 0..3 {
+            traces::health(&health).record(&PollReport::default(), &earlier, now_unix());
+        }
         // Pages of one: the first page passes a row, the second fails or
         // never ends.
         let mut feed = TraceFeed::new(traces::SOURCE, 0, 1);
@@ -300,15 +312,60 @@ async fn a_poll_that_stops_after_saving_its_place_made_progress() {
         assert_eq!(h.rejected, 1, "hang={hang}");
         assert!(h.last_progress_unix.is_some(), "hang={hang}");
         if hang {
-            // Out of time part way through a backlog: progress, not a failure.
+            // Out of time part way through a backlog: progress, not a
+            // failure, and the failures before it are over.
             assert_eq!(polled, Polled::CutShort);
             assert_eq!((h.consecutive_failures, h.last_error), (0, None));
             assert!(h.catching_up && h.last_ok_unix.is_none());
         } else {
             assert!(failure(&polled).is_some());
-            assert_eq!(h.consecutive_failures, 1);
+            assert_eq!(h.consecutive_failures, 4);
         }
     }
+}
+
+#[tokio::test]
+async fn a_poll_that_only_reads_the_overlap_again_made_no_progress() {
+    // Reading has got to 10; the overlap starts at 5. The rows there were
+    // read before, and the page after them never ends.
+    let facts = MemFactStore::new();
+    let at = oss_verdict_store::Checkpoint {
+        watermark_unix_nano: 10,
+        ..Default::default()
+    };
+    facts.set_checkpoint(traces::SOURCE, &at).await.unwrap();
+    let source = ThenFails {
+        rows: vec![unreadable(6, "a"), unreadable(9, "b")],
+        pages: 0.into(),
+        hang: true,
+    };
+    let health = feed_health(10, now_unix());
+    let mut feed = TraceFeed::new(traces::SOURCE, 5, 1);
+    let (_, polled) = poll_once(
+        &mut feed,
+        &source,
+        &facts,
+        i64::MAX,
+        Duration::from_millis(100),
+        &health,
+    )
+    .await;
+    assert!(failure(&polled).is_some(), "{polled:?}");
+    let h = traces::health(&health).clone();
+    assert_eq!((h.consecutive_failures, h.last_progress_unix), (1, None));
+    assert!(!h.catching_up);
+}
+
+#[test]
+fn a_long_catch_up_is_flagged_and_ends_when_a_poll_finishes() {
+    let mut h = FeedHealth::new(10, 300, 0);
+    for n in 1..=traces::ALARM_AFTER_FAILURES {
+        assert!(!h.long_catch_up(), "{n}");
+        h.record(&PollReport::default(), &Polled::CutShort, n.into());
+    }
+    assert!(h.long_catch_up());
+    h.record(&PollReport::default(), &Polled::Finished, 100);
+    assert!(!h.long_catch_up() && !h.catching_up);
 }
 
 #[test]
@@ -392,9 +449,11 @@ async fn trouble_reading_traces_is_a_503_not_a_missing_thread() {
     record(&failed, now);
     assert_eq!(code(missing().await), unavailable);
 
-    // Catching up through a backlog.
+    // Catching up through a backlog, then done with it.
     record(&Polled::CutShort, now);
     assert_eq!(code(missing().await), unavailable);
+    record(&Polled::Finished, now);
+    assert_eq!(code(missing().await), not_found);
 
     // Read everything, but long ago: stalled.
     record(&Polled::Finished, now - 3_600);

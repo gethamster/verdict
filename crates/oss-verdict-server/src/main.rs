@@ -296,8 +296,9 @@ fn log_report(r: &PollReport) {
                 span_id = %x.position.span_id,
                 event_name = %event.name,
                 event_id = %event.id,
+                span_stored = event.span_stored,
                 reason = %x.reason,
-                "trace event not stored; the rest of its span is"
+                "trace event not stored"
             ),
             None => tracing::error!(
                 trace_id = %x.position.trace_id,

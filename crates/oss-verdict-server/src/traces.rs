@@ -31,11 +31,14 @@ pub struct FeedHealth {
     /// When a poll last read everything there was, in Unix seconds.
     pub last_ok_unix: Option<i64>,
     /// When reading last made progress, in Unix seconds: a poll read
-    /// everything there was, or saved its place at least once.
+    /// everything there was, or moved the watermark forward. Reading the
+    /// overlap again is not progress.
     pub last_progress_unix: Option<i64>,
     /// The last poll ran out of time part way through a backlog, after
-    /// saving its place; the next poll carries on.
+    /// moving the watermark forward; the next poll carries on.
     pub catching_up: bool,
+    /// Polls in a row that ran out of time while catching up.
+    pub catching_up_polls: u32,
     /// The last poll's error, until a poll succeeds or makes progress.
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
@@ -112,12 +115,14 @@ impl FeedHealth {
                 self.last_ok_unix = Some(now_unix);
                 self.last_progress_unix = Some(now_unix);
                 self.catching_up = false;
+                self.catching_up_polls = 0;
                 self.last_error = None;
                 self.consecutive_failures = 0;
             }
             Polled::CutShort => {
                 self.last_progress_unix = Some(now_unix);
                 self.catching_up = true;
+                self.catching_up_polls += 1;
                 self.last_error = None;
                 self.consecutive_failures = 0;
             }
@@ -132,6 +137,12 @@ impl FeedHealth {
                 self.consecutive_failures += 1;
             }
         }
+    }
+
+    /// Reading has been catching up for [`ALARM_AFTER_FAILURES`] polls or
+    /// more without reaching the end: worth a warning, not just a note.
+    pub fn long_catch_up(&self) -> bool {
+        self.catching_up_polls >= ALARM_AFTER_FAILURES
     }
 
     /// Record that the reading loop has stopped, and why.
@@ -209,9 +220,11 @@ pub async fn poll_once(
     deadline: Duration,
     shared: &Feed,
 ) -> (PollReport, Polled) {
-    let pages = feed.pages_saved();
+    // Progress is a saved page that moved the watermark forward: paging
+    // through the overlap again, or saving the same place, is not.
+    let advances = feed.advances();
     let polled = tokio::time::timeout(deadline, feed.poll(from, into, now_unix_nano)).await;
-    let progressed = feed.pages_saved() > pages;
+    let progressed = feed.advances() > advances;
     let failed = |unavailable, message| Polled::Failed {
         failure: PollFailure {
             unavailable,
@@ -226,20 +239,14 @@ pub async fn poll_once(
             feed.take_report(),
             failed(e.is_unavailable(), e.to_string()),
         ),
-        Err(_) if progressed => {
-            tracing::info!(
-                "a poll took over {} seconds and was stopped after saving its place; \
-                 the next poll carries on",
-                deadline.as_secs()
-            );
-            (feed.take_report(), Polled::CutShort)
-        }
+        Err(_) if progressed => (feed.take_report(), Polled::CutShort),
         Err(_) => (
             feed.take_report(),
             failed(
                 true,
                 format!(
-                    "a poll took over {} seconds without saving its place, and was stopped",
+                    "a poll took over {} seconds without moving the watermark forward, and \
+                     was stopped",
                     deadline.as_secs()
                 ),
             ),
@@ -247,8 +254,23 @@ pub async fn poll_once(
     };
     let mut h = health(shared);
     h.record(&report, &polled, now_unix());
-    if let Polled::Failed { failure, .. } = &mut polled {
-        failure.alarming = !failure.unavailable || h.consecutive_failures >= ALARM_AFTER_FAILURES;
+    match &mut polled {
+        Polled::Failed { failure, .. } => {
+            failure.alarming =
+                !failure.unavailable || h.consecutive_failures >= ALARM_AFTER_FAILURES;
+        }
+        Polled::CutShort if h.long_catch_up() => tracing::warn!(
+            "reading has been catching up for {} polls in a row without reaching the end; \
+             each ran out of time after {} seconds",
+            h.catching_up_polls,
+            deadline.as_secs()
+        ),
+        Polled::CutShort => tracing::info!(
+            "a poll took over {} seconds and was stopped after moving the watermark forward; \
+             the next poll carries on",
+            deadline.as_secs()
+        ),
+        Polled::Finished => {}
     }
     (report, polled)
 }

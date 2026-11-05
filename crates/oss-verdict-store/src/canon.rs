@@ -324,6 +324,29 @@ mod tests {
         assert_eq!(f.payload["start_unix_nano"], "1793300000000000001");
     }
 
+    /// Stored facts are matched by these hashes and ids. If they changed,
+    /// every span and event read again would be quarantined as a conflict,
+    /// and every event stored again under a new id.
+    #[test]
+    fn hashes_and_event_ids_do_not_change() {
+        assert_eq!(
+            span_payload_hash(&span("0.25")),
+            "sha256:5b9e3601ada817d8be36fb68a98d7e1dec586c7902a3803353d8f4f6c8d9a087"
+        );
+        assert_eq!(
+            stable_event_id(&event(Some("k1"), 1)),
+            "evt_e4db19f144c6830e49affef3034a19fc4352db8106a8ca011c822e007d30b465"
+        );
+        assert_eq!(
+            stable_event_id(&event(None, 1)),
+            "evt_c9c9f3c1efebcf344040ad777af199cf0da8753f98b2b5c731bcc8267b4f5fe1"
+        );
+        assert_eq!(
+            event_payload_hash(&event(Some("k1"), 1)),
+            "sha256:f8d7e8cc9472ee68e0342c70ccb823d01d07c0be9e2d1e9380d9b86288a1c74e"
+        );
+    }
+
     #[test]
     fn non_finite_numbers_are_not_extracted() {
         assert_eq!(SpanFact::from_raw(&span("NaN")).cost_usd, None);
