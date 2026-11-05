@@ -51,7 +51,8 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ## Checks
 
-- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in an absolute directory on PATH, so the files being judged cannot supply it.
+- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in a PATH directory that is absolute and outside the judged files (the git work tree holding the project, else the project directory), and the check runs with a PATH of only those directories. So the files being judged cannot supply `sh` or a command the check runs by name: run a tool from the project by its path (`.venv/bin/pytest`, `./node_modules/.bin/jest`).
+- What is trusted is the machine: the programs in PATH directories outside the files, and your global and system git config.
 - **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
 - A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
@@ -65,7 +66,7 @@ The verdict judges the project's files, identified by a digest:
 
 - **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
 - Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
-- `git` is the first one in an absolute directory on PATH, like `sh`, so the files being judged cannot supply it.
+- `git` is found like `sh` and runs with the same PATH, so the files being judged cannot supply it or a program it runs, such as a filter driver. A repository whose own config defines a filter driver (`filter.<name>.clean` or `.process`) is refused, since git would hash the files through it; drivers from your global or system git config, such as Git LFS, are used.
 - A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
 - Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
 - **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
@@ -115,11 +116,13 @@ A check from the CLI either passes or fails, and a check that could not run stop
 
 Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a contract means the same as on macOS and Linux. The differences:
 
-- `sh` is the first `sh.exe` in an absolute directory on PATH, else `bin\sh.exe` in the Git for Windows install of a `git.exe` on PATH. Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- `sh` is the first `sh.exe` in a PATH directory outside the files, else `bin\sh.exe` of the Git for Windows install that a `git.exe` there belongs to (`git.exe` in its `cmd\`, `bin\` or `mingw64\bin\`, and the install has `usr\bin\sh.exe`). Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- `noglob` in `$MSYS` is left out for the `sh` that runs a check, since sh would then read its command line without the quoting that keeps the run text whole.
 - A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
 - A check's input is empty, and reading `/dev/tty` in sh ends at once, but a Windows program that reads keys from the console itself waits until the check's timeout.
 - Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
-- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed.
+- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed. So does a Windows program that exits with a negative code (`exit -1` in PowerShell, say).
+- sh keeps only the low byte of a Windows program's exit code, so a code that is a multiple of 256 arrives as 0, a pass. Set `expect` on a check whose program could exit that way.
 - Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
 - sh rewrites arguments that look like Unix paths (`/x`) when it starts a Windows program. Set `MSYS_NO_PATHCONV=1` in the check to pass them as written.
 - Files have no executable bit. Outside git every file's mode in the manifest is `100644`, so a project with executable files gets a different digest than on macOS or Linux. Under git, modes come from the index.
