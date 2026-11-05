@@ -1,14 +1,20 @@
 # How it works
 
 ```
-agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)
-                                                      |
-                                    read-only reader  v
-oss-verdict server <--> Postgres (contracts, attempts, artifacts, evidence,
-                                  verdicts, deduplicated trace facts)
+freeze ──▶ contract (obligations + checks, digest fixed)
+             │
+the work ──▶ files ──▶ artifact digest
+             │
+run ───────▶ attempt ──▶ evidence (one per obligation) ──▶ verdict
+                                                    accept · reject · gather_evidence
 ```
 
-ClickHouse holds raw OTel data and oss-verdict only reads it. Everything oss-verdict decides lives in its own Postgres schema, `oss_verdict`, where every table is insert-only.
+1. A **contract** is frozen before the work. It lists **obligations**: claims the finished work must make true, each with a falsifier and a check.
+2. After the work, an **attempt** records one try. The files are identified by an **artifact** digest.
+3. Each check's result is attached as **evidence** about one obligation and that artifact.
+4. The **verdict** gives every obligation a state and makes one decision from the mandatory ones.
+
+Every record is insert-only, in whichever [store](cli.md#where-records-are-kept) you choose: SQLite by default, Postgres, or memory. The rules below are the same on every store.
 
 ## Contracts and obligations
 
@@ -20,7 +26,9 @@ A contract is frozen before work starts. It names the tenant, project, thread an
 - an `acceptance_rule` and a `falsifier`;
 - optionally, a `decision_ref`: the decision this obligation enforces, in whatever scheme the project uses (a decision-log id, an ADR path, an issue URL).
 
-The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). A contract with no obligations keeps the digest it had before obligations existed, and an obligation without a `decision_ref` has no such key, so its digest is unaffected. Obligation ids must be unique. A `decision_ref`, when present, is matched exactly, so it must not be empty, start or end with whitespace, or contain control characters, and is at most 512 characters.
+In `contract.toml`, an obligation's `check` sets its producer: only that check's results count as its evidence.
+
+The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785). Obligation ids must be unique. A `decision_ref`, when present, is matched exactly, so it must not be empty, start or end with whitespace, or contain control characters, and is at most 512 characters.
 
 **Kinds and origins can be your own.** The known kinds are `outcome`, `preservation`, `integration`, `lifecycle`, `efficiency`, `provenance`, `authorization` and `reversibility`; the known origins are `explicit_user_requirement`, `policy_default` and `provisional_interpretation`. A project can use any other name: lowercase ASCII letters, digits and `_ - . : /`, starting with a letter, at most 64 characters (`security`, `data-loss`, `acme:perf`, `review_finding`). A name that matches a known one is the known one. Kinds and origins organize coverage and make misses easy to find in the stored contracts; they never change a state or a decision. A malformed name is refused, naming the field and the rule.
 
@@ -43,16 +51,39 @@ Each obligation gets one state, by the first rule that applies:
 The decision looks only at mandatory obligations and never averages:
 
 - any mandatory `contradicted`: `reject`;
-- else any mandatory `unknown` or `inconclusive`: `gather_evidence`;
+- else any mandatory `unknown` or `inconclusive`: `gather_evidence` (the CLI calls it undecided);
 - else: `accept`, with the accepted scope (artifact and environment) recorded.
 
-A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. Verdicts issued before environments were recorded are kept but are not read back; running the same files again judges them in a named environment.
+A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. 
 
 ### Verdicts by decision
 
 `GET /v1/verdicts?tenant=T&decision_ref=D` lists the verdicts in organization `T` whose contract has an obligation with `decision_ref` exactly `D`, newest first: `limit` (1 to 1000, default 100) per page, and `before=<id>`, the smallest id of the previous page, for the next one. Each entry is `{"obligation_ids": [...], "verdict": {...}}`: the ids of the obligations citing `D`, and the verdict record exactly as `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact}/{environment}` returns it, so each obligation's state is read from `verdict.obligations`. A contract's own `decision_refs` list is not searched. An unknown decision is an empty list; an unknown parameter is a 400.
 
-## Trace deduplication
+## Coming
+
+Tracking accepted work that later comes back as a revert, a reopened ticket or a follow-up fix (a **boomerang**), and reporting the Boomerang Rate: the share of accepted work that came back.
+
+## Compared with trace and eval tools
+
+Trace tools show what happened in a run, and eval tools score an output. oss-verdict ties each verdict to one artifact and allows `unknown` as an answer.
+
+## Traces (not wired up yet)
+
+The store crate can read the OpenTelemetry spans an OTel Collector writes to ClickHouse, and keep one deduplicated fact per span. Neither `oss-verdict` nor `oss-verdict-server` reads traces yet: verdicts come only from checks and posted evidence.
+
+The reader takes standard OpenTelemetry spans and uses the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/) for model and tool calls, plus the `supabuild.*` attributes ([the attributes it reads](attributes.md)). If you already send GenAI spans to a tracing tool, an OTel Collector can send the same stream to oss-verdict too. There is no vendor integration or endorsement.
+
+```
+agent / check runner --OTLP--> OTel Collector --> ClickHouse (raw traces)
+                                                      |
+                                    read-only reader  v
+oss-verdict server <--> Postgres (deduplicated trace facts)
+```
+
+ClickHouse holds the raw OTel data, and oss-verdict only reads it.
+
+### Deduplication
 
 The OTel Collector delivers at least once, so ClickHouse can hold the same span more than once. oss-verdict turns that into one fact per span:
 

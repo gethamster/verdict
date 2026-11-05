@@ -1,0 +1,119 @@
+# Using oss-verdict with coding agents
+
+The person decides what "done" means; the agent proves it. The obligations are frozen before the agent starts, and a frozen version never changes: changing it means freezing a new version, and every verdict names the version it was judged against.
+
+## The loop
+
+| Step | Who | What |
+|---|---|---|
+| 1 | You, once per project | `oss-verdict init` writes `.oss-verdict/contract.toml`. Install the skill and, for Claude Code, the Stop hook (below). |
+| 2 | Agent | Writes obligations for the task: a claim, a falsifier and a check for each. |
+| 3 | You | Review them. Add what's missing, cut what isn't the task. |
+| 4 | You or the agent | `oss-verdict freeze`, before any code changes. |
+| 5 | Agent | Does the work, then `oss-verdict run` before saying it is done. On a reject it fixes the work, never the contract. |
+| 6 | Anyone | When a review, a bug report or a signal finds something the obligations missed, the agent adds the obligation that would have caught it. |
+
+A verdict is final for its files in its environment: running again on unchanged files reprints it. The agent gets a new verdict by changing the files, not by retrying.
+
+To keep freezing in your hands, deny it to Claude in `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "deny": ["Bash(oss-verdict freeze *)"]
+  }
+}
+```
+
+This stops Claude's Bash tool from running `oss-verdict freeze`, including inside a compound command. It is not a security boundary: the same command run from a script, through `sh -c` or by its full path is not matched ([Claude Code permissions](https://code.claude.com/docs/en/permissions)).
+
+## The next task
+
+Keep one contract per project. For a new task, add its obligations to `.oss-verdict/contract.toml`, and keep the earlier ones that still hold so they catch regressions. Bump `version`, get the obligations approved, and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+
+## The skill
+
+The skill teaches an agent the loop above, how to write obligations that can fail, what each exit code means, and what to do when something was missed. `oss-verdict skill` prints the copy that matches the installed binary.
+
+For Claude Code, install it as a project skill and commit it:
+
+```sh
+mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md
+```
+
+Reinstall it after upgrading oss-verdict. The source is [skills/oss-verdict/SKILL.md](../skills/oss-verdict/SKILL.md).
+
+**Other agents** read the same file. Save it where the agent reads instructions, or add a line like this to the project's `AGENTS.md`:
+
+```markdown
+Before saying a task is done, run `oss-verdict run` and follow `.claude/skills/oss-verdict/SKILL.md`.
+```
+
+The Stop hook below is specific to Claude Code; other agents rely on the skill alone.
+
+## A Stop hook
+
+Claude Code runs Stop hooks whenever Claude finishes responding. This one sends Claude back once, with the verdict, when the frozen contract rejects the current files or can't decide yet. Save it as `.claude/hooks/verdict-stop.sh` (`mkdir -p .claude/hooks` first), then make it executable with `chmod +x .claude/hooks/verdict-stop.sh`:
+
+<!-- stop-hook -->
+```sh
+#!/bin/sh
+# Claude Code Stop hook: when the frozen contract rejects these files or
+# cannot decide yet, send Claude back once with the verdict.
+input=$(cat)
+if printf '%s' "$input" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*true'; then
+  exit 0             # already sent back once for this stop
+fi
+cd "${CLAUDE_PROJECT_DIR:-.}" || exit 1
+[ -f .oss-verdict/contract.toml ] || exit 0    # no contract in this project
+oss-verdict run --quiet >&2
+case $? in
+  0) exit 0 ;;       # accept
+  1 | 2) exit 2 ;;   # reject or undecided: Claude reads the verdict and keeps working
+  *) exit 1 ;;       # an error: shown to you as a hook notice; Claude may stop
+esac
+```
+<!-- /stop-hook -->
+
+Then merge this into `.claude/settings.json` (keep any settings already there), and commit the hook and the settings:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/verdict-stop.sh",
+            "timeout": 900
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+How it behaves:
+
+- **Reject or undecided:** the hook exits 2, so Claude doesn't finish yet. Claude Code shows Claude the verdict, so it sees which obligation failed.
+- **Accept:** Claude finishes normally.
+- **Once per stop.** When Claude tries to stop again, Claude Code marks the input with `stop_hook_active` and the hook lets it stop. A reject on unchanged files would otherwise never clear, because the verdict is final for those files. Claude's fix is not re-checked by the hook; the skill tells Claude to run `oss-verdict run` itself.
+- **While the verdict rejects, every reply gets one continuation,** even a question to you. Right after a freeze, the first stop runs the new checks and usually rejects.
+- **Errors never block.** A contract that isn't frozen yet, a check that could not run, an unreachable store or a missing `oss-verdict` on `PATH` show up as a hook notice with the reason, and Claude may stop.
+- **It runs the checks after every change.** On unchanged files it only reprints the verdict. Set `timeout` (in seconds; the default is 600) above the time your checks take.
+
+Run `/hooks` in Claude Code to confirm it is registered. The [Claude Code hooks reference](https://code.claude.com/docs/en/hooks) has the details.
+
+## Writing obligations with an agent
+
+The skill covers this in full. The short version:
+
+- **Write the falsifier first:** the observation that would prove the claim false. A check that can't fail proves nothing.
+- **Give each obligation a check that tests exactly it,** not the whole suite. Use `expect` for text only a real pass prints, so a command that exits 0 without doing its work still fails.
+- **Review changes to tests.** A frozen check is a command, and the tests it runs live in the project, so an agent can still change them. Read test changes along with the work.
+- **Cover the usual misses:** secrets in output, unusual inputs, retry-or-fix errors, the tool changing what it judges, two runs at once, platform differences and tests that can't fail. Write an obligation for each, or say in `limitations` why it doesn't apply.
+- **Name what you find.** Kinds and origins can be your own, such as `kind = "security"` and `origin = "review_finding"`, so misses of the same kind can be found later. They never change a verdict.
+
+[The contract file](cli.md#the-contract-file) lists every field.

@@ -1,6 +1,6 @@
 # Attributes
 
-The OTel attributes oss-verdict reads today. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
+The OTel attributes the trace reader in `oss-verdict-store` understands. It is not wired up yet: no command or server route reads traces. Values are read as strings, the way the OTel Collector's ClickHouse exporter stores them; array values arrive as JSON strings. Names and meanings are documented in [`crates/oss-verdict-schema/src/attrs.rs`](../crates/oss-verdict-schema/src/attrs.rs), which is the source of truth.
 
 ## On every span
 
