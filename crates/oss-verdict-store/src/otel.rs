@@ -182,19 +182,33 @@ impl ClickHouseOtelReader {
     /// Raw spans (with events) for one thread, found as the parsers find a
     /// span's thread: its resource attributes overlaid by its span
     /// attributes, then `verdict.thread.id`, else `gen_ai.conversation.id`.
-    /// May include at-least-once duplicates; dedup is the
-    /// [`crate::fact::FactStore`]'s job.
+    /// An empty id names no thread. May include at-least-once duplicates;
+    /// dedup is the [`crate::fact::FactStore`]'s job.
     pub async fn raw_spans_for_thread(&self, thread_id: &str) -> Result<Vec<RawSpan>, StoreError> {
+        if thread_id.is_empty() {
+            return Ok(Vec::new());
+        }
         let esc = escape(thread_id);
-        let sql = format!(
-            "SELECT {SELECT_COLS} FROM {db}.otel_traces \
-             WHERE if(mapContains(mapUpdate(ResourceAttributes, SpanAttributes), '{thread}'), \
-                      mapUpdate(ResourceAttributes, SpanAttributes)['{thread}'], \
-                      mapUpdate(ResourceAttributes, SpanAttributes)['{conversation}']) = '{esc}' \
-             ORDER BY start_nanos, SpanId",
-            db = self.database,
+        let is_thread = format!(
+            "if(mapContains(mapUpdate(ResourceAttributes, SpanAttributes), '{thread}'), \
+                mapUpdate(ResourceAttributes, SpanAttributes)['{thread}'], \
+                mapUpdate(ResourceAttributes, SpanAttributes)['{conversation}']) = '{esc}'",
             thread = oss_verdict_schema::attrs::verdict::THREAD_ID,
             conversation = oss_verdict_schema::attrs::gen_ai::CONVERSATION_ID,
+        );
+        // The id is a value of the span's attributes or else of its
+        // resource's. Asking for each on its own lets the exporter's bloom
+        // filter indexes on those values skip the parts without it.
+        let sql = format!(
+            "SELECT * FROM ( \
+                 SELECT {SELECT_COLS} FROM {db}.otel_traces \
+                 WHERE has(mapValues(SpanAttributes), '{esc}') AND {is_thread} \
+                 UNION ALL \
+                 SELECT {SELECT_COLS} FROM {db}.otel_traces \
+                 WHERE has(mapValues(ResourceAttributes), '{esc}') \
+                   AND NOT has(mapValues(SpanAttributes), '{esc}') AND {is_thread}) \
+             ORDER BY start_nanos, SpanId",
+            db = self.database,
         );
         self.query_json_each_row(&sql)
             .await?
@@ -337,24 +351,20 @@ impl Failure {
         }
     }
 
-    /// An outage a retry may get past is `Unavailable`: no answer; a
-    /// timeout, rate limit or busy answer (408, 429, 502, 503, 504), whatever
-    /// code comes with it; an exception whose code is one of
-    /// [`PASSING_CODES`]; or a 500 with no code, as a proxy sends. Anything
-    /// else, such as a missing table, a refused user or a query ClickHouse
-    /// cannot run, is `Internal`: retrying will meet it again.
+    /// An outage a retry may get past is `Unavailable`: no answer; an
+    /// exception whose code is one of [`PASSING_CODES`], whatever the
+    /// status (ClickHouse's own code says more than the status it maps it
+    /// to); or, with no code, as from a proxy, a timeout, rate limit, server
+    /// error or busy answer (408, 429, 500, 502, 503, 504). Anything else,
+    /// such as a missing table, a refused user or a query ClickHouse cannot
+    /// run, is `Internal`: retrying will meet it again.
     fn into_store_error(self) -> StoreError {
         let outage = match (&self, self.code()) {
             (Self::NoAnswer(_) | Self::BrokenOff(_), _) => true,
-            (
-                Self::Status {
-                    status: 408 | 429 | 502 | 503 | 504,
-                    ..
-                },
-                _,
-            ) => true,
             (_, Some(code)) => PASSING_CODES.contains(&code),
-            (Self::Status { status: 500, .. }, None) => true,
+            (Self::Status { status, .. }, None) => {
+                matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+            }
             _ => false,
         };
         if outage {
@@ -724,13 +734,17 @@ mod tests {
         )));
         assert!(!outage(exception("Code: 395. DB::Exception: throwIf")));
         assert!(!outage(exception("DB::Exception without a code")));
-        // A timeout, rate limit or busy answer, whatever code comes with it.
-        for s in [408, 429, 502, 503, 504] {
-            assert!(outage(status(s, None)), "{s}");
-            assert!(outage(status(s, Some(60))), "{s} with a code");
+        // ClickHouse's own code decides, whatever the status it maps it to:
+        // a file it cannot open is no outage, even as a 503.
+        for s in [408, 429, 500, 502, 503, 504] {
+            assert!(!outage(status(s, Some(76))), "{s} with code 76");
+            assert!(outage(status(s, Some(159))), "{s} with code 159");
         }
-        // Without a code: a 500, as a proxy sends, is an outage too.
-        assert!(outage(status(500, None)));
+        // Without a code, as from a proxy: a timeout, rate limit, server
+        // error or busy answer is an outage.
+        for s in [408, 429, 500, 502, 503, 504] {
+            assert!(outage(status(s, None)), "{s}");
+        }
         for s in [300, 400, 401, 403, 404, 413, 501] {
             assert!(!outage(status(s, None)), "{s}");
         }
@@ -811,10 +825,15 @@ mod tests {
         assert!(outage(body_passing.await));
         let body_permanent = read("500 Internal Server Error", None, "Code: 60. DB::Exception");
         assert!(!outage(body_permanent.await));
-        // A busy answer stays an outage, whatever code it carries.
-        assert!(outage(
-            read("503 Service Unavailable", Some(60), "busy").await
-        ));
+        // ClickHouse's code beats the status it maps it to; a proxy's busy
+        // answer, with no code, is an outage.
+        let cannot_open = read(
+            "503 Service Unavailable",
+            Some(76),
+            "Code: 76. DB::Exception",
+        );
+        assert!(!outage(cannot_open.await));
+        assert!(outage(read("503 Service Unavailable", None, "busy").await));
     }
 
     #[test]

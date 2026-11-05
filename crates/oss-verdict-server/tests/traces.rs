@@ -275,7 +275,7 @@ impl SpanSource for ThenFails {
 }
 
 #[tokio::test]
-async fn a_poll_that_stops_after_saving_its_place_made_progress() {
+async fn a_poll_that_stops_after_moving_the_watermark_forward_made_progress() {
     for hang in [false, true] {
         let source = ThenFails {
             rows: vec![unreadable(1, "a"), unreadable(2, "b")],
@@ -359,13 +359,102 @@ async fn a_poll_that_only_reads_the_overlap_again_made_no_progress() {
 #[test]
 fn a_long_catch_up_is_flagged_and_ends_when_a_poll_finishes() {
     let mut h = FeedHealth::new(10, 300, 0);
+    let failed = Polled::Failed {
+        failure: PollFailure {
+            unavailable: true,
+            alarming: false,
+            message: "connection reset".into(),
+        },
+        progressed: false,
+    };
     for n in 1..=traces::ALARM_AFTER_FAILURES {
         assert!(!h.long_catch_up(), "{n}");
         h.record(&PollReport::default(), &Polled::CutShort, n.into());
+        // A failure on the way neither ends the catch-up nor counts in it.
+        h.record(&PollReport::default(), &failed, n.into());
+        assert_eq!(h.catching_up_polls, n);
     }
     assert!(h.long_catch_up());
     h.record(&PollReport::default(), &Polled::Finished, 100);
     assert!(!h.long_catch_up() && !h.catching_up);
+    assert_eq!(h.catching_up_polls, 0);
+}
+
+/// Each poll moves the watermark forward with one new row, then never
+/// answers for the next page.
+#[derive(Default)]
+struct Advancing {
+    calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl SpanSource for Advancing {
+    async fn page(
+        &self,
+        _: i64,
+        _: Option<&SpanPosition>,
+        _: u32,
+    ) -> Result<Vec<PageRow>, StoreError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n % 2 == 1 {
+            return std::future::pending().await;
+        }
+        Ok(vec![unreadable(i64::from(n) + 1, &format!("r{n}"))])
+    }
+}
+
+/// What tracing writes, kept for a test to read.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn warnings(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains(" WARN "))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_long_catch_up_is_logged_as_a_warning() {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let facts = MemFactStore::new();
+    let source = Advancing::default();
+    let health = feed_health(10, now_unix());
+    let mut feed = TraceFeed::new(traces::SOURCE, 0, 1);
+    for n in 1..=traces::ALARM_AFTER_FAILURES {
+        let (_, polled) = poll_once(
+            &mut feed,
+            &source,
+            &facts,
+            i64::MAX,
+            Duration::from_millis(500),
+            &health,
+        )
+        .await;
+        assert_eq!(polled, Polled::CutShort, "{n}");
+        let warned = !logs.warnings().is_empty();
+        assert_eq!(warned, n >= traces::ALARM_AFTER_FAILURES, "{n}");
+    }
 }
 
 #[test]
@@ -378,7 +467,7 @@ fn reading_stalls_only_after_a_poll_could_have_run_out_of_time() {
     h.record(&PollReport::default(), &Polled::CutShort, 2_000);
     assert!(!h.stalled(2_310));
     assert!(h.stalled(2_311));
-    // A failure that saved its place first is progress too.
+    // A failure that moved the watermark forward first is progress too.
     let failed = Polled::Failed {
         failure: PollFailure {
             unavailable: true,
@@ -452,6 +541,8 @@ async fn trouble_reading_traces_is_a_503_not_a_missing_thread() {
     // Catching up through a backlog, then done with it.
     record(&Polled::CutShort, now);
     assert_eq!(code(missing().await), unavailable);
+    let (_, s) = get(&app, "/v1/traces/status").await;
+    assert_eq!(s["feed"]["catching_up_polls"], 1, "{s}");
     record(&Polled::Finished, now);
     assert_eq!(code(missing().await), not_found);
 

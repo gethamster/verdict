@@ -37,7 +37,10 @@ pub struct FeedHealth {
     /// The last poll ran out of time part way through a backlog, after
     /// moving the watermark forward; the next poll carries on.
     pub catching_up: bool,
-    /// Polls in a row that ran out of time while catching up.
+    /// Polls that ran out of time while catching up, since a poll last read
+    /// everything there was. A failed poll does not end a catch-up: the
+    /// backlog is still there, so it neither adds to the count nor resets
+    /// it.
     pub catching_up_polls: u32,
     /// The last poll's error, until a poll succeeds or makes progress.
     pub last_error: Option<String>,
@@ -139,8 +142,9 @@ impl FeedHealth {
         }
     }
 
-    /// Reading has been catching up for [`ALARM_AFTER_FAILURES`] polls or
-    /// more without reaching the end: worth a warning, not just a note.
+    /// Reading has run out of time catching up [`ALARM_AFTER_FAILURES`]
+    /// times or more since it last reached the end: worth a warning, not
+    /// just a note.
     pub fn long_catch_up(&self) -> bool {
         self.catching_up_polls >= ALARM_AFTER_FAILURES
     }
@@ -188,10 +192,12 @@ impl FeedHealth {
 pub enum Polled {
     /// It read everything there was.
     Finished,
-    /// It ran out of time after saving its place at least once: progress
-    /// through a backlog, which the next poll carries on. Not a failure.
+    /// It ran out of time after moving the watermark forward at least once:
+    /// progress through a backlog, which the next poll carries on. Not a
+    /// failure.
     CutShort,
-    /// It failed; `progressed` when it saved its place at least once first.
+    /// It failed; `progressed` when it moved the watermark forward at least
+    /// once first.
     Failed {
         failure: PollFailure,
         progressed: bool,
@@ -260,7 +266,7 @@ pub async fn poll_once(
                 !failure.unavailable || h.consecutive_failures >= ALARM_AFTER_FAILURES;
         }
         Polled::CutShort if h.long_catch_up() => tracing::warn!(
-            "reading has been catching up for {} polls in a row without reaching the end; \
+            "reading has been catching up for {} polls without reaching the end; \
              each ran out of time after {} seconds",
             h.catching_up_polls,
             deadline.as_secs()

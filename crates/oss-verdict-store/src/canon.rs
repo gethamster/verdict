@@ -347,6 +347,19 @@ mod tests {
         );
     }
 
+    /// What is stored is what the golden values pin.
+    #[test]
+    fn stored_hashes_are_the_pinned_ones() {
+        let s = span("0.25");
+        assert_eq!(SpanFact::from_raw(&s).payload_hash, span_payload_hash(&s));
+        let e = event(Some("k1"), 1);
+        let f = EventFact::from_raw(&e, None);
+        assert_eq!(
+            (f.payload_hash, f.event_id),
+            (event_payload_hash(&e), stable_event_id(&e))
+        );
+    }
+
     #[test]
     fn non_finite_numbers_are_not_extracted() {
         assert_eq!(SpanFact::from_raw(&span("NaN")).cost_usd, None);

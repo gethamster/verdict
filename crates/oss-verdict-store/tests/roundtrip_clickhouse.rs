@@ -5,7 +5,8 @@
 //!
 //! Env-gated: runs only when `OTLP_HTTP_ENDPOINT` and `CLICKHOUSE_URL` are set
 //! (as the local stack sets them); otherwise it skips cleanly, matching the
-//! other service-backed tests. Bring the stack up with
+//! other service-backed tests, unless `REQUIRE_CLICKHOUSE=1` (as CI sets it)
+//! makes a missing variable a failure. Bring the stack up with
 //! `deploy/local/native-up.sh` (native binaries) or docker compose.
 
 use oss_verdict_store::canon::span_payload_hash;
@@ -24,13 +25,18 @@ struct Env {
     clickhouse: String,
 }
 
-/// Returns `None` (and prints a skip line) when the stack isn't configured.
+/// Returns `None` (and prints a skip line) when the stack isn't configured,
+/// and fails instead when `REQUIRE_CLICKHOUSE=1`, so a skip cannot pass for
+/// a run.
 fn env() -> Option<Env> {
     match (
         std::env::var("OTLP_HTTP_ENDPOINT"),
         std::env::var("CLICKHOUSE_URL"),
     ) {
         (Ok(otlp), Ok(clickhouse)) => Some(Env { otlp, clickhouse }),
+        _ if std::env::var("REQUIRE_CLICKHOUSE").as_deref() == Ok("1") => {
+            panic!("REQUIRE_CLICKHOUSE=1: set OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL")
+        }
         _ => {
             eprintln!("skip: set OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL to run the round-trip");
             None
@@ -559,6 +565,8 @@ async fn a_threads_spans_are_found_as_the_parsers_find_its_thread() {
             vec![attr("verdict.thread.id", &other)],
             vec![span("d4", vec![attr("gen_ai.conversation.id", &thread)])],
         ),
+        // No thread at all, and an empty value: no thread's span.
+        resource(vec![], vec![span("e5", vec![attr("note", "")])]),
     ]});
     post_traces(&env.otlp, &body).await;
     // Wait for every row, then look the thread up.
@@ -576,6 +584,9 @@ async fn a_threads_spans_are_found_as_the_parsers_find_its_thread() {
         .collect();
     found.sort();
     assert_eq!(found, ["00000000000000a1", "00000000000000b2"]);
+    // An empty id names no thread, though spans with neither attribute (as
+    // e5) have an empty one.
+    assert!(reader.raw_spans_for_thread("").await.unwrap().is_empty());
 }
 
 #[tokio::test]
