@@ -49,7 +49,7 @@ fn every_span_and_event_carries_required_attributes() {
                 assert!(k.contains(req), "{f}: span {} missing {req}", s["name"]);
             }
             for e in s["events"].as_array().unwrap() {
-                assert!(keys(&e["attributes"]).contains(&attrs::supabuild::IDEMPOTENCY_KEY));
+                assert!(keys(&e["attributes"]).contains(&attrs::verdict::IDEMPOTENCY_KEY));
             }
         }
     }
@@ -98,7 +98,7 @@ fn duplicate_retry_repeats_the_same_idempotency_key() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|a| a["key"] == attrs::supabuild::IDEMPOTENCY_KEY)
+                .find(|a| a["key"] == attrs::verdict::IDEMPOTENCY_KEY)
                 .unwrap()["value"]["stringValue"]
                 .as_str()
                 .unwrap()

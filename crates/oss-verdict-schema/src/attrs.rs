@@ -138,11 +138,6 @@ pub mod gen_ai {
     pub const CONVERSATION_ID: &str = "gen_ai.conversation.id";
 }
 
-/// The [`verdict`] module under its old name, kept only because the frozen
-/// tests in `contract/` refer to it. New code uses [`verdict`].
-#[doc(hidden)]
-pub use verdict as supabuild;
-
 /// Attributes that harnesses emitting `verdict.*` attributes set on every
 /// span, which the fixtures carry. oss-verdict needs none of them to read
 /// traces; the name is kept because `contract/tests` uses it.
