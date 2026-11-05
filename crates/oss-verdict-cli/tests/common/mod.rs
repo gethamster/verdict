@@ -198,11 +198,19 @@ pub fn path_with_only_sh() -> Dir {
 /// find the libraries next to it.)
 #[cfg(windows)]
 pub fn path_with_only_sh() -> std::path::PathBuf {
+    let usr_bin = git_root().join(r"usr\bin");
+    assert!(!usr_bin.join("git.exe").exists(), "{}", usr_bin.display());
+    usr_bin
+}
+
+/// The Git for Windows install the checks' sh comes from.
+#[cfg(windows)]
+pub fn git_root() -> std::path::PathBuf {
     let sh = oss_verdict_cli::check::sh().unwrap();
     sh.ancestors()
-        .map(|d| d.join(r"usr\bin"))
-        .find(|d| d.join("sh.exe").is_file() && !d.join("git.exe").exists())
-        .unwrap_or_else(|| panic!("no usr\\bin with sh near {}", sh.display()))
+        .find(|d| d.join(r"usr\bin\sh.exe").is_file())
+        .unwrap_or_else(|| panic!("{} is not in a Git for Windows install", sh.display()))
+        .to_owned()
 }
 
 /// The variables a cleared Windows environment still needs (SystemRoot);

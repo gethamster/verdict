@@ -53,9 +53,17 @@ fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, St
         r#"{{"session_id":"s","transcript_path":"/dev/null","cwd":"{}","hook_event_name":"Stop",{active}}}"#,
         project.display()
     );
-    // Through sh, as Claude Code runs hooks on Windows (in Git Bash).
-    let mut child = Command::new(oss_verdict_cli::check::sh().unwrap())
-        .arg(hook)
+    // Run as the docs install it: executable on Unix; on Windows through sh,
+    // as Claude Code runs hooks there (in Git Bash).
+    #[cfg(unix)]
+    let mut hook = Command::new(hook);
+    #[cfg(windows)]
+    let mut hook = {
+        let mut c = Command::new(oss_verdict_cli::check::sh().unwrap());
+        c.arg(hook);
+        c
+    };
+    let mut child = hook
         .current_dir(project)
         .env_clear()
         .envs(system_env())
@@ -90,6 +98,11 @@ fn claude_code_stop_hook_works() {
     let home = tempfile::tempdir().unwrap();
     let hook = home.path().join("verdict-stop.sh");
     std::fs::write(&hook, &script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // A project whose one obligation holds while answer.txt says yes.
     let project = tempfile::tempdir().unwrap();

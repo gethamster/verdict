@@ -153,11 +153,107 @@ async fn without_sh_nothing_runs_and_nothing_is_recorded() {
     let r = ran(run).await;
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(r.stdout.is_empty(), "{}", r.stdout);
-    if cfg!(windows) {
-        one_line_fix(&r, 3, &["Git for Windows", "WSL"], "no sh");
-    }
     let show = cli(&["show", "--store", &store], Some(&dir)).await;
     assert_eq!(show.code, 2, "a verdict was recorded: {}", show.stdout);
+}
+
+#[tokio::test]
+async fn the_judged_files_cannot_supply_sh() {
+    // An sh among the judged files, reachable through a relative PATH entry
+    // read in the project, would flip the verdict.
+    let dir = temp("planted-sh");
+    #[cfg(unix)]
+    let (run, path) = {
+        use std::os::unix::fs::PermissionsExt;
+        let planted = dir.join("sh");
+        std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ("false", std::ffi::OsString::from(":/usr/bin:/bin"))
+    };
+    // There the planted sh is this binary, which exits 3 on `-c`.
+    #[cfg(windows)]
+    let (run, path) = {
+        std::fs::copy(env!("CARGO_BIN_EXE_oss-verdict"), dir.join("sh.exe")).unwrap();
+        let path = [".".into(), git_root().join("bin")];
+        ("true", std::env::join_paths(path).unwrap())
+    };
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", run)).unwrap();
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--quiet"])
+        .arg(&*dir)
+        .current_dir(&*dir)
+        .env("PATH", path);
+    let r = ran(c).await;
+    let real = if run == "true" { 0 } else { 1 };
+    assert_eq!(r.code, real, "{}{}", r.stdout, r.stderr);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sh_is_found_beside_git() {
+    // With only git's folder on PATH, the sh of its install runs the check:
+    // a reject, where no sh at all would be exit 3.
+    let dir = project_dir("beside-git", "false");
+    for folder in ["cmd", r"mingw64\bin"] {
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet"])
+            .arg(&*dir)
+            .env("PATH", git_root().join(folder));
+        let r = ran(c).await;
+        assert_eq!(r.code, 1, "{folder}: {}{}", r.stdout, r.stderr);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn checks_die_with_the_cli() {
+    // Stopped by Ctrl-Break (exit 3) or killed outright, the CLI leaves
+    // nothing of its check behind: here, a loop beating into a file.
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+    for ctrl_break in [true, false] {
+        let marks = temp("beat");
+        let run = format!(
+            "(while :; do echo >> {}; sleep 0.2; done) & sleep 60",
+            sh_path(&marks.join("beat"))
+        );
+        let dir = project_dir("dies-with-cli", &run);
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet"])
+            .arg(&*dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let beats = || std::fs::metadata(marks.join("beat")).map_or(0, |m| m.len());
+        let started = Instant::now();
+        while beats() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no beat");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if ctrl_break {
+            // SAFETY: sends Ctrl-Break to the CLI's own process group.
+            let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id().unwrap()) };
+            assert!(sent != 0, "{}", std::io::Error::last_os_error());
+            let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("the CLI did not stop")
+                .unwrap();
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+        } else {
+            child.start_kill().unwrap();
+            child.wait().await.unwrap();
+        }
+        // A write already under way may still land; then the beats stop.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = beats();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            beats(),
+            before,
+            "ctrl_break={ctrl_break}: the check lived on"
+        );
+    }
 }
 
 /// A failure ends the command with one line on stderr that names what failed
