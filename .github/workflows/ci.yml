@@ -12,6 +12,7 @@ jobs:
       - run: scripts/verify-contract.sh
   rust:
     runs-on: oss-ubuntu24-x64
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -31,6 +32,39 @@ jobs:
       - run: cargo test
       - name: Postgres-backed tests (every store passes the same suite)
         run: cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector
+  clickhouse:
+    # The round trip through the OTel Collector and ClickHouse. Without
+    # OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL these tests skip; here they run,
+    # and REQUIRE_CLICKHOUSE makes a missing variable fail them.
+    runs-on: oss-ubuntu24-x64
+    timeout-minutes: 30
+    env:
+      OTLP_HTTP_ENDPOINT: http://localhost:4318
+      CLICKHOUSE_URL: http://otel:otel@localhost:8123
+      REQUIRE_CLICKHOUSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Start ClickHouse and the OTel Collector
+        run: |
+          docker compose -f deploy/local/docker-compose.yml up -d --wait clickhouse
+          docker compose -f deploy/local/docker-compose.yml up -d otel-collector
+          for i in $(seq 60); do
+            curl -sf -o /dev/null -X POST -H 'content-type: application/json' \
+              -d '{"resourceSpans":[]}' "$OTLP_HTTP_ENDPOINT/v1/traces" && exit 0
+            sleep 1
+          done
+          docker compose -f deploy/local/docker-compose.yml logs otel-collector
+          exit 1
+      - name: Round trip through the Collector and ClickHouse
+        run: cargo test -p oss-verdict-store --test roundtrip_clickhouse
+      - name: Collector and ClickHouse logs
+        if: failure()
+        run: docker compose -f deploy/local/docker-compose.yml logs
+      - name: Stop ClickHouse and the OTel Collector
+        if: always()
+        run: docker compose -f deploy/local/docker-compose.yml down -v
   windows:
     runs-on: windows-latest
     timeout-minutes: 30
