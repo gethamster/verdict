@@ -36,4 +36,4 @@ DATABASE_URL=postgres://... cargo test --workspace -- --ignored --skip fixture_r
 
 ## Agent skills
 See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`.
-These are for working on this repository. `skills/oss-verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`), and tests hold it to the commands, exit codes and known kinds and origins, so update it with any change to those.
+These are for working on this repository. `skills/oss-verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.
