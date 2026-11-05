@@ -843,6 +843,32 @@ async fn empty_folders_and_lfs_pointers_are_named() {
 }
 
 #[tokio::test]
+async fn line_endings_follow_the_repository() {
+    // A checkout with CRLF files whose commit holds LF, as the repository's
+    // .gitattributes asks (or the user's own core.autocrlf=true, Git for
+    // Windows' default: see the CLI tests). They still hash to the commit's
+    // tree, as git would commit them, and the converted files are named.
+    let dir = temp("crlf");
+    std::fs::write(dir.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "a\nb\n").unwrap();
+    git_repo(&dir);
+    std::fs::write(dir.join("a.txt"), "a\r\nb\r\n").unwrap();
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+    assert!(
+        matches!(a.kind(), artifact::Kind::GitTree { tree, .. } if *tree == head),
+        "{a:?} is not {head}"
+    );
+    assert!(
+        a.limitations()
+            .iter()
+            .any(|l| l.contains("line endings") && l.contains("a.txt")),
+        "{:?}",
+        a.limitations()
+    );
+}
+
+#[tokio::test]
 async fn a_repositorys_own_line_ending_settings_are_refused() {
     // The user's core.autocrlf is followed (see the CLI tests); one in the
     // repository's own config, set by whoever wrote the files, is refused.
