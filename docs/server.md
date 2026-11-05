@@ -24,10 +24,10 @@ With a Postgres store, the service can follow OpenTelemetry traces from ClickHou
 | `OSS_VERDICT_CLICKHOUSE_URL` | ClickHouse's HTTP endpoint, for example `http://otel:otel@localhost:8123`. Setting it turns traces on |
 | `OSS_VERDICT_CLICKHOUSE_DATABASE` | The database holding `otel_traces`. Default `otel` |
 | `OSS_VERDICT_TRACE_POLL_SECS` | How often to read new spans. Default 10 |
-| `OSS_VERDICT_TRACE_OVERLAP_SECS` | How far back each read starts, so spans that reach ClickHouse late are still read. Default 600. Spans are read by when they ended, so this covers export delay only; a span that arrives later than this after it ended is missed |
-| `OSS_VERDICT_TRACE_MAX_SPAN_SECS` | The longest span that is read. Default 86400 (a day) |
+| `OSS_VERDICT_TRACE_OVERLAP_SECS` | The overlap: how far before the end of the last span read each read starts, so spans that reach ClickHouse late are still read. Default 600 (10 minutes). Spans are read by when they ended, so this covers export delay only; a span that reaches ClickHouse more than this after it ended is missed |
+| `OSS_VERDICT_TRACE_MAX_SPAN_SECS` | How long a span may last and still be sure to be read. Default 86400 (a day). Each read looks back this far for when spans started, from where it starts (the end of the last span read, less the overlap); a span that lasted longer may be missed |
 
-At start the service checks that it can read `otel_traces`: a wrong address, password, database or table stops it with the reason, while a ClickHouse that is not up yet is retried.
+At start the service checks that it can read `otel_traces` with the columns it reads. If ClickHouse refuses the user (HTTP 401 or 403), the service stops with ClickHouse's reason and the setting to check. Anything else, such as a wrong or unreachable host or port, or a database or table the Collector has not created yet, is logged and retried, and shows in `/v1/traces/status`.
 
 The local stack in `deploy/local` runs ClickHouse and a Collector on these defaults (`docker compose -f deploy/local/docker-compose.yml up -d clickhouse otel-collector`, then send OTLP to `localhost:4318`).
 
@@ -52,10 +52,10 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 | `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and `principal_issuer` and `principal_subject`. An unknown verdict, or one that did not accept, is a 400 |
 | `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first; 404 for a verdict the organization does not have |
 | `GET` | `/v1/metrics/boomerang-rate?tenant=` | The Boomerang Rate; optional `last` (1 to 1000, default 50) and `window_days` (at most 3650, default 7). It returns `observed`, `boomerangs`, `rate` (null when nothing is fully observed), `pending`, `came_back`, `boomerang_verdict_ids` and `traces_linked` |
-| `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread (404 when it has none) |
-| `GET` | `/v1/traces/status` | Whether the service reads traces and how that is going (last success, last error, rows passed), how far it has read, and how many spans, events and conflicts it keeps. A service on SQLite answers 404 `traces_not_kept` |
+| `GET` | `/v1/traces/threads/{thread}` | What the traces say about a thread. A thread with none is a 404 while the service reads traces without trouble, and a 503 `traces_unavailable` while its reading has not yet succeeded, is failing, has stalled or has stopped (see `/v1/traces/status`) |
+| `GET` | `/v1/traces/status` | Whether the service reads traces (`reading`), and in `feed` how that is going: `last_ok_unix` (when a poll last succeeded), `last_error`, `consecutive_failures`, `rejected` (rows passed since this process started; it counts in memory and starts again at 0 on a restart), `stopped`, and `stalled` (no poll has succeeded for 3 poll intervals). Also how far it has read, and how many spans, events and conflicts it keeps. A service on SQLite answers 404 `traces_not_kept` |
 
 - Every write requires an `Idempotency-Key` header (without one it is a 400): the first write returns 202, a replay returns 200, and a changed body returns 409, as does a replay while the first write is still in progress.
 - Records are insert-only.
 - A malformed body is a 400 that says what is wrong ([details](how-it-works.md#requests)).
-- A 503 means the store is unavailable; retry.
+- A 503 means the store is unavailable (`store_unavailable`), or that the service is not reading traces right now (`traces_unavailable`); retry.

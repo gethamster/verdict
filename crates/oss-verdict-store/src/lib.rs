@@ -20,10 +20,10 @@ pub use fact::{
     ingest, Checkpoint, EventConflict, FactStore, IngestStats, MemFactStore, SpanConflict,
     ThreadSummary, TraceCheck, TraceCorrection, UpsertOutcome,
 };
-pub use feed::{PageRow, PollReport, Rejected, SpanPosition, SpanSource, TraceFeed};
+pub use feed::{PageRow, PollError, PollReport, Rejected, SpanPosition, SpanSource, TraceFeed};
 pub use mem::MemStore;
 pub use open::{redact_url, OpenError, StoreUrl};
-pub use otel::{ClickHouseOtelReader, OtelReader, SpanRow};
+pub use otel::{ClickHouseOtelReader, OtelReader, ProbeError, SpanRow};
 pub use pg::{PgFactStore, PgStore};
 pub use sqlite::SqliteStore;
 
@@ -38,6 +38,19 @@ pub enum StoreError {
     /// A fault on the service side, such as a row that cannot be decoded.
     #[error("internal: {0}")]
     Internal(String),
+    /// The store refused the data itself: a value it cannot hold or a row
+    /// too large. The same data fails the same way every time.
+    #[error("refused: {0}")]
+    Refused(String),
+}
+
+impl StoreError {
+    /// Whether the store refused the data it was given (`Conflict` or
+    /// `Refused`), rather than failing for a reason of its own that a retry
+    /// may not meet.
+    pub fn refuses_the_data(&self) -> bool {
+        matches!(self, Self::Conflict(_) | Self::Refused(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

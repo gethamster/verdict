@@ -33,9 +33,13 @@ fn decode(e: sqlx::Error) -> StoreError {
     StoreError::Internal(e.to_string())
 }
 
-/// Classify a failed write by SQLSTATE: an integrity violation (class 23) is
-/// the caller's `Conflict`; contention, timeouts, resource and connection
-/// errors are a retryable `Unavailable`; anything else is `Internal`.
+/// Classify a failed write by SQLSTATE:
+/// - an integrity violation (class 23) is the caller's `Conflict`;
+/// - a value Postgres cannot hold (class 22, data exception) or a row over
+///   its limits (class 54) is `Refused`: the same data fails again;
+/// - connection, resource and contention errors, timeouts and a server that
+///   is read-only (as during a failover) are a retryable `Unavailable`;
+/// - anything else is `Internal`.
 fn write_err(e: sqlx::Error) -> StoreError {
     let Some(db) = e.as_database_error() else {
         return StoreError::Unavailable(e.to_string());
@@ -44,8 +48,11 @@ fn write_err(e: sqlx::Error) -> StoreError {
     let msg = db.message().to_string();
     match &code[..code.len().min(2)] {
         "23" => StoreError::Conflict(msg),
+        "22" | "54" => StoreError::Refused(format!("{code}: {msg}")),
         "08" | "53" | "57" => StoreError::Unavailable(msg),
-        _ if matches!(&*code, "40001" | "40P01" | "55P03") => StoreError::Unavailable(msg),
+        _ if matches!(&*code, "25006" | "40001" | "40P01" | "55P03") => {
+            StoreError::Unavailable(msg)
+        }
         _ => StoreError::Internal(format!("{code}: {msg}")),
     }
 }

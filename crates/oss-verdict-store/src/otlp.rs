@@ -269,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn nul_characters_become_replacement_characters() {
+        let req = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [{
+            "traceId": "t", "spanId": "s", "name": "chat\u{0}m",
+            "startTimeUnixNano": "1", "endTimeUnixNano": "2",
+            "attributes": [{"key": "check.id", "value": {"stringValue": "bad\u{0}check"}}],
+            "events": [{ "name": "e", "timeUnixNano": "2",
+                "attributes": [{"key": "k\u{0}", "value": {"stringValue": "v"}}]}]
+        }]}]}]});
+        let span = parse_traces(&req).unwrap().remove(0);
+        assert_eq!(span.span_name, "chat\u{FFFD}m");
+        assert_eq!(span.attributes["check.id"], "bad\u{FFFD}check");
+        assert!(span.events[0].attributes.contains_key("k\u{FFFD}"));
+    }
+
+    #[test]
     fn int_attribute_is_the_bare_digits() {
         assert_eq!(
             any_value_to_string(&serde_json::json!({ "intValue": "12000" })),
