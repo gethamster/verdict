@@ -5,7 +5,8 @@
 //!
 //! Env-gated: runs only when `OTLP_HTTP_ENDPOINT` and `CLICKHOUSE_URL` are set
 //! (as the local stack sets them); otherwise it skips cleanly, matching the
-//! other service-backed tests. Bring the stack up with
+//! other service-backed tests, unless `REQUIRE_CLICKHOUSE=1` (as CI sets it)
+//! makes a missing variable a failure. Bring the stack up with
 //! `deploy/local/native-up.sh` (native binaries) or docker compose.
 
 use oss_verdict_store::canon::span_payload_hash;
@@ -24,13 +25,18 @@ struct Env {
     clickhouse: String,
 }
 
-/// Returns `None` (and prints a skip line) when the stack isn't configured.
+/// Returns `None` (and prints a skip line) when the stack isn't configured,
+/// and fails instead when `REQUIRE_CLICKHOUSE=1`, so a skip cannot pass for
+/// a run.
 fn env() -> Option<Env> {
     match (
         std::env::var("OTLP_HTTP_ENDPOINT"),
         std::env::var("CLICKHOUSE_URL"),
     ) {
         (Ok(otlp), Ok(clickhouse)) => Some(Env { otlp, clickhouse }),
+        _ if std::env::var("REQUIRE_CLICKHOUSE").as_deref() == Ok("1") => {
+            panic!("REQUIRE_CLICKHOUSE=1: set OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL")
+        }
         _ => {
             eprintln!("skip: set OTLP_HTTP_ENDPOINT and CLICKHOUSE_URL to run the round-trip");
             None
@@ -514,6 +520,73 @@ async fn a_span_as_long_as_the_longest_read_is_read_on_any_page() {
     let first = sent.iter().map(|s| s.end_unix_nano).min().unwrap();
     let facts = read_pages_of_one(&reader, first).await;
     assert_eq!(facts.thread_summary(&thread).await.unwrap().spans, 7);
+}
+
+#[tokio::test]
+async fn a_threads_spans_are_found_as_the_parsers_find_its_thread() {
+    let Some(env) = env() else { return };
+    let reader = ClickHouseOtelReader::from_url(&env.clickhouse, "otel").unwrap();
+    let suffix = unique_suffix();
+    let thread = format!("thr_lookup_{suffix}");
+    let other = format!("thr_other_{suffix}");
+    let trace_id = format!(
+        "{:0>32}",
+        format!("1f{suffix}").chars().take(32).collect::<String>()
+    );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let attr = |k: &str, v: &str| serde_json::json!({"key": k, "value": {"stringValue": v}});
+    let span = |id: &str, attrs: Vec<Value>| {
+        serde_json::json!({
+            "traceId": trace_id, "spanId": format!("{id:0>16}"), "name": "step",
+            "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1).to_string(),
+            "attributes": attrs
+        })
+    };
+    let resource = |attrs: Vec<Value>, spans: Vec<Value>| {
+        serde_json::json!({
+            "resource": {"attributes": attrs},
+            "scopeSpans": [{"spans": spans}]
+        })
+    };
+    let body = serde_json::json!({ "resourceSpans": [
+        // The thread on the resource, or as the conversation: found.
+        resource(vec![attr("verdict.thread.id", &thread)], vec![span("a1", vec![])]),
+        resource(vec![], vec![span("b2", vec![attr("gen_ai.conversation.id", &thread)])]),
+        // The span's own thread wins over the resource's, and a thread wins
+        // over a conversation: not found.
+        resource(
+            vec![attr("verdict.thread.id", &thread)],
+            vec![span("c3", vec![attr("verdict.thread.id", &other)])],
+        ),
+        resource(
+            vec![attr("verdict.thread.id", &other)],
+            vec![span("d4", vec![attr("gen_ai.conversation.id", &thread)])],
+        ),
+        // No thread at all, and an empty value: no thread's span.
+        resource(vec![], vec![span("e5", vec![attr("note", "")])]),
+    ]});
+    post_traces(&env.otlp, &body).await;
+    // Wait for every row, then look the thread up.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reader.raw_spans_for_thread(&other).await.unwrap().len() < 2 && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut found: Vec<String> = reader
+        .raw_spans_for_thread(&thread)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.span_id)
+        .collect();
+    found.sort();
+    assert_eq!(found, ["00000000000000a1", "00000000000000b2"]);
+    // An empty id names no thread, though spans with neither attribute (as
+    // e5) have an empty one.
+    assert!(reader.raw_spans_for_thread("").await.unwrap().is_empty());
 }
 
 #[tokio::test]

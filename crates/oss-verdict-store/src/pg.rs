@@ -245,7 +245,11 @@ impl PgStore {
                         contract_id: h.try_get("contract_id").map_err(decode)?,
                         contract_version: h.try_get("contract_version").map_err(decode)?,
                         artifact_digest: h.try_get("artifact_digest").map_err(decode)?,
-                        environment_id: h.try_get("environment_id").map_err(decode)?,
+                        // Verdicts issued before migration 0010 have none.
+                        environment_id: h
+                            .try_get::<Option<String>, _>("environment_id")
+                            .map_err(decode)?
+                            .unwrap_or_default(),
                         evaluator_version: h.try_get("evaluator_version").map_err(decode)?,
                         decision: h.try_get("decision").map_err(decode)?,
                         accepted_scope: h.try_get("accepted_scope").map_err(decode)?,
@@ -1117,7 +1121,9 @@ impl FactStore for PgFactStore {
                   conflicts_seen, updated_at)
              VALUES ($1,$2,$3,$4,$5,$6, now())
              ON CONFLICT (source) DO UPDATE SET
-                 watermark_unix_nano = EXCLUDED.watermark_unix_nano,
+                 -- The watermark never moves back, whoever writes it.
+                 watermark_unix_nano = GREATEST(oss_verdict.ingest_checkpoints.watermark_unix_nano,
+                                                EXCLUDED.watermark_unix_nano),
                  overlap_nanos       = EXCLUDED.overlap_nanos,
                  spans_seen          = EXCLUDED.spans_seen,
                  events_seen         = EXCLUDED.events_seen,

@@ -70,6 +70,8 @@ pub trait FactStore: Send + Sync {
     async fn event_conflicts(&self) -> Result<Vec<EventConflict>, StoreError>;
 
     async fn get_checkpoint(&self, source: &str) -> Result<Checkpoint, StoreError>;
+    /// Save `cp`. A stored watermark never moves back: an earlier one keeps
+    /// the stored value.
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError>;
 
     /// What the traces say about one thread.
@@ -292,10 +294,18 @@ impl FactStore for MemFactStore {
     }
 
     async fn set_checkpoint(&self, source: &str, cp: &Checkpoint) -> Result<(), StoreError> {
-        self.checkpoints
-            .lock()
-            .expect("lock")
-            .insert(source.to_owned(), cp.clone());
+        let mut all = self.checkpoints.lock().expect("lock");
+        // The watermark never moves back, whoever writes it.
+        let watermark = all.get(source).map_or(cp.watermark_unix_nano, |old| {
+            old.watermark_unix_nano.max(cp.watermark_unix_nano)
+        });
+        all.insert(
+            source.to_owned(),
+            Checkpoint {
+                watermark_unix_nano: watermark,
+                ..cp.clone()
+            },
+        );
         Ok(())
     }
 

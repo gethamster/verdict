@@ -4,8 +4,8 @@
 //! contract/tests/c10_verdict_immutability.rs. Needs Postgres via DATABASE_URL.
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
-    ContractKey, EvidenceFilter, NewArtifact, NewAttempt, NewContract, NewEvidence, NewVerdict,
-    PgStore, Store, StoreError, VerdictObligationRow,
+    ContractKey, EvidenceFilter, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome,
+    NewVerdict, OutcomeLabel, OutcomeSource, PgStore, Store, StoreError, VerdictObligationRow,
 };
 
 fn contract() -> NewContract {
@@ -305,6 +305,32 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(unnamed, 2);
+
+    // Those verdicts stay readable, with no environment (reading one used to
+    // fail), and an accepted one can still record what happened to its work.
+    let old: i64 = sqlx::query_scalar(
+        "SELECT id FROM oss_verdict.verdicts WHERE decision = 'accept' ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let read = s.get_verdict_by_id("org_1", old).await.unwrap().unwrap();
+    assert_eq!(read.verdict.environment_id, "");
+    assert_eq!(read.verdict.decision, "accept");
+    s.insert_outcome(NewOutcome {
+        tenant_id: "org_1".into(),
+        verdict_id: old,
+        label: OutcomeLabel::Boomerang,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.outcomes_for_verdict("org_1", old).await.unwrap().len(), 1);
 
     // The same files can be judged again, now in a named environment.
     let mut again = verdict(c.id, "env_a", vec![]);
