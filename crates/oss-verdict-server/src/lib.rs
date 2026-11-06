@@ -80,6 +80,7 @@ fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Route
         .route("/v1/metrics/boomerang-rate", get(outcomes::boomerang_rate))
         .route("/v1/traces/status", get(traces::status))
         .route("/v1/traces/threads/{thread_id}", get(traces::thread))
+        .route("/v1/whoami", get(auth::whoami))
         .route(
             "/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}",
             get(verdicts::get),

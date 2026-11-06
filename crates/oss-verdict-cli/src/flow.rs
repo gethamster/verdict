@@ -18,7 +18,7 @@
 //! of the evidence this run stored; otherwise (another run issued it first) it
 //! is undecided for this run, whatever the verdict says.
 
-use crate::api::{parse, segment, Api};
+use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Project, FILE};
@@ -118,9 +118,66 @@ impl Report {
     }
 }
 
+/// What `run` needs its token's credential to allow, on a service that
+/// authenticates.
+pub const RUN_NEEDS: [&str; 4] = ["read", "attempt:write", "evidence:write", "verdict:issue"];
+/// What `freeze` needs.
+pub const FREEZE_NEEDS: [&str; 2] = ["read", "contract:freeze"];
+
+/// Ask a running service whose token this is, and refuse now, before any
+/// check runs or anything is recorded, when its credential could not finish
+/// `doing`: it is for another organization, lacks one of `needs`, or may not
+/// write for `env`. Nothing to ask of a store in this process, or of a
+/// service that does not authenticate.
+async fn preflight(
+    api: &Api,
+    p: &Project,
+    doing: &str,
+    needs: &[&str],
+    env: Option<&str>,
+) -> Result<()> {
+    let nothing = |e: Error| match e {
+        Error::Refused(m) => Error::Refused(format!("{m}. Nothing was recorded.")),
+        e => e,
+    };
+    let Some(me) = api.whoami().await.map_err(nothing)? else {
+        return Ok(());
+    };
+    let refuse = |why: String| {
+        Error::Refused(format!(
+            "the token in ${TOKEN_VAR} cannot {doing}: its credential (caller `{}`) {why}. \
+             Nothing was recorded.",
+            me.caller_id
+        ))
+    };
+    if me.tenant_id != p.tenant {
+        return Err(refuse(format!(
+            "is for organization `{}`, not `{}`; pass --tenant {} or set $OSS_VERDICT_TENANT",
+            me.tenant_id, p.tenant, me.tenant_id
+        )));
+    }
+    if let Some(op) = needs
+        .iter()
+        .find(|op| !me.allowed_operations.iter().any(|a| a == *op))
+    {
+        return Err(refuse(format!("does not allow `{op}`")));
+    }
+    if let (Some(env), Some(envs)) = (env, &me.environments) {
+        if !envs.iter().any(|e| e == env) {
+            let list: Vec<String> = envs.iter().map(|e| format!("`{e}`")).collect();
+            return Err(refuse(format!(
+                "writes only for {}, not `{env}`; pass one of them as --env",
+                list.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Freeze the contract file, or confirm the frozen one is identical. Returns
 /// the stored contract.
 pub async fn freeze(api: &Api, p: &Project) -> Result<StoredContract> {
+    preflight(api, p, "freeze", &FREEZE_NEEDS, None).await?;
     // A conflict means another contract holds this key; it is compared below.
     let _ = api
         .post(
@@ -177,6 +234,7 @@ async fn digest(p: &Project, source: Source) -> Result<Artifact> {
 }
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
+    preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?;
     let (contract, contract_raw) = frozen(api, p, opts).await?;
     let artifact = digest(p, opts.source).await?;
     if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {

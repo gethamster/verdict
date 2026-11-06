@@ -97,15 +97,30 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
         Err(refused) => return refused,
     };
     // Scope is "METHOD path" plus the tenant, so two organizations reusing an
-    // Idempotency-Key never collide, and plus the caller when requests are
-    // authenticated, so one credential can neither replay nor block another's.
+    // Idempotency-Key never collide, and plus the credential when requests are
+    // authenticated, so one credential can neither replay nor block another's,
+    // even another of the same caller.
     let tenant = ["tenant", "tenant_id"]
         .iter()
         .find_map(|k| body.get(*k).and_then(|t| t.as_str()))
         .unwrap_or_default();
     let scope = match parts.extensions.get::<crate::auth::Caller>() {
-        Some(caller) => format!("{method} {path} {tenant} {}", caller.caller_id),
-        None => format!("{method} {path} {tenant}"),
+        Some(caller) => format!("{method} {path} {tenant} {}", caller.credential),
+        None => {
+            // Without credentials, nothing may pose as a write made with one.
+            if body.get("principal_issuer").and_then(|i| i.as_str()) == Some(crate::auth::ISSUER) {
+                return ApiError::bad_request(
+                    format!(
+                        "principal_issuer `{}` is kept for writes made with a credential, and \
+                         this service does not authenticate",
+                        crate::auth::ISSUER
+                    ),
+                    &rid,
+                )
+                .into_response();
+            }
+            format!("{method} {path} {tenant}")
+        }
     };
     let hash = hex::encode(Sha256::digest(&bytes));
 

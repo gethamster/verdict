@@ -6,7 +6,7 @@
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
-| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. |
+| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
@@ -96,10 +96,12 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 - Nothing is written into the project, and a store inside the judged files is refused.
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
-- With `--server`, the CLI sends the token in `$OSS_VERDICT_TOKEN` as `Authorization: Bearer <token>`, if it is set and not empty. There is no flag for it, since a command line is visible to other processes. A store in this process (the default SQLite file, `sqlite://`, `postgres://` or `memory`) needs no token. What each command needs the token's credential to allow is in [the server's operations](server.md#authentication).
+- With `--server`, the CLI sends the token in `$OSS_VERDICT_TOKEN` as `Authorization: Bearer <token>`, if it is set and not empty. There is no flag for it, since a command line is visible to other processes, and a `--server` URL with a user or password is refused. A token starts with `ovt_` and is 32 to 4096 bytes, with no whitespace around it; the CLI refuses any other before sending a request, and says how to make one ([making a token](server.md#authentication)). A store in this process (the default SQLite file, `sqlite://`, `postgres://` or `memory`) needs no token and never reads it. What each command needs the token's credential to allow is in [the server's operations](server.md#authentication).
+- `run` and `freeze` first ask the service who the token belongs to (`GET /v1/whoami`). When its credential lacks an operation the command needs, is for another organization, or is bound to environments that do not include `--env`, they stop with exit 3 before running any check, and nothing is recorded.
+- Anything the service sends back is shown with the token replaced by `[OSS_VERDICT_TOKEN]`.
 - `$OSS_VERDICT_TOKEN` is taken out of every check's environment. That is not a boundary on a shared runner, where a process can read its parent's environment: see [where the token lives](ci-and-gates.md#where-the-token-lives).
 - In `sqlite://~/…`, `~` is your home directory: `$HOME`, else `%USERPROFILE%` on Windows. Without either, it is refused.
-- `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
+- `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization. With a service that authenticates, it must be the token's: the `tenant_id` of its credential.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
 - Errors name what failed and how to fix it, never a password.
 
@@ -117,7 +119,9 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 | 3 | error, including invalid arguments or a token the service refused; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
 
-A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service, or its credential does not allow the operation it names (such as `verdict:issue`) or is for another organization. It never exits 4 for that, since retrying cannot help. A token without `verdict:issue` stops `run` after its attempt and evidence are recorded.
+A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service (its SHA-256 must be a `token_sha256` in the service's credentials, which it reads when it starts), or its credential does not allow the operation it names (such as `verdict:issue`), is for another organization (the line names both, and `--tenant`), or is bound to other environments. It never exits 4 for that, since retrying cannot help.
+
+`show --issued-by CALLER` (or `$OSS_VERDICT_ISSUED_BY`) shows a verdict only if CALLER issued it with its credential on a service that authenticates (`principal_issuer` `oss-verdict`, `principal_subject` CALLER). Any other is "no verdict issued by CALLER for these files": exit 2. A merge gate always passes it ([how a gate's verdicts are made](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted. Unknown and inconclusive states come from evidence posted through the [service's API](server.md).
 

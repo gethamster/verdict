@@ -41,10 +41,24 @@ enum Transport {
     Remote {
         http: reqwest::Client,
         base: String,
-        /// `Authorization: Bearer <token>`, when there is a token.
-        token: Option<reqwest::header::HeaderValue>,
+        token: Option<Token>,
     },
 }
+
+/// The token sent to a running service.
+struct Token {
+    /// `Authorization: Bearer <token>`.
+    header: reqwest::header::HeaderValue,
+    /// The token itself, to take out of anything the service sends back.
+    text: String,
+}
+
+/// How to make a token, for the errors that need one.
+const MAKE_ONE: &str =
+    "make one with: printf 'ovt_%s\\n' \"$(openssl rand -base64 33 | tr '+/' '-_')\"";
+
+/// What replaces the token in anything the service sends back.
+const REDACTED: &[u8] = b"[OSS_VERDICT_TOKEN]";
 
 /// The outcome of a write.
 #[must_use]
@@ -117,28 +131,36 @@ impl Api {
     }
 
     /// A running service at `base`, sent the token in [`TOKEN_VAR`] if it is
-    /// set and not empty. Requests time out, and redirects are not followed,
-    /// because a redirected POST would silently become a GET (and the token
-    /// must go nowhere else).
+    /// set and not empty. A token that is not one is refused here, before any
+    /// request. Requests time out, and redirects are not followed, because a
+    /// redirected POST would silently become a GET (and the token must go
+    /// nowhere else).
     pub fn remote(base: &str) -> Result<Self> {
         let token = match std::env::var(TOKEN_VAR) {
             Ok(t) => Some(t).filter(|t| !t.is_empty()),
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(Error::Usage(format!("${TOKEN_VAR} is not valid text")))
+                return Err(Error::Usage(format!(
+                    "${TOKEN_VAR} is not a token: it is not valid text; {MAKE_ONE}"
+                )))
             }
         };
         let token = token
-            .map(|t| {
-                let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
+            .map(|text| {
+                if let Some(problem) = oss_verdict_server::auth::token_problem(&text) {
+                    return Err(Error::Usage(format!(
+                        "${TOKEN_VAR} is not a token: {problem}; {MAKE_ONE}"
+                    )));
+                }
+                let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {text}"))
                     .map_err(|_| {
                         Error::Usage(format!(
-                            "${TOKEN_VAR} cannot be sent in an HTTP header: it has a control \
-                             or non-ASCII character"
+                            "${TOKEN_VAR} cannot be sent in an HTTP header: it has a \
+                                 control or non-ASCII character; {MAKE_ONE}"
                         ))
                     })?;
-                v.set_sensitive(true);
-                Ok(v)
+                header.set_sensitive(true);
+                Ok(Token { header, text })
             })
             .transpose()?;
         let http = reqwest::Client::builder()
@@ -233,7 +255,7 @@ impl Api {
                 let url = format!("{base}{path}");
                 let mut req = http.request(method, &url);
                 if let Some(t) = token {
-                    req = req.header(reqwest::header::AUTHORIZATION, t.clone());
+                    req = req.header(reqwest::header::AUTHORIZATION, t.header.clone());
                 }
                 if let (Some(k), Some(b)) = (&key, body) {
                     req = req
@@ -251,7 +273,11 @@ impl Api {
                 };
                 let res = req.send().await.map_err(unavailable)?;
                 let status = res.status().as_u16();
-                let bytes = res.bytes().await.map_err(unavailable)?.to_vec();
+                let mut bytes = res.bytes().await.map_err(unavailable)?.to_vec();
+                // Nothing the service sends back is shown with the token in it.
+                if let Some(t) = token {
+                    bytes = redact(&bytes, t.text.as_bytes());
+                }
                 Ok(Reply { status, bytes })
             }
         }
@@ -270,15 +296,59 @@ impl Api {
         let at = oss_verdict_store::redact_url(base);
         Error::Refused(match (reply.status, token) {
             (_, None) => format!("{what}: the service at {at} needs a token: set ${TOKEN_VAR}"),
-            (401, Some(_)) => {
-                format!("{what}: the token in ${TOKEN_VAR} is unknown to the service at {at}")
-            }
+            (401, Some(_)) => format!(
+                "{what}: the token in ${TOKEN_VAR} is unknown to the service at {at}: its \
+                 SHA-256 must be a token_sha256 in the service's OSS_VERDICT_CREDENTIALS, which \
+                 it reads when it starts (restart it after a change)"
+            ),
             _ => format!(
                 "{what}: the service at {at} refused the token in ${TOKEN_VAR}: {}",
                 reply.message()
             ),
         })
     }
+}
+
+impl Api {
+    /// Who the service says the token belongs to: `None` for a store in this
+    /// process, or a service that does not authenticate (or predates
+    /// `/v1/whoami`).
+    pub async fn whoami(&self) -> Result<Option<WhoAmI>> {
+        let what = "asking the service who the token belongs to";
+        if let Transport::Memory { .. } = self.0 {
+            return Ok(None);
+        }
+        let reply = self.send(Method::GET, "/v1/whoami", None).await?;
+        match reply.status {
+            200 => parse(&reply.json(what)?, what).map(Some),
+            404 => Ok(None),
+            _ => Err(self.fail(&reply, what)),
+        }
+    }
+}
+
+/// The credential a token belongs to, from `GET /v1/whoami`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WhoAmI {
+    pub caller_id: String,
+    pub tenant_id: String,
+    pub allowed_operations: Vec<String>,
+    /// The environments it may write attempts, evidence and verdicts for;
+    /// `None` for any.
+    pub environments: Option<Vec<String>>,
+}
+
+/// `bytes` with every `token` in them replaced.
+fn redact(bytes: &[u8], token: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(at) = memchr::memmem::find(rest, token) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(REDACTED);
+        rest = &rest[at + token.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 /// Parse a record into a typed view, failing loudly on any mismatch.

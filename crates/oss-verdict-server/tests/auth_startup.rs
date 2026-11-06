@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-const TOKEN: &str = "startup-token-0000000000000000000000000001";
+const TOKEN: &str = "ovt_startup-token-0000000000000000000000000001";
 
 fn sha(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
@@ -54,7 +54,11 @@ async fn bad_settings_stop_the_service_and_name_the_problem() {
     let cases: Vec<Case> = vec![
         (
             vec![],
-            &["OSS_VERDICT_CREDENTIALS", "OSS_VERDICT_AUTH=none"],
+            &[
+                "OSS_VERDICT_CREDENTIALS",
+                "OSS_VERDICT_AUTH=none",
+                "https://github.com/gethamster/oss-verdict/blob/main/docs/server.md#authentication",
+            ],
         ),
         (
             vec![("OSS_VERDICT_CREDENTIALS", "[]".into())],
@@ -70,7 +74,7 @@ async fn bad_settings_stop_the_service_and_name_the_problem() {
                 list(serde_json::json!([{"caller_id": "ci", "tenant_id": "acme",
                                          "token_sha256": ok}])),
             )],
-            &["credential 1", "exactly the fields"],
+            &["credential 1", "must have the fields"],
         ),
         (
             vec![(
@@ -264,7 +268,49 @@ async fn with_credentials_the_service_needs_a_token_and_never_logs_one() {
         printed.contains("refused"),
         "refusals are logged: {printed}"
     );
+    let frozen = printed
+        .lines()
+        .find(|l| l.contains("contract frozen"))
+        .unwrap_or_else(|| panic!("the freeze is not logged: {printed}"));
+    assert!(frozen.contains("\"caller\":\"ci\""), "{frozen}");
+    assert!(frozen.contains("INFO"), "{frozen}");
+    let elsewhere = printed
+        .lines()
+        .find(|l| l.contains("another organization"))
+        .unwrap_or_else(|| panic!("no refusal for another organization: {printed}"));
+    assert!(elsewhere.contains("\"named\":\"elsewhere\""), "{elsewhere}");
     for t in [TOKEN, wrong.as_str()] {
         assert!(!printed.contains(t), "a token is in the log: {printed}");
     }
+}
+
+/// Without authentication, and without OSS_VERDICT_ADDR, the service listens
+/// on this machine only. Whether 8080 is free or not, it says where.
+#[tokio::test]
+async fn auth_none_listens_on_this_machine_by_default() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = server(dir.path(), 0)
+        .env_remove("OSS_VERDICT_ADDR")
+        .env("OSS_VERDICT_AUTH", "none")
+        .spawn()
+        .unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut said = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("listening") {
+                return line;
+            }
+        }
+        String::new()
+    })
+    .await
+    .unwrap_or_default();
+    let _ = child.start_kill();
+    // Port 8080 already taken: the error names the address instead.
+    let mut err = child.stderr.take().unwrap();
+    let _ = err.read_to_string(&mut said).await;
+    let _ = child.wait().await;
+    assert!(said.contains("127.0.0.1:8080"), "{said:?}");
+    assert!(!said.contains("0.0.0.0"), "{said:?}");
 }

@@ -65,6 +65,15 @@ impl Place {
                 redact_url(url)
             )));
         }
+        // A user or password in the URL would be sent to the service, and
+        // shown wherever the URL is.
+        if url::Url::parse(url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+            return Err(Error::Usage(format!(
+                "{from} takes the service's URL without a user or password, not {}; give the \
+                 service's token in $OSS_VERDICT_TOKEN instead",
+                redact_url(url)
+            )));
+        }
         Ok(Self::Server(url.to_owned()))
     }
 

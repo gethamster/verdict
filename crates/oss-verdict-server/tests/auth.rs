@@ -2,8 +2,10 @@
 //! token (401 otherwise) whose credential allows the route's operation in the
 //! organization the request names (403 otherwise), and nothing is stored or
 //! read for a refused request. Writes record the credential's caller as the
-//! principal, whatever the body says, and Idempotency-Keys are per caller.
-//! The same scenario runs on the in-memory store and on Postgres.
+//! principal, whatever the body says, and Idempotency-Keys are per
+//! credential. A credential bound to environments writes attempts, evidence
+//! and verdicts only for them. The same scenario runs on the in-memory store
+//! and on Postgres.
 
 use axum::body::Body;
 use axum::http::Request;
@@ -17,18 +19,21 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 /// Can do everything in the organization.
-const CI: &str = "ci-token-0000000000000000000000000000000001";
-/// A second writer in the same organization.
-const CI2: &str = "ci-token-0000000000000000000000000000000002";
+const CI: &str = "ovt_ci-token-0000000000000000000000000000000001";
+/// A second credential of the same caller, as while rotating its token.
+const CI_ROTATED: &str = "ovt_ci-token-0000000000000000000000000000000002";
+/// Can do everything in the organization, but writes only for `gate-env`.
+const GATE: &str = "ovt_gate-token-00000000000000000000000000000001";
 /// May only read.
-const READER: &str = "reader-token-00000000000000000000000000001";
+const READER: &str = "ovt_reader-token-00000000000000000000000000001";
 /// May do everything, in another organization.
-const INTRUDER: &str = "intruder-token-000000000000000000000000001";
+const INTRUDER: &str = "ovt_intruder-token-000000000000000000000000001";
 /// Not in the credentials.
-const UNKNOWN: &str = "unknown-token-0000000000000000000000000001";
+const UNKNOWN: &str = "ovt_unknown-token-0000000000000000000000000001";
 
-const OPS: [&str; 6] = [
+const OPS: [&str; 7] = [
     "read",
+    "traces:read",
     "contract:freeze",
     "attempt:write",
     "evidence:write",
@@ -38,7 +43,7 @@ const OPS: [&str; 6] = [
 
 /// A token whose credential allows only `op`.
 fn only(op: &str) -> String {
-    format!("only-{op}-token-00000000000000000000000000001")
+    format!("ovt_only-{op}-token-00000000000000000000000000001")
 }
 
 fn sha(token: &str) -> String {
@@ -50,9 +55,12 @@ fn credentials(org: &str, other: &str) -> Credentials {
         json!({"caller_id": caller, "tenant_id": tenant, "token_sha256": sha(token),
                "allowed_operations": ops})
     };
+    let mut gate = grant("gate", org, GATE, &OPS);
+    gate["environments"] = json!(["gate-env"]);
     let mut all = vec![
         grant("ci", org, CI, &OPS),
-        grant("ci2", org, CI2, &OPS),
+        grant("ci", org, CI_ROTATED, &OPS),
+        gate,
         grant("reader", org, READER, &["read"]),
         grant("intruder", other, INTRUDER, &OPS),
     ];
@@ -316,21 +324,51 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
     refused(&r, 400, "bad_request", "no tenant");
     assert!(r.raw.contains("`tenant` is required"), "{}", r.raw);
 
-    // Traces carry no organization: their routes need `read` alone.
+    // Traces carry no organization: their routes need `traces:read`, which
+    // `read` does not include.
     for path in ["/v1/traces/status", "/v1/traces/threads/t"] {
-        let r = api.get(path, reader).await;
+        let r = api.get(path, Some(&only("traces:read"))).await;
         assert_eq!(
             r.body["error"]["code"], "traces_not_kept",
             "{path}: {}",
             r.raw
         );
         refused(&api.get(path, None).await, 401, "unauthorized", path);
-        refused(
-            &api.get(path, Some(&only("evidence:write"))).await,
-            403,
-            "forbidden",
-            path,
-        );
+        let r = api.get(path, reader).await;
+        refused(&r, 403, "forbidden", &format!("{path} with read"));
+        assert!(r.raw.contains("`traces:read`"), "{path}: {}", r.raw);
+    }
+
+    // Any known token may ask who it is.
+    let r = api.get("/v1/whoami", Some(&only("outcome:write"))).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.body["caller_id"], "only-outcome:write", "{}", r.raw);
+    assert_eq!(r.body["tenant_id"], org, "{}", r.raw);
+    assert_eq!(r.body["allowed_operations"], json!(["outcome:write"]));
+    assert_eq!(r.body["environments"], Value::Null, "{}", r.raw);
+    let r = api.get("/v1/whoami", Some(GATE)).await;
+    assert_eq!(r.body["environments"], json!(["gate-env"]), "{}", r.raw);
+    assert_eq!(r.body["allowed_operations"], json!(OPS), "{}", r.raw);
+    refused(
+        &api.get("/v1/whoami", None).await,
+        401,
+        "unauthorized",
+        "whoami",
+    );
+    let r = api.get("/v1/whoami", Some(UNKNOWN)).await;
+    refused(&r, 401, "unauthorized", "whoami");
+
+    // Something that is not a token is refused before any credential is
+    // tried, as is a token without its prefix.
+    let path = format!("/v1/metrics/boomerang-rate?tenant={org}");
+    for (token, says) in [
+        (CI.trim_start_matches("ovt_"), "starts with `ovt_`"),
+        ("ovt_short", "32 to 4096 bytes"),
+    ] {
+        let r = api.get(&path, Some(token)).await;
+        refused(&r, 401, "unauthorized", token);
+        assert!(r.raw.contains("malformed token"), "{}", r.raw);
+        assert!(r.raw.contains(says), "{}", r.raw);
     }
 
     // Every write: refused without a known token, without its operation,
@@ -364,6 +402,7 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
         let r = api.post(path, Some(UNKNOWN), &key, body).await;
         refused(&r, 401, "unauthorized", path);
         assert!(r.raw.contains("unknown token"), "{path}: {}", r.raw);
+        assert!(r.raw.contains("token_sha256"), "{path}: {}", r.raw);
         for token in other_ops(op) {
             let r = api.post(path, Some(&token), &key, body).await;
             refused(&r, 403, "forbidden", &format!("{path} with {token}"));
@@ -380,6 +419,10 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
         refused(&r, 403, "forbidden", &format!("{path} from {other}"));
         let r = api.post(path, ci, &key, &elsewhere).await;
         refused(&r, 403, "forbidden", &format!("{path} for {other}"));
+        // It names what was sent, what to send, and how.
+        for says in [format!("`{other}`"), format!("`{org}`"), "--tenant".into()] {
+            assert!(r.raw.contains(&says), "{path}: no {says} in {}", r.raw);
+        }
     }
     // Both spellings of the organization must be the credential's.
     let mut both = attempt(org, "a-both", cid);
@@ -396,6 +439,33 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
         "a tenant that is not a string",
     );
 
+    // A credential bound to environments writes attempts, evidence and
+    // verdicts only for them.
+    let gate = Some(GATE);
+    let mut no_env = attempt(org, "a-gate-none", cid);
+    no_env.as_object_mut().unwrap().remove("environment_id");
+    let mut elsewhere_evidence = evidence(org, cid, "a1");
+    elsewhere_evidence["artifact_digest"] = "sha256:gate-elsewhere".into();
+    let bound_refusals: [(&str, Value, &str); 4] = [
+        ("/v1/attempts", no_env, "an attempt for no environment"),
+        (
+            "/v1/attempts",
+            attempt(org, "a-gate-elsewhere", cid),
+            "an attempt for env",
+        ),
+        ("/v1/evidence", elsewhere_evidence, "evidence for env"),
+        (
+            "/v1/verdicts",
+            verdict(org, "env-gate-refused"),
+            "a verdict for env-gate-refused",
+        ),
+    ];
+    for (path, body, what) in &bound_refusals {
+        let r = api.post(path, gate, &format!("k-gate-{what}"), body).await;
+        refused(&r, 403, "forbidden", what);
+        assert!(r.raw.contains("`gate-env`"), "{what}: {}", r.raw);
+    }
+
     // Nothing refused was stored, in either organization.
     for tenant in [org, other] {
         let key = |version| ContractKey {
@@ -405,17 +475,25 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
             version,
         };
         assert!(store.get_contract(&key(2)).await.unwrap().is_none());
-        for id in ["a-refused", "a-both", "a-typed"] {
+        for id in [
+            "a-refused",
+            "a-both",
+            "a-typed",
+            "a-gate-none",
+            "a-gate-elsewhere",
+        ] {
             assert!(
                 store.get_attempt(tenant, id).await.unwrap().is_none(),
                 "{id}"
             );
         }
-        assert!(store
-            .get_verdict(&key(1), "sha256:art", "env-refused", EVALUATOR_VERSION)
-            .await
-            .unwrap()
-            .is_none());
+        for env in ["env-refused", "env-gate-refused"] {
+            assert!(store
+                .get_verdict(&key(1), "sha256:art", env, EVALUATOR_VERSION)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
     assert!(store
         .get_contract(&ContractKey {
@@ -436,31 +514,55 @@ async fn scenario(store: Arc<dyn Store>, org: &str, other: &str) {
     assert_eq!(store.query_evidence(&filter).await.unwrap().len(), 1);
     assert_eq!(store.outcomes_for_verdict(org, vid).await.unwrap().len(), 1);
 
+    // The bound credential writes for its own environment, and is not
+    // limited where a write binds no environment.
+    let mut here = attempt(org, "a-gate", cid);
+    here["environment_id"] = "gate-env".into();
+    let r = api.post("/v1/attempts", gate, "k-gate-ok", &here).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(principal(&r.body), ("oss-verdict", "gate"), "{}", r.raw);
+    let r = api
+        .post("/v1/verdicts", gate, "k-gate-v", &verdict(org, "gate-env"))
+        .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let r = api
+        .post("/v1/outcomes", gate, "k-gate-out", &outcome(org, vid))
+        .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+
     // The refused keys still work for the right caller.
     let (path, _, body) = &writes[1];
     let r = api.post(path, ci, "k-refused-attempt:write", body).await;
     assert_eq!(r.status, 202, "{}", r.raw);
 
-    // Idempotency-Keys are per caller: another credential's key neither
-    // replays its request nor blocks a different one.
+    // Idempotency-Keys are per credential: another credential's key, even
+    // one of the same caller, neither replays its request nor blocks a
+    // different one.
     let mine = attempt(org, "a-mine", cid);
     let r = api.post("/v1/attempts", ci, "k-shared", &mine).await;
     assert_eq!(r.status, 202, "{}", r.raw);
     let r = api.post("/v1/attempts", ci, "k-shared", &mine).await;
-    assert_eq!(r.status, 200, "the same caller replays: {}", r.raw);
-    let r = api.post("/v1/attempts", Some(CI2), "k-shared", &mine).await;
-    assert_ne!(r.status, 200, "replayed another caller's write: {}", r.raw);
+    assert_eq!(r.status, 200, "the same credential replays: {}", r.raw);
+    let rotated = Some(CI_ROTATED);
+    let r = api.post("/v1/attempts", rotated, "k-shared", &mine).await;
+    assert_ne!(
+        r.status, 200,
+        "replayed another credential's write: {}",
+        r.raw
+    );
     assert_ne!(r.body["replayed"], true, "{}", r.raw);
     let theirs = attempt(org, "a-theirs", cid);
-    let r = api
-        .post("/v1/attempts", Some(CI2), "k-shared", &theirs)
-        .await;
-    assert_eq!(r.status, 202, "blocked by another caller's key: {}", r.raw);
-    assert_eq!(principal(&r.body), ("oss-verdict", "ci2"), "{}", r.raw);
+    let r = api.post("/v1/attempts", rotated, "k-shared", &theirs).await;
+    assert_eq!(
+        r.status, 202,
+        "blocked by another credential's key: {}",
+        r.raw
+    );
+    assert_eq!(principal(&r.body), ("oss-verdict", "ci"), "{}", r.raw);
 
     // No token is in any reply.
     let seen = api.seen.lock().unwrap();
-    let mut tokens = vec![CI, CI2, READER, INTRUDER, UNKNOWN];
+    let mut tokens = vec![CI, CI_ROTATED, GATE, READER, INTRUDER, UNKNOWN];
     let onlies: Vec<String> = OPS.iter().map(|o| only(o)).collect();
     tokens.extend(onlies.iter().map(String::as_str));
     for t in tokens {
@@ -495,7 +597,7 @@ async fn postgres_refuses_and_records_the_caller() {
 }
 
 /// Without credentials the router is today's: no token needed, and the
-/// principal is recorded as given.
+/// principal is recorded as given, unless it poses as a credential's.
 #[tokio::test]
 async fn the_library_app_needs_no_token() {
     let app = Api {
@@ -512,4 +614,17 @@ async fn the_library_app_needs_no_token() {
         .await;
     assert_eq!(r.status, 202, "{}", r.raw);
     assert_eq!(principal(&r.body), ("forged-issuer", "forged-subject"));
+
+    let mut posing = attempt("acme", "a2", cid);
+    posing["principal_issuer"] = "oss-verdict".into();
+    let r = app.post("/v1/attempts", None, "k2", &posing).await;
+    refused(
+        &r,
+        400,
+        "bad_request",
+        "issuer oss-verdict without credentials",
+    );
+    assert!(r.raw.contains("`oss-verdict`"), "{}", r.raw);
+    let r = app.get("/v1/whoami", None).await;
+    refused(&r, 404, "not_found", "whoami without credentials");
 }

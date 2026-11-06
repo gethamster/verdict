@@ -7,7 +7,8 @@
 //! - `OSS_VERDICT_AUTH=none`: serve without authentication instead. One of the
 //!   two is required.
 //! - `DATABASE_URL`: where records live, `postgres://…` or `sqlite://PATH`.
-//! - `OSS_VERDICT_ADDR`: the address to listen on (default `0.0.0.0:8080`).
+//! - `OSS_VERDICT_ADDR`: the address to listen on (default `0.0.0.0:8080`, or
+//!   `127.0.0.1:8080` without authentication).
 //! - `OSS_VERDICT_MIGRATE=0`: do not apply migrations on start.
 //! - `OSS_VERDICT_CLICKHOUSE_URL`: read OTel traces from this ClickHouse HTTP
 //!   endpoint (for example `http://otel:otel@localhost:8123`). Needs Postgres.
@@ -44,6 +45,20 @@ async fn main() {
 
 const FORMS: &str = "postgres://… or sqlite://PATH";
 
+/// Where the credentials are described.
+const DOCS: &str =
+    "https://github.com/gethamster/oss-verdict/blob/main/docs/server.md#authentication";
+
+/// The address to listen on when `OSS_VERDICT_ADDR` is not set: every
+/// interface with authentication, this machine only without it.
+fn default_addr(authenticated: bool) -> &'static str {
+    if authenticated {
+        "0.0.0.0:8080"
+    } else {
+        "127.0.0.1:8080"
+    }
+}
+
 /// The credentials to require, or `None` to serve without authentication
 /// (only when `OSS_VERDICT_AUTH=none` says so).
 fn credentials_from_env() -> Result<Option<Credentials>, String> {
@@ -61,7 +76,8 @@ fn credentials_from_env() -> Result<Option<Credentials>, String> {
         (Some("none"), None) => {
             tracing::warn!(
                 "{none}: no authentication; anything that can reach this service can read and \
-                 write every record, and each write records the principal it gives"
+                 write every record, and each write records the principal it gives. It listens \
+                 on 127.0.0.1 unless OSS_VERDICT_ADDR says otherwise"
             );
             Ok(None)
         }
@@ -71,8 +87,8 @@ fn credentials_from_env() -> Result<Option<Credentials>, String> {
         )),
         (None, Some(raw)) => Credentials::parse(&raw).map(Some),
         (None, None) => Err(format!(
-            "set {} to the credentials that may use this service (a JSON array; see \
-             docs/server.md), or {none} to serve without authentication",
+            "set {} to the credentials that may use this service (a JSON array, on one \
+             line; see {DOCS}), or {none} to serve without authentication",
             auth::VAR
         )),
     }
@@ -155,7 +171,8 @@ async fn serve() -> Result<(), String> {
             traces::health(&health).stop(why);
         });
     }
-    let addr = std::env::var("OSS_VERDICT_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
+    let addr = std::env::var("OSS_VERDICT_ADDR")
+        .unwrap_or_else(|_| default_addr(credentials.is_some()).into());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {}", e.kind()))?;
@@ -356,5 +373,14 @@ fn log_report(r: &PollReport) {
                 "trace span not stored"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn without_authentication_it_listens_on_this_machine_only() {
+        assert_eq!(super::default_addr(false), "127.0.0.1:8080");
+        assert_eq!(super::default_addr(true), "0.0.0.0:8080");
     }
 }

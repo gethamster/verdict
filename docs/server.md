@@ -1,12 +1,12 @@
 # Running the service
 
-`oss-verdict-server` serves the same HTTP API the CLI uses, for a team or CI. Point the CLI at it with `--server URL` (or `$OSS_VERDICT_SERVER`), and give the CLI its token in `$OSS_VERDICT_TOKEN`.
+`oss-verdict-server` serves the same HTTP API the CLI uses, for a team or CI. Point the CLI at it with `--server URL` (or `$OSS_VERDICT_SERVER`), give it a token in `$OSS_VERDICT_TOKEN`, and name the token's organization with `--tenant` (or `$OSS_VERDICT_TENANT`).
 
 ```sh
 git clone https://github.com/gethamster/oss-verdict
 cd oss-verdict
 DATABASE_URL="sqlite://$HOME/oss-verdict-server.db" OSS_VERDICT_AUTH=none \
-  cargo run -p oss-verdict-server   # serves on :8080, without authentication
+  cargo run -p oss-verdict-server   # serves on 127.0.0.1:8080 only, without authentication
 curl localhost:8080/health
 ```
 
@@ -14,10 +14,10 @@ For anything but a try on your own machine, give it [credentials](#authenticatio
 
 | Variable | Meaning |
 |---|---|
-| `OSS_VERDICT_CREDENTIALS` | Who may do what: a JSON array of [credentials](#authentication). Every route but `/health` then needs a token |
+| `OSS_VERDICT_CREDENTIALS` | Who may do what: a JSON array of [credentials](#authentication), on one line. Every route but `/health` then needs a token |
 | `OSS_VERDICT_AUTH=none` | Serve without authentication instead. One of the two is required |
 | `DATABASE_URL` | The store: `sqlite://PATH` or `postgres://…` |
-| `OSS_VERDICT_ADDR` | The address to listen on. Default `0.0.0.0:8080`; set `127.0.0.1:8080` to keep it local |
+| `OSS_VERDICT_ADDR` | The address to listen on. Default `0.0.0.0:8080` with credentials, and `127.0.0.1:8080` (this machine only) with `OSS_VERDICT_AUTH=none` |
 | `OSS_VERDICT_MIGRATE=0` | Do not apply migrations on start (they are applied by default) |
 
 ### Traces
@@ -45,56 +45,71 @@ For a local Postgres, run `docker compose -f deploy/local/docker-compose.yml up 
 The service starts only when told how to authenticate:
 
 - `OSS_VERDICT_CREDENTIALS` set: every route but `/health` needs a token that one of the credentials holds.
-- `OSS_VERDICT_AUTH=none` set: no authentication. Anything that can reach the service can read and write every record, and each write records the principal it gives. The service logs a warning at start. Keep such a service on your own machine (`OSS_VERDICT_ADDR=127.0.0.1:8080`).
+- `OSS_VERDICT_AUTH=none` set: no authentication. Anything that can reach the service can read and write every record, and each write records the principal it gives, except that none may give the issuer `oss-verdict` (a 400), which only a credential records. It listens on `127.0.0.1:8080` unless `OSS_VERDICT_ADDR` says otherwise, and logs a warning at start.
 - Neither, both, or `OSS_VERDICT_AUTH` set to anything else (even to nothing): it does not start, and says how to set one.
 
 `OSS_VERDICT_CREDENTIALS` is a JSON array. Each credential gives one token to one caller in one organization:
 
 ```json
 [
-  {"caller_id": "ci", "tenant_id": "acme", "token_sha256": "<64 lowercase hex digits>",
-   "allowed_operations": ["read", "attempt:write", "evidence:write", "verdict:issue"]},
+  {"caller_id": "ci-gate", "tenant_id": "acme", "token_sha256": "<64 lowercase hex digits>",
+   "allowed_operations": ["read", "attempt:write", "evidence:write", "verdict:issue"],
+   "environments": ["ci-gate"]},
+  {"caller_id": "merge-gate", "tenant_id": "acme", "token_sha256": "<64 lowercase hex digits>",
+   "allowed_operations": ["read"]},
   {"caller_id": "maintainers", "tenant_id": "acme", "token_sha256": "<64 lowercase hex digits>",
    "allowed_operations": ["read", "contract:freeze", "outcome:write"]}
 ]
 ```
 
-- `caller_id`: who uses the token. Every write made with it records `principal_issuer` `oss-verdict` and `principal_subject` this id.
-- `tenant_id`: the one organization the token may name.
+In an env file (systemd's `EnvironmentFile`, `docker run --env-file`), write it on one line: a value there ends at the end of its line.
+
+- `caller_id`: who uses the token. Every write made with it records `principal_issuer` `oss-verdict` and `principal_subject` this id, which is what `oss-verdict show --issued-by` matches.
+- `tenant_id`: the one organization the token may name. It is what the token's clients pass as `--tenant` (or `$OSS_VERDICT_TENANT`).
 - `token_sha256`: the SHA-256 of the token, in lowercase hex. The service never holds the token itself.
-- `allowed_operations`: one or more of the operations below. A credential may list several, unlike credentials that allow one operation each, because one CI job needs several.
+- `allowed_operations`: one or more of the operations below.
+- `environments` (optional): the environment ids the token's attempts, evidence and verdicts may be for. Any other, or none, is a 403. Without it, the token may write for every environment, including a gate's: give every writing credential its own environments when a gate reads the service ([CI and merge gates](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
 | Operation | Allows |
 |---|---|
-| `read` | Every `GET` route but `/health` |
+| `read` | Every `GET` route but `/health`, `/v1/whoami` and the trace routes |
+| `traces:read` | Every `GET /v1/traces/...` route. Traces carry no organization, so this reads every organization's traces, whatever the credential's `tenant_id` |
 | `contract:freeze` | `POST /v1/contracts` |
 | `attempt:write` | `POST /v1/attempts` |
 | `evidence:write` | `POST /v1/evidence` |
 | `verdict:issue` | `POST /v1/verdicts` |
 | `outcome:write` | `POST /v1/outcomes` |
 
-`oss-verdict run` needs `read`, `attempt:write`, `evidence:write` and `verdict:issue`; `show` and `rate` need `read`; `freeze` needs `contract:freeze`; `outcome` needs `outcome:write`. Keep `contract:freeze` for the people or job that freeze contracts, never the job that judges a change ([CI and merge gates](ci-and-gates.md#where-the-token-lives)).
+`oss-verdict run` needs `read`, `attempt:write`, `evidence:write` and `verdict:issue`; `freeze` needs `read` and `contract:freeze`; `show` and `rate` need `read`; `traces` needs `traces:read`; `outcome` needs `outcome:write`. `run` and `freeze` first ask `GET /v1/whoami`, and stop with exit 3, before running any check and with nothing recorded, when the credential lacks one of those operations, is for another organization, or is bound to other environments.
+
+Withholding `contract:freeze` from a job does not make its verdicts trustworthy: a token with `evidence:write` and `verdict:issue` can post passing evidence for failing files through the API and issue an accept. A gate trusts one caller, bound to the gate's environment, and reads only that caller's verdicts ([CI and merge gates](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
 To make a token and its hash:
 
 ```sh
-token=$(openssl rand -hex 32)                        # keep it in a secret store
-printf %s "$token" | sha256sum | cut -d' ' -f1      # its token_sha256 (shasum -a 256 on macOS)
+token=$(printf 'ovt_%s\n' "$(openssl rand -base64 33 | tr '+/' '-_')")   # keep it in a secret store
+printf %s "$token" | sha256sum | cut -d' ' -f1                           # its token_sha256 (shasum -a 256 on macOS)
 ```
 
-The service does not start, and names the credential and the problem (never a token), when the value is not a JSON array or is an empty one; a credential is not an object, or lacks a field or has another; `caller_id` or `tenant_id` is empty, over 255 bytes, or holds a space or a control character; `token_sha256` is not 64 lowercase hex digits, or is the SHA-256 of the empty string; two credentials have the same `token_sha256`; or `allowed_operations` is empty or names an unknown operation.
+A token starts with `ovt_` and is 32 to 4096 bytes, with no whitespace around it. The service refuses any other (401), and the CLI refuses one before sending it.
+
+The service does not start, and names the credential and the problem (never a token), when the value is not a JSON array or is an empty one; a credential is not an object, lacks a field, or has one other than `environments`; `caller_id` or `tenant_id` is empty, over 255 bytes, or holds a space or a control character; `token_sha256` is not 64 lowercase hex digits (as a token pasted there is not), or is the SHA-256 of the empty string; two credentials have the same `token_sha256`; `allowed_operations` is empty or names an unknown operation; or `environments` is not a non-empty array of environment ids.
+
+To rotate a token, add a credential with the new token's hash and the same `caller_id`, restart the service, move the callers to the new token, then remove the old credential and restart again. The service reads its credentials only when it starts. An `Idempotency-Key` belongs to one credential, so a request retried across the switch is a new request.
 
 With credentials:
 
-- A request sends `Authorization: Bearer <token>`, once. A token is 32 to 4096 bytes, with no whitespace around it. The service compares its SHA-256 in constant time with every credential's.
-- No token, or one no credential holds: 401 `unauthorized`, with `WWW-Authenticate: Bearer`.
-- A token whose credential does not allow the route's operation, or a request that names another organization: 403 `forbidden`. The organization is read wherever a request names it: in the path (`{tenant}`), the query (`tenant=`) and the body (`tenant`, `tenant_id`). Each must be the credential's. A route that is for one organization and names none is a 400.
+- A request sends `Authorization: Bearer <token>`, once. The service compares the token's SHA-256 in constant time with every credential's.
+- No token, a malformed one, or one no credential holds: 401 `unauthorized`, with `WWW-Authenticate: Bearer` and a message saying which.
+- A token whose credential does not allow the route's operation, a request that names another organization, or a write for an environment the credential is not bound to: 403 `forbidden`, naming what is missing. The organization is read wherever a request names it: in the path (`{tenant}`), the query (`tenant=`) and the body (`tenant`, `tenant_id`). Each must be the credential's, and the refusal names both. A route that is for one organization and names none is a 400.
+- `GET /v1/whoami` answers any known token, with no operation needed: its `caller_id`, `tenant_id`, `allowed_operations` and `environments` (`null` for every environment). A service without credentials answers 404.
 - Nothing is stored or read for a refused request, and its `Idempotency-Key` stays free.
 - `/health` is open to all.
-- The trace routes need only `read`. Traces carry no organization, so any token with `read` sees every thread's summary and how reading is going.
-- Every write records the credential's principal (`oss-verdict` and the `caller_id`), whatever principal the body gives, or if it gives none. A contract records no principal.
-- An `Idempotency-Key` belongs to one credential: another caller's key neither replays nor blocks yours.
-- Tokens never appear in the service's logs, errors or replies. Refusals are logged as warnings, with the request id and, for a 403, the caller.
+- Every write records the credential's principal (`oss-verdict` and the `caller_id`), whatever principal the body gives, or if it gives none. A contract records no principal yet; the service logs each freeze, with its caller, at info.
+- An `Idempotency-Key` belongs to one credential: another credential's key, even one of the same caller, neither replays nor blocks yours.
+- One write needs no credential: a service that [reads traces](how-it-works.md#outcomes-and-the-boomerang-rate) records boomerang outcomes from trace corrections itself, as `oss-verdict-server`/`trace`. It is part of the service, not a request.
+- Records written before credentials were turned on, by a service with `OSS_VERDICT_AUTH=none`, or straight into its database (`--store postgres://…`), carry the principal their writer gave, unverified.
+- Tokens never appear in the service's logs, errors or replies. Refusals are logged as warnings, with the request id and, for a 403, the caller and any organization the request named.
 - The service speaks plain HTTP. Put it behind TLS whenever a token crosses a network you do not trust.
 
 ## The API
@@ -102,6 +117,7 @@ With credentials:
 | Method | Path | Does |
 |---|---|---|
 | `GET` | `/health` | Reports the store and its migration version |
+| `GET` | `/v1/whoami` | The credential the token belongs to ([authentication](#authentication)) |
 | `POST` | `/v1/contracts` | Freeze a contract with its obligations |
 | `GET` | `/v1/contracts/{tenant}/{project}/{thread}/{version}` | Read a frozen contract |
 | `POST` | `/v1/attempts` | Record an attempt. Its `thread_id` is matched to trace threads when [linking corrections](how-it-works.md#outcomes-and-the-boomerang-rate), unless it is the contract's own thread |
