@@ -456,7 +456,13 @@ async fn run(command: Command) -> Result<i32> {
                     let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
                     let name = format!("{} in {rev}", path.display());
                     let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
-                    (p, Some(artifact::at_tree(&at.dir, &tree)?))
+                    // Off the async runtime, so a stop signal is still heard.
+                    let (dir, rev) = (at.dir.clone(), rev.clone());
+                    let exported =
+                        tokio::task::spawn_blocking(move || artifact::at_commit(&dir, &tree, &rev))
+                            .await
+                            .map_err(|e| Error::Local(format!("exporting the commit: {e}")))??;
+                    (p, Some(exported))
                 }
             };
             let api = at.connect(&p).await?;

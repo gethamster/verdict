@@ -9,7 +9,7 @@ use axum::middleware::{from_fn, Next};
 use axum::response::Response;
 use common::*;
 use oss_verdict_cli::api::Api;
-use oss_verdict_cli::artifact::{Kind, Source};
+use oss_verdict_cli::artifact::Source;
 use oss_verdict_cli::flow::{self, Report};
 use oss_verdict_cli::intoto::{statement, MANIFEST_DIGEST_KEY, PREDICATE_TYPE, STATEMENT_TYPE};
 use serde_json::Value;
@@ -46,18 +46,18 @@ async fn in_toto_statement_has_the_v1_shape() {
     let subject = s["subject"].as_array().unwrap();
     assert_eq!(subject.len(), 1);
     assert_eq!(subject[0]["name"], "p");
-    assert_eq!(keys(&subject[0]["digest"]), set(&["gitTree"]));
-    let tree = subject[0]["digest"]["gitTree"].as_str().unwrap();
-    assert!(
-        tree.len() == 40
-            && tree
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    );
+    assert_eq!(keys(&subject[0]["digest"]), set(&[MANIFEST_DIGEST_KEY]));
+    let hex = |v: &Value, len: usize| {
+        let s = v.as_str().unwrap();
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    assert!(hex(&subject[0]["digest"][MANIFEST_DIGEST_KEY], 64));
+    // In a work tree, the commit checked out, as information only.
     assert_eq!(
         keys(&s["predicate"]),
-        set(&["verdict", "contract", "evidence"])
+        set(&["verdict", "contract", "evidence", "commit"])
     );
+    assert_eq!(s["predicate"]["commit"], git(&dir, &["rev-parse", "HEAD"]));
 }
 
 /// The real service, with an extra field added to every GET reply object, so
@@ -129,83 +129,56 @@ async fn in_toto_predicate_is_the_records() {
     );
 }
 
-/// The `sh` block under "Recompute the subject".
+/// The `python` block under "Recompute the subject".
 fn recipe() -> String {
     let after = DOC.split("### Recompute the subject").nth(1).unwrap();
-    let block = after.split("```sh\n").nth(1).unwrap();
+    let block = after.split("```python\n").nth(1).unwrap();
     block.split("```").next().unwrap().to_owned()
 }
 
-fn tree_of(r: &Report) -> String {
-    match r.artifact.kind() {
-        Kind::GitTree { tree, .. } => tree.clone(),
-        k => panic!("{k:?}"),
-    }
-}
-
-#[tokio::test]
-async fn documented_recipe_reproduces_the_subject() {
-    let dir = temp("recipe");
-    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-    std::fs::write(dir.join("b.txt"), "b\n").unwrap();
-    std::fs::write(dir.join("secret.log"), "tracked\n").unwrap();
-    git_repo(&dir);
-    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
-    git(&dir, &["add", ".gitignore"]);
-    git(&dir, &["commit", "-q", "-m", "ignore logs"]);
-    // A dirty tree: a tracked-but-ignored edit, edits hidden by both index
-    // flags, an untracked file and an ignored one.
-    std::fs::write(dir.join("secret.log"), "edited\n").unwrap();
-    git(&dir, &["update-index", "--assume-unchanged", "a.txt"]);
-    std::fs::write(dir.join("a.txt"), "hidden edit\n").unwrap();
-    git(&dir, &["update-index", "--skip-worktree", "b.txt"]);
-    std::fs::write(dir.join("b.txt"), "hidden edit\n").unwrap();
-    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
-    std::fs::write(dir.join("build.log"), "noise\n").unwrap();
-
-    // The recipe runs under the same git config as the CLI, and leaves the
-    // shell and the real index as they were.
-    let run_recipe = |dir: &Path| {
-        let index = index_bytes(dir);
-        let script = format!(
-            "{}\necho \"after: ${{GIT_INDEX_FILE:-unset}} $#\"",
-            recipe()
-        );
-        let out = std::process::Command::new(common::sh())
-            .arg("-c")
-            .arg(script)
+/// The recipe's output, run in `dir` by whichever Python is on PATH.
+fn run_recipe(dir: &Path) -> String {
+    let script = recipe();
+    for python in ["python3", "python"] {
+        let Ok(out) = std::process::Command::new(python)
+            .args(["-I", "-c", &script])
             .current_dir(dir)
-            .env_remove("GIT_INDEX_FILE")
             .output()
-            .unwrap();
+        else {
+            continue;
+        };
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(index_bytes(dir), index, "the recipe changed the real index");
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let mut lines = stdout.lines().rev();
-        assert_eq!(
-            lines.next(),
-            Some("after: unset 0"),
-            "the recipe leaked into the shell"
-        );
-        lines.next().unwrap().trim().to_owned()
-    };
-    let api = Api::memory();
-    let dirty = judged(&api, &dir, "true", Source::Auto).await;
-    let s = statement(&dirty);
-    assert_eq!(s["subject"][0]["digest"]["gitTree"], run_recipe(&dir));
-    assert_ne!(tree_of(&dirty), git(&dir, &["rev-parse", "HEAD^{tree}"]));
+        return String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    }
+    panic!("no Python to run the recipe");
+}
 
-    // Clean: the subject is HEAD's tree, the same on any machine.
-    git(&dir, &["update-index", "--no-assume-unchanged", "a.txt"]);
-    git(&dir, &["update-index", "--no-skip-worktree", "b.txt"]);
-    git(&dir, &["add", "--all"]);
-    git(&dir, &["commit", "-q", "-m", "everything"]);
-    let clean = judged(&api, &dir, "true", Source::Auto).await;
-    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
-    assert_eq!(tree_of(&clean), head);
-    assert_eq!(run_recipe(&dir), head);
+#[tokio::test]
+async fn documented_recipe_reproduces_the_subject() {
+    // A clean checkout with a nested folder, an empty one, an executable
+    // and (where there are links) a link: the recipe needs no git.
+    let dir = temp("recipe");
+    std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("sub/deeper/b.txt"), "b\n").unwrap();
+    std::fs::write(dir.join("caf\u{e9}.txt"), "c\n").unwrap();
+    std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+    }
+    git_repo(&dir);
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    let s = statement(&judged(&Api::memory(), &dir, "true", Source::Auto).await);
+    assert_eq!(
+        s["subject"][0]["digest"][MANIFEST_DIGEST_KEY],
+        run_recipe(&dir)
+    );
 }

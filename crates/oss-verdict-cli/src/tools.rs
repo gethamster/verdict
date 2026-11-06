@@ -226,7 +226,7 @@ pub(crate) fn repository_top(dir: &Path) -> Option<PathBuf> {
 
 /// Whether `dotgit` is a repository's `.git`: a git directory, or a file
 /// naming one (`gitdir: …`, as a submodule or linked worktree has).
-fn is_repository(dotgit: &Path) -> bool {
+pub(crate) fn is_repository(dotgit: &Path) -> bool {
     let is_git_dir = |d: &Path| {
         let shared = d.join("commondir").is_file();
         d.join("HEAD").is_file()

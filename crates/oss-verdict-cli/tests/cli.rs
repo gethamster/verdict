@@ -230,9 +230,7 @@ async fn the_judged_files_cannot_supply_git() {
         .env("PATH", path);
     let r = ran(c).await;
     assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    let statement: Value = serde_json::from_str(&r.stdout).unwrap();
-    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
-    assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
+    assert_eq!(subject(&r), judged(&dir));
 }
 
 /// `<folder>/<name>` in `dir`: a program that exits 0 (on Windows, a script
@@ -349,66 +347,6 @@ async fn judge_with_global(dir: &Path, global: &Path, path: Option<std::ffi::OsS
 }
 
 #[tokio::test]
-async fn a_repositorys_own_filter_is_refused() {
-    // A filter driver in the repository's own config, or a nested one's,
-    // directly or through an include, would let the files hash as its program
-    // says: refused, naming it. So is the Git LFS filter set to anything but
-    // git-lfs itself.
-    for (how, key) in [
-        ("config", "filter.own.clean"),
-        ("process", "filter.own.process"),
-        // Run when git's checkout of a file is compared with its bytes.
-        ("smudge", "filter.own.smudge"),
-        ("include", "filter.own.clean"),
-        ("nested", "filter.own.clean"),
-        ("lfs", "filter.lfs.clean"),
-    ] {
-        let (dir, global) = filtered_project(&format!("own-filter-{how}"), "own");
-        std::fs::write(&global, "").unwrap();
-        match how {
-            "include" => {
-                let included = dir.join(".git").join("more-config");
-                std::fs::write(&included, "[filter \"own\"]\n\tclean = cat\n").unwrap();
-                git(
-                    &dir,
-                    &["config", "include.path", included.to_str().unwrap()],
-                );
-            }
-            "nested" => {
-                let nested = dir.join("vendor");
-                std::fs::create_dir_all(&nested).unwrap();
-                std::fs::write(nested.join("a.txt"), "a\n").unwrap();
-                git_repo(&nested);
-                git(&nested, &["config", key, "cat"]);
-                git(&dir, &["add", "--all"]);
-                git(&dir, &["commit", "-q", "-m", "vendor"]);
-            }
-            _ => {
-                git(&dir, &["config", key, "cat"]);
-            }
-        }
-        let r = judge_with_global(&dir, &global, None).await;
-        assert_eq!(r.code, 3, "{how}: {}{}", r.stdout, r.stderr);
-        assert!(r.stderr.contains(key), "{how}: {}", r.stderr);
-    }
-    // One in the user's global config is the user's choice, and so is the
-    // Git LFS filter `git lfs install --local` writes: used.
-    let (dir, global) = filtered_project("global-filter", "mine");
-    std::fs::write(&global, "[filter \"mine\"]\n\tclean = cat\n").unwrap();
-    let r = judge_with_global(&dir, &global, None).await;
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    let (dir, global) = filtered_project("local-lfs", "lfs");
-    std::fs::write(&global, "").unwrap();
-    git(&dir, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
-    git(
-        &dir,
-        &["config", "filter.lfs.process", "git-lfs filter-process"],
-    );
-    let r = judge_with_global(&dir, &global, None).await;
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-}
-
-#[tokio::test]
 async fn the_judged_files_cannot_supply_a_global_filters_program() {
     // The user's global filter is fine, but its program planted in the
     // project, ahead on PATH, must never be the one git runs. Here no other
@@ -434,7 +372,8 @@ async fn the_judged_files_cannot_supply_a_global_filters_program() {
     std::fs::write(dir.join("answer.txt"), "no\n").unwrap();
     let r = judge_with_global(&dir, &global, Some(path)).await;
     assert!(!mark.exists(), "the planted filter ran: {}", r.stderr);
-    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    // The check reads "no": a reject, of the bytes on disk.
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
 }
 
 /// `text` as an executable script at `path`.
@@ -637,80 +576,36 @@ async fn no_store_is_made_when_the_files_cannot_be_read() {
 }
 
 #[tokio::test]
-async fn crlf_checkouts_hash_as_their_commit_and_say_so() {
-    // The user's core.autocrlf=true (Git for Windows' default): a CRLF file
-    // whose commit holds LF hashes as the commit, and the verdict names the
-    // file whose line endings were converted.
-    let (dir, global) = filtered_project("crlf", "none");
+async fn a_crlf_checkout_is_found_by_its_commit() {
+    // The user's core.autocrlf=true (Git for Windows' default): a CRLF
+    // checkout of a commit that holds LF is judged as it is, and a gate on
+    // this machine finds that verdict by the commit (`show --commit`).
+    let (src, global) = filtered_project("crlf", "none");
     std::fs::write(&global, "[core]\n\tautocrlf = true\n").unwrap();
-    std::fs::write(dir.join("answer.txt"), "yes\r\n").unwrap();
-    let mut c = bin();
-    c.args(["run", "--store", "memory", "--quiet", "--format", "in-toto"])
-        .arg(&*dir)
-        .env("GIT_CONFIG_GLOBAL", &global);
-    let r = ran(c).await;
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    let statement: Value = serde_json::from_str(&r.stdout).unwrap();
-    let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
-    assert_eq!(statement["subject"][0]["digest"]["gitTree"], head);
-    let limits = statement["predicate"]["verdict"]["limitations"].to_string();
-    assert!(
-        limits.contains("line endings") && limits.contains("answer.txt"),
-        "{limits}"
+    let parent = temp("crlf-clone");
+    git(
+        &parent,
+        &[
+            "-c",
+            "core.autocrlf=true",
+            "clone",
+            "-q",
+            src.to_str().unwrap(),
+            "co",
+        ],
     );
-}
-
-#[tokio::test]
-async fn content_git_did_not_hash_from_the_bytes_is_refused() {
-    // The user's own filter (here one that turns "yes" into "nes", with no
-    // way back) makes git hash something other than the bytes on disk,
-    // which the checks read. Only the content check sees it: refused, naming
-    // the file and its filter, with or without line endings converted too.
-    for (tag, config, bytes) in [
-        ("filter", "[filter \"mine\"]\n\tclean = tr y n\n", "yes\n"),
-        (
-            "crlf",
-            "[core]\n\tautocrlf = true\n[filter \"mine\"]\n\tclean = tr y n\n",
-            "yes\r\n",
-        ),
+    let dir = parent.join("co");
+    assert_eq!(std::fs::read(dir.join("answer.txt")).unwrap(), b"yes\r\n");
+    let store = format!("sqlite://{}", sh_path(&temp("crlf-store").join("s.db")));
+    for args in [
+        &["freeze", "--store", &store][..],
+        &["run", "--store", &store, "--quiet"],
+        &["show", "--store", &store, "--commit", "HEAD"],
     ] {
-        let (dir, global) = filtered_project(&format!("content-{tag}"), "mine");
-        std::fs::write(&global, config).unwrap();
-        std::fs::write(dir.join("answer.txt"), bytes).unwrap();
-        let r = judge_with_global(&dir, &global, None).await;
-        assert_eq!(r.code, 3, "{tag}: {}{}", r.stdout, r.stderr);
-        assert!(
-            r.stderr.contains("answer.txt (its filter mine changes it"),
-            "{tag}: {}",
-            r.stderr
-        );
-    }
-    // Git LFS stores a pointer to the content: one made from the bytes on
-    // disk is accepted, any other refused. (A filter in the user's config
-    // stands in for git-lfs here, writing a prepared pointer.)
-    use sha2::Digest as _;
-    let pointer = |content: &[u8]| {
-        format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
-            hex::encode(sha2::Sha256::digest(content)),
-            content.len()
-        )
-    };
-    let kept = temp("lfs-pointer");
-    let prepared = kept.join("pointer");
-    for (of, code) in [("yes\n", 0), ("no\n", 3)] {
-        let (dir, global) = filtered_project(&format!("content-lfs-{}", of.trim()), "lfs");
-        std::fs::write(&prepared, pointer(of.as_bytes())).unwrap();
-        std::fs::write(
-            &global,
-            format!(
-                "[filter \"lfs\"]\n\tclean = cat >/dev/null && cat '{}'\n",
-                sh_path(&prepared)
-            ),
-        )
-        .unwrap();
-        let r = judge_with_global(&dir, &global, None).await;
-        assert_eq!(r.code, code, "pointer of {of:?}: {}{}", r.stdout, r.stderr);
+        let mut c = bin();
+        c.args(args).arg(&*dir).env("GIT_CONFIG_GLOBAL", &global);
+        let r = ran(c).await;
+        assert_eq!(r.code, 0, "{args:?}: {}{}", r.stdout, r.stderr);
     }
 }
 
@@ -737,17 +632,14 @@ async fn reading_the_files_fails_with_what_and_when() {
     one_line_fix(&r, 3, &["needs git 2.31 or later", "2.20.1"], "old git");
     // A refusal before the checks, and a failure after them, both say that
     // nothing was recorded; the second says when it came.
-    let dir = project_dir("refusal", "true");
-    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
-    git_repo(&dir);
-    git(&dir, &["config", "filter.own.clean", "cat"]);
+    let outer = temp("refusal");
+    std::fs::write(outer.join(".gitignore"), "proj/\n").unwrap();
+    git_repo(&outer);
+    let dir = outer.join("proj");
+    std::fs::create_dir_all(dir.join(FILE).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
-    one_line_fix(
-        &r,
-        3,
-        &["filter.own.clean", "Nothing was recorded."],
-        "before",
-    );
+    one_line_fix(&r, 3, &["is ignored", "Nothing was recorded."], "before");
     let dir = project_dir("unreadable", "chmod 000 answer.txt");
     std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
     git_repo(&dir);
@@ -755,31 +647,9 @@ async fn reading_the_files_fails_with_what_and_when() {
     one_line_fix(
         &r,
         3,
-        &[
-            "after the checks, reading the files again",
-            "answer.txt",
-            "Nothing was recorded.",
-        ],
+        &["answer.txt (changed)", "Nothing was recorded."],
         "after",
     );
-}
-
-#[tokio::test]
-async fn a_temporary_folder_among_the_files_is_not_used() {
-    // With TMPDIR inside the judged files, the digest's private index goes
-    // in the repository's .git, not among the files.
-    let dir = project_dir("tmp-inside", "true");
-    git_repo(&dir);
-    std::fs::create_dir_all(dir.join("tmp")).unwrap();
-    let mut c = bin();
-    c.args(["run", "--quiet", "--store", "memory", "--format", "in-toto"])
-        .arg(&*dir)
-        .env("TMPDIR", dir.join("tmp"))
-        .env("TMP", dir.join("tmp"))
-        .env("TEMP", dir.join("tmp"));
-    let r = ran(c).await;
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    assert_eq!(subject_tree(&r), git(&dir, &["rev-parse", "HEAD^{tree}"]));
 }
 
 #[tokio::test]
@@ -803,14 +673,20 @@ async fn a_repository_above_the_projects_own_is_not_part_of_it() {
     assert!(!r.stdout.contains(".local/bin"), "{}", r.stdout);
 }
 
-/// The git tree an in-toto statement names.
-fn subject_tree(r: &Ran) -> String {
+/// The digest an in-toto statement names as its subject.
+fn subject(r: &Ran) -> String {
     let statement: Value =
         serde_json::from_str(&r.stdout).unwrap_or_else(|e| panic!("{e}: {}{}", r.stdout, r.stderr));
-    statement["subject"][0]["digest"]["gitTree"]
+    statement["subject"][0]["digest"]["ossVerdictManifestSha256"]
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+/// The digest of the files at `dir` as they are now, as a subject names it.
+fn judged(dir: &Path) -> String {
+    let a = oss_verdict_cli::artifact::digest(dir, oss_verdict_cli::artifact::Source::Auto);
+    a.unwrap().digest().trim_start_matches("sha256:").to_owned()
 }
 
 #[tokio::test]
@@ -839,14 +715,14 @@ async fn the_verdict_binds_the_files_as_they_were_before_the_checks() {
         );
         std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
         git_repo(&dir);
-        let head = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+        let before = judged(&dir);
         let r = cli(
             &["run", "--quiet", "--store", "memory", "--format", "in-toto"],
             Some(&dir),
         )
         .await;
         assert_eq!(r.code, 0, "{tag}: {}{}", r.stdout, r.stderr);
-        assert_eq!(subject_tree(&r), head, "{tag}");
+        assert_eq!(subject(&r), before, "{tag}");
     }
     // A changed file is named, whatever the check tells git about it.
     let dir = project_dir(
@@ -899,8 +775,9 @@ async fn what_the_checks_create_counts_unless_git_ignores_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stopped_digest_leaves_nothing_behind() {
-    // Stopped by SIGINT while git hashes the files (in a slow filter of the
-    // user's): git and its filter are killed, and the private index is gone.
+    // Stopped by SIGINT while `show --commit` exports a commit (in a slow
+    // smudge filter of the user's): git and its filter are killed, and the
+    // private export is gone.
     let (dir, global) = filtered_project("stop-digest", "slow");
     let tools = temp("stop-digest-tools");
     let marks = temp("stop-digest-marks");
@@ -912,11 +789,10 @@ async fn a_stopped_digest_leaves_nothing_behind() {
             sh_path(&pidfile)
         ),
     );
-    std::fs::write(&global, "[filter \"slow\"]\n\tclean = ov-slow-filter\n").unwrap();
-    std::fs::write(dir.join("answer.txt"), "edited\n").unwrap();
+    std::fs::write(&global, "[filter \"slow\"]\n\tsmudge = ov-slow-filter\n").unwrap();
     let tmp = temp("stop-digest-tmp");
     let mut c = bin();
-    c.args(["run", "--store", "memory", "--quiet"])
+    c.args(["show", "--store", "memory", "--commit", "HEAD"])
         .arg(&*dir)
         .env("GIT_CONFIG_GLOBAL", &global)
         .env("TMPDIR", &*tmp)
@@ -948,7 +824,7 @@ async fn a_stopped_digest_leaves_nothing_behind() {
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("oss-verdict-index-"))
+        .filter(|n| n.starts_with("oss-verdict-export-"))
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }
@@ -2005,6 +1881,12 @@ async fn files_the_checks_change_are_named_with_the_fix() {
             "deletes",
             "rm kept.txt",
             &["kept.txt (deleted)", "Keep check output out"][..],
+        ),
+        (
+            // An empty folder is part of the files too.
+            "creates-folder",
+            "mkdir made",
+            &["made/ (created)", "Commit the new files"][..],
         ),
     ] {
         let dir = project_dir(tag, run);

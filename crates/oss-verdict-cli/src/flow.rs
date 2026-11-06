@@ -420,7 +420,7 @@ pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<O
 }
 
 /// The verdict for `artifact` in `env`, if there is one: for example the
-/// files of a commit, from [`artifact::at_tree`].
+/// files of a commit, from [`artifact::at_commit`].
 pub async fn show_artifact(
     api: &Api,
     p: &Project,
