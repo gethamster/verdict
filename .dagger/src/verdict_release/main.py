@@ -289,6 +289,9 @@ class VerdictRelease:
     def build(
         self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]
     ) -> dagger.Directory:
+        """Build the release archive for linux/amd64 or windows/amd64."""
+        if platform == "windows/amd64":
+            return self._build_windows(source)
         if platform != "linux/amd64":
             raise ValueError(f"Unsupported release platform: {platform}")
 
@@ -305,5 +308,25 @@ install -m 644 LICENSE /package/LICENSE
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /package -cf /tmp/verdict.tar oss-verdict LICENSE
 gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
 """])
+            .directory("/out")
+        )
+
+    def _build_windows(self, source: dagger.Directory) -> dagger.Directory:
+        """verdict-windows-amd64.zip: oss-verdict.exe and LICENSE, cross-built with mingw-w64.
+
+        Built in a linux/amd64 container like the Linux release, whatever the host.
+        """
+        return (
+            dag.container(platform=dagger.Platform("linux/amd64"))
+            .from_("rust:1.85.1-bookworm")
+            .with_exec(["sh", "-ec", f"apt-get update -qq && apt-get install -y -qq --no-install-recommends {MINGW}"])
+            .with_exec(["rustup", "target", "add", WINDOWS_TARGET])
+            .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
+            .with_workdir("/src")
+            .with_exec(["cargo", "build", "--locked", "--release", "-p", "oss-verdict-cli", "--target", WINDOWS_TARGET])
+            .with_exec([
+                "python3", "scripts/package-release.py",
+                "--target", WINDOWS_TARGET, "--output", "/out/verdict-windows-amd64.zip",
+            ])
             .directory("/out")
         )
