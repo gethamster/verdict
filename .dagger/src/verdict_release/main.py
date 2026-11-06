@@ -1,11 +1,290 @@
+"""Checks and release builds for oss-verdict.
+
+`dagger call check` runs every check in containers, so it gives the same
+answer on a laptop and in any CI. Each check is also a function of its own
+(`dagger call fmt`, `dagger call test-postgres`, ...).
+"""
+
+import asyncio
+import re
+import tomllib
 from typing import Annotated
 
 import dagger
-from dagger import DefaultPath, dag, function, object_type
+from dagger import DefaultPath, Doc, Ignore, dag, function, object_type
+
+# What no check reads: git metadata, build output and this module.
+Source = Annotated[
+    dagger.Directory,
+    DefaultPath("/"),
+    Ignore([".git", "target", "dist-native", ".dagger", ".local"]),
+    Doc("The oss-verdict checkout (default: this repository)"),
+]
+
+USER = "verdict"
+WINDOWS_TARGET = "x86_64-pc-windows-gnu"
+MINGW = "gcc-mingw-w64-x86-64"
+
+# The images deploy/local/docker-compose.yml runs.
+POSTGRES_IMAGE = "postgres:17"
+CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:25.8.33.6"
+COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.164.0"
+
+
+class CheckFailed(Exception):
+    pass
+
+
+def _synced(command: list[str]) -> list[str]:
+    """Run `command` in /build/src, after bringing that copy up to date with the checkout.
+
+    Cargo rebuilds a crate when its sources are newer than its last build. A
+    checkout served from Dagger's cache can carry older file times than a build
+    kept in the volume, and cargo would then reuse a stale build. rsync
+    --checksum, without copying times, rewrites only the files whose contents
+    changed, so cargo rebuilds exactly what changed, as in a local checkout.
+    """
+    sync = 'mkdir -p /build/src && rsync -rlpc --delete /checkout/ /build/src/ && cd /build/src && exec "$@"'
+    return ["sh", "-ec", sync, "synced", *command]
+
+
+def _shown(command: list[str]) -> str:
+    """A command as written above, without the `_synced` wrapper."""
+    if command[:2] == ["sh", "-ec"] and command[3:4] == ["synced"]:
+        command = command[4:]
+    return " ".join(command)
+
+
+def _tail(text: str, lines: int = 60) -> str:
+    return "\n".join(text.rstrip().splitlines()[-lines:])
+
+
+def _explain(err: dagger.ExecError) -> str:
+    """The failing command and what it said: cargo's failed tests, else the end of its output."""
+    failed, keep = [], False
+    for line in err.stdout.splitlines():
+        keep = keep or line == "failures:"
+        if keep:
+            failed.append(line)
+        if line.startswith("test result: FAILED"):
+            keep = False
+    said = "\n".join(failed) or "\n".join(t for t in (_tail(err.stdout, 30), _tail(err.stderr, 30)) if t)
+    return f"{_shown(err.command)} exited {err.exit_code}\n{said}"
+
+
+def _test_totals(stdout: str) -> tuple[int, int, int]:
+    """Sum passed, ignored and filtered-out tests over cargo's `test result:` lines."""
+    passed = ignored = filtered = 0
+    for m in re.finditer(
+        r"test result: ok\. (\d+) passed; \d+ failed; (\d+) ignored; \d+ measured; (\d+) filtered out",
+        stdout,
+    ):
+        passed += int(m[1])
+        ignored += int(m[2])
+        filtered += int(m[3])
+    return passed, ignored, filtered
 
 
 @object_type
 class VerdictRelease:
+    async def _rust(
+        self,
+        source: dagger.Directory,
+        build: str | None = None,
+        windows: bool = False,
+    ) -> dagger.Container:
+        """A container with the toolchain rust-toolchain.toml pins and the checkout at /src.
+
+        Everything runs as an ordinary user, as it would in CI: some tests
+        expect a write to fail where root could write. The cargo home lives in
+        a cache volume. With `build`, the checkout is at /checkout instead, and
+        cargo runs through `_synced` in the build volume of that name, which
+        holds a copy of the checkout and the target directory, so a rerun builds
+        only what changed. A build volume is locked to one cargo at a time:
+        cargo's own lock does not cover a test run, and another build could
+        relink a test binary while it runs.
+        """
+        pin = tomllib.loads(await source.file("rust-toolchain.toml").contents())["toolchain"]
+        channel = pin["channel"]
+        ctr = dag.container().from_(f"rust:{channel}-bookworm")
+        if components := pin.get("components"):
+            ctr = ctr.with_exec(["rustup", "component", "add", *components])
+        if packages := (["rsync"] if build else []) + ([MINGW] if windows else []):
+            ctr = ctr.with_exec(
+                ["sh", "-ec", "apt-get update -qq && apt-get install -y -qq --no-install-recommends " + " ".join(packages)]
+            )
+        if windows:
+            ctr = ctr.with_exec(["rustup", "target", "add", WINDOWS_TARGET])
+        ctr = (
+            ctr.with_exec(["useradd", "--create-home", "--uid", "1000", USER])
+            .with_mounted_cache("/cargo", dag.cache_volume("oss-verdict-cargo-home"), owner=USER)
+            .with_env_variable("CARGO_HOME", "/cargo")
+        )
+        if not build:
+            return ctr.with_directory("/src", source, owner=USER).with_workdir("/src").with_user(USER)
+        return (
+            ctr.with_mounted_cache(
+                "/build",
+                dag.cache_volume(f"oss-verdict-build-{build}-{channel}"),
+                sharing=dagger.CacheSharingMode.LOCKED,
+                owner=USER,
+            )
+            .with_env_variable("CARGO_TARGET_DIR", "/build/target")
+            .with_directory("/checkout", source, owner=USER)
+            .with_workdir("/checkout")
+            .with_user(USER)
+        )
+
+    @function
+    async def fmt(self, source: Source) -> str:
+        """Check formatting: cargo fmt --check."""
+        ctr = await self._rust(source)
+        await ctr.with_exec(["cargo", "fmt", "--all", "--check"]).sync()
+        return "fmt: ok, every crate is formatted"
+
+    @function
+    async def clippy(self, source: Source) -> str:
+        """Lint every target with clippy; any warning fails."""
+        ctr = await self._rust(source, "clippy")
+        await ctr.with_exec(
+            _synced(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])
+        ).sync()
+        return "clippy: ok, no warnings in any target"
+
+    @function
+    async def test(self, source: Source) -> str:
+        """Run the workspace tests. Postgres and ClickHouse tests are left to their own checks."""
+        ctr = await self._rust(source, "test")
+        out = await ctr.with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--no-fail-fast"])).stdout()
+        passed, ignored, _ = _test_totals(out)
+        return f"test: ok, {passed} passed, {ignored} ignored"
+
+    @function
+    async def test_postgres(self, source: Source) -> str:
+        """Run the Postgres-backed tests (the ignored ones) against Postgres 17."""
+        postgres = (
+            dag.container()
+            .from_(POSTGRES_IMAGE)
+            .with_env_variable("POSTGRES_USER", "postgres")
+            .with_env_variable("POSTGRES_PASSWORD", "postgres")
+            .with_env_variable("POSTGRES_DB", "oss_verdict")
+            .with_exposed_port(5432)
+            .as_service(use_entrypoint=True)
+        )
+        args = ["--ignored", "--skip", "fixture_round_trip_through_collector"]
+        ctr = await self._rust(source, "test")
+        out = await (
+            ctr.with_service_binding("postgres", postgres)
+            .with_env_variable("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/oss_verdict")
+            .with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--no-fail-fast", "--", *args]))
+            .stdout()
+        )
+        passed, _, _ = _test_totals(out)
+        if passed == 0:
+            raise CheckFailed("test-postgres: no Postgres-backed test ran\n" + _tail(out))
+        return f"test-postgres: ok, {passed} passed against {POSTGRES_IMAGE}"
+
+    @function
+    async def test_clickhouse(self, source: Source) -> str:
+        """Round-trip fixture spans through the OTel Collector into ClickHouse and read them back.
+
+        REQUIRE_CLICKHOUSE=1 turns a skip into a failure, and so does a test
+        that is ignored or a run with no tests.
+        """
+        clickhouse = (
+            dag.container()
+            .from_(CLICKHOUSE_IMAGE)
+            .with_env_variable("CLICKHOUSE_DB", "otel")
+            .with_env_variable("CLICKHOUSE_USER", "otel")
+            .with_env_variable("CLICKHOUSE_PASSWORD", "otel")
+            .with_env_variable("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
+            .with_exposed_port(8123)
+            .with_exposed_port(9000)
+            .as_service(use_entrypoint=True)
+        )
+        collector = (
+            dag.container()
+            .from_(COLLECTOR_IMAGE)
+            .with_file("/etc/otelcol/config.yaml", source.file("deploy/local/otel-collector.yaml"))
+            .with_service_binding("clickhouse", clickhouse)
+            .with_exposed_port(4318)
+            .as_service(args=["--config=/etc/otelcol/config.yaml"], use_entrypoint=True)
+        )
+        test = ["cargo", "test", "--locked", "-p", "oss-verdict-store", "--test", "roundtrip_clickhouse"]
+        ctr = await self._rust(source, "test")
+        out = await (
+            ctr.with_service_binding("clickhouse", clickhouse)
+            .with_service_binding("otel-collector", collector)
+            .with_env_variable("OTLP_HTTP_ENDPOINT", "http://otel-collector:4318")
+            .with_env_variable("CLICKHOUSE_URL", "http://otel:otel@clickhouse:8123")
+            .with_env_variable("REQUIRE_CLICKHOUSE", "1")
+            .with_exec(_synced([
+                "sh", "-ec",
+                # The Collector takes spans once its ClickHouse exporter is up.
+                'for i in $(seq 60); do '
+                'curl -sf -o /dev/null -X POST -H "content-type: application/json" '
+                "-d '{\"resourceSpans\":[]}' \"$OTLP_HTTP_ENDPOINT/v1/traces\" && exec \"$@\"; "
+                'sleep 1; done; echo "the OTel Collector never took spans" >&2; exit 1',
+                "wait-for-collector", *test,
+            ]))
+            .stdout()
+        )
+        passed, ignored, filtered = _test_totals(out)
+        if passed == 0 or ignored or filtered:
+            raise CheckFailed(
+                f"test-clickhouse: {passed} passed, {ignored} ignored, {filtered} filtered out; "
+                "every round-trip test must run\n" + _tail(out)
+            )
+        return f"test-clickhouse: ok, {passed} round-trip tests passed against {CLICKHOUSE_IMAGE} and {COLLECTOR_IMAGE}"
+
+    @function
+    async def contract(self, source: Source) -> str:
+        """Check that contract/ matches contract/MANIFEST.sha256."""
+        ctr = await self._rust(source)
+        return (await ctr.with_exec(["scripts/verify-contract.sh"]).stdout()).strip()
+
+    @function
+    async def windows(self, source: Source) -> str:
+        """Cross-compile every target for Windows (x86_64-pc-windows-gnu, mingw-w64) and lint it.
+
+        Windows-only code is compiled and linted, but tests cannot run here:
+        the container has no Windows to run them on.
+        """
+        ctr = await self._rust(source, "windows", windows=True)
+        target = ["--locked", "--workspace", "--all-targets", "--target", WINDOWS_TARGET]
+        await (
+            ctr.with_exec(_synced(["cargo", "clippy", *target, "--", "-D", "warnings"]))
+            .with_exec(_synced(["cargo", "build", *target]))
+            .sync()
+        )
+        return f"windows: ok, clippy and build for {WINDOWS_TARGET} (tests not run: no Windows host)"
+
+    @function
+    async def check(self, source: Source) -> str:
+        """Run every check at once; fail if any fails."""
+        checks = {
+            "fmt": self.fmt,
+            "clippy": self.clippy,
+            "test": self.test,
+            "test-postgres": self.test_postgres,
+            "test-clickhouse": self.test_clickhouse,
+            "contract": self.contract,
+            "windows": self.windows,
+        }
+        results = await asyncio.gather(*(run(source) for run in checks.values()), return_exceptions=True)
+        lines, failures = [], []
+        for name, result in zip(checks, results):
+            if isinstance(result, BaseException):
+                lines.append(f"FAIL  {name}")
+                detail = _explain(result) if isinstance(result, dagger.ExecError) else str(result)
+                failures.append(f"--- {name}\n{detail}")
+            else:
+                lines.append(f"ok    {result}")
+        summary = "\n".join(lines)
+        if failures:
+            raise CheckFailed(f"{len(failures)} of {len(checks)} checks failed\n{summary}\n\n" + "\n\n".join(failures))
+        return f"all {len(checks)} checks passed\n{summary}"
+
     @function
     def build(
         self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]
