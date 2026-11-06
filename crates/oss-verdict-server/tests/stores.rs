@@ -24,6 +24,8 @@ async fn serve(database_url: &str) -> (Server, String) {
     let port = free_port();
     let server = Server(
         Command::new(env!("CARGO_BIN_EXE_oss-verdict-server"))
+            .env("OSS_VERDICT_AUTH", "none")
+            .env_remove("OSS_VERDICT_CREDENTIALS")
             .env("DATABASE_URL", database_url)
             .env("OSS_VERDICT_ADDR", format!("127.0.0.1:{port}"))
             .stdout(Stdio::null())
@@ -99,6 +101,8 @@ async fn server_opens_any_store() {
     // words, without printing the URL's password.
     for bad in ["memory", "mysql://app:s3cret@h/db"] {
         let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict-server"))
+            .env("OSS_VERDICT_AUTH", "none")
+            .env_remove("OSS_VERDICT_CREDENTIALS")
             .env("DATABASE_URL", bad)
             .env("OSS_VERDICT_ADDR", format!("127.0.0.1:{}", free_port()))
             .stdout(Stdio::null())

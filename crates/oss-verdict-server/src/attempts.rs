@@ -1,5 +1,6 @@
-//! `/v1/attempts` — register an Attempt and look one up. The
-//! acting principal rides in the body and is stored verbatim, not verified.
+//! `/v1/attempts` — register an Attempt and look one up. The acting
+//! principal rides in the body; with credentials, the authentication layer
+//! has already set it to the caller's (see [`crate::auth`]).
 
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{

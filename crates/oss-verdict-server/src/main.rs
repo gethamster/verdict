@@ -1,5 +1,11 @@
 //! `oss-verdict-server`: the HTTP API over a store.
 //!
+//! - `OSS_VERDICT_CREDENTIALS`: who may do what, as a JSON array of
+//!   `{"caller_id", "tenant_id", "token_sha256", "allowed_operations"}`
+//!   (see `docs/server.md`). Every route but `/health` then needs a bearer
+//!   token.
+//! - `OSS_VERDICT_AUTH=none`: serve without authentication instead. One of the
+//!   two is required.
 //! - `DATABASE_URL`: where records live, `postgres://…` or `sqlite://PATH`.
 //! - `OSS_VERDICT_ADDR`: the address to listen on (default `0.0.0.0:8080`).
 //! - `OSS_VERDICT_MIGRATE=0`: do not apply migrations on start.
@@ -14,6 +20,7 @@
 //! - `OSS_VERDICT_TRACE_MAX_SPAN_SECS`: how long a span may last and still be
 //!   sure to be read (default 86400); a longer one may be missed.
 
+use oss_verdict_server::auth::{self, Credentials};
 use oss_verdict_server::traces::{self, Feed, FeedHealth};
 use oss_verdict_store::{
     ClickHouseOtelReader, FactStore, PollReport, ProbeCause, Store, StoreUrl, TraceFeed,
@@ -37,7 +44,42 @@ async fn main() {
 
 const FORMS: &str = "postgres://… or sqlite://PATH";
 
+/// The credentials to require, or `None` to serve without authentication
+/// (only when `OSS_VERDICT_AUTH=none` says so).
+fn credentials_from_env() -> Result<Option<Credentials>, String> {
+    use std::env::{var, VarError};
+    let none = "OSS_VERDICT_AUTH=none";
+    // Set to anything but `none`, even to nothing, is a mistake to fix.
+    let auth = var("OSS_VERDICT_AUTH").ok();
+    let raw = match var(auth::VAR) {
+        Ok(raw) => Some(raw),
+        Err(VarError::NotPresent) => None,
+        Err(VarError::NotUnicode(_)) => return Err(format!("{} is not valid UTF-8", auth::VAR)),
+    };
+    match (auth.as_deref(), raw) {
+        (Some("none"), Some(_)) => Err(format!("{none} and {} are both set: unset one", auth::VAR)),
+        (Some("none"), None) => {
+            tracing::warn!(
+                "{none}: no authentication; anything that can reach this service can read and \
+                 write every record, and each write records the principal it gives"
+            );
+            Ok(None)
+        }
+        (Some(_), _) => Err(format!(
+            "OSS_VERDICT_AUTH takes only `none`; to require tokens, unset it and set {}",
+            auth::VAR
+        )),
+        (None, Some(raw)) => Credentials::parse(&raw).map(Some),
+        (None, None) => Err(format!(
+            "set {} to the credentials that may use this service (a JSON array; see \
+             docs/server.md), or {none} to serve without authentication",
+            auth::VAR
+        )),
+    }
+}
+
 async fn serve() -> Result<(), String> {
+    let credentials = credentials_from_env()?;
     let url = std::env::var("DATABASE_URL")
         .map_err(|_| format!("set DATABASE_URL to the store: {FORMS}"))?;
     let url = match StoreUrl::parse(&url) {
@@ -117,16 +159,22 @@ async fn serve() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("cannot listen on {addr}: {}", e.kind()))?;
-    tracing::info!(%addr, store = %url.redacted(), "listening");
-    axum::serve(
-        listener,
-        oss_verdict_server::app_with_facts(store, facts, feed),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
-    .map_err(|e| e.to_string())
+    let app = match credentials {
+        Some(c) => {
+            tracing::info!(%addr, store = %url.redacted(), credentials = c.len(), "listening");
+            oss_verdict_server::app_with_credentials(store, facts, feed, c)
+        }
+        None => {
+            tracing::info!(%addr, store = %url.redacted(), "listening without authentication");
+            oss_verdict_server::app_with_facts(store, facts, feed)
+        }
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 struct TraceSettings {

@@ -594,7 +594,9 @@ fn answering(status: &'static str) -> u16 {
 
 fn server(pg: &str, clickhouse: &str, port: u16) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_oss-verdict-server"));
-    c.env("DATABASE_URL", pg)
+    c.env("OSS_VERDICT_AUTH", "none")
+        .env_remove("OSS_VERDICT_CREDENTIALS")
+        .env("DATABASE_URL", pg)
         .env("OSS_VERDICT_ADDR", format!("127.0.0.1:{port}"))
         .env("OSS_VERDICT_CLICKHOUSE_URL", clickhouse)
         .env("OSS_VERDICT_TRACE_POLL_SECS", "1")

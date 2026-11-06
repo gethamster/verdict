@@ -1,6 +1,7 @@
 //! oss-verdict HTTP service (axum 0.8).
 
 pub mod attempts;
+pub mod auth;
 pub mod contracts;
 pub mod error;
 pub mod evidence;
@@ -33,14 +34,30 @@ pub fn app(store: Arc<dyn Store>) -> Router {
     app_with_facts(store, None, None)
 }
 
-/// Build the router. Write routes go through the Idempotency-Key layer.
-/// `feed` is set when this service itself reads traces into `facts`.
+/// Build the router, with no authentication. Write routes go through the
+/// Idempotency-Key layer. `feed` is set when this service itself reads traces
+/// into `facts`.
 pub fn app_with_facts(
     store: Arc<dyn Store>,
     facts: Option<Arc<dyn FactStore>>,
     feed: Option<traces::Feed>,
 ) -> Router {
-    let state = AppState { store, facts, feed };
+    router(AppState { store, facts, feed }, None)
+}
+
+/// [`app_with_facts`] with every route but `/health` behind `credentials`: a
+/// request needs a known bearer token whose credential allows the route's
+/// operation in the organization the request names (see [`auth`]).
+pub fn app_with_credentials(
+    store: Arc<dyn Store>,
+    facts: Option<Arc<dyn FactStore>>,
+    feed: Option<traces::Feed>,
+    credentials: auth::Credentials,
+) -> Router {
+    router(AppState { store, facts, feed }, Some(Arc::new(credentials)))
+}
+
+fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Router {
     let writes = Router::new()
         .route("/v1/contracts", post(contracts::freeze))
         .route("/v1/attempts", post(attempts::record))
@@ -51,8 +68,7 @@ pub fn app_with_facts(
             state.clone(),
             idempotency::layer,
         ));
-    Router::new()
-        .route("/health", get(health::health))
+    let mut api = Router::new()
         .route(
             "/v1/contracts/{tenant}/{project}/{thread}/{version}",
             get(contracts::get),
@@ -68,9 +84,18 @@ pub fn app_with_facts(
             "/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}",
             get(verdicts::get),
         )
-        .merge(writes)
-        .layer(middleware::from_fn(refuse_nul))
-        .layer(middleware::from_fn(request_id::layer))
+        .merge(writes);
+    if credentials.is_some() {
+        api = api.route_layer(middleware::from_fn(auth::authorize));
+    }
+    // `/health` is added after the route layer, so it stays open.
+    let mut app = api
+        .route("/health", get(health::health))
+        .layer(middleware::from_fn(refuse_nul));
+    if let Some(c) = credentials {
+        app = app.layer(middleware::from_fn_with_state(c, auth::authenticate));
+    }
+    app.layer(middleware::from_fn(request_id::layer))
         .with_state(state)
 }
 

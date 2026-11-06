@@ -8,7 +8,7 @@ Postgres (the service's own tables), ClickHouse (raw OTel only) and the OTel Col
 docker compose -f deploy/local/docker-compose.yml up -d
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/oss_verdict
 export OTLP_HTTP_ENDPOINT=http://localhost:4318 CLICKHOUSE_URL=http://otel:otel@localhost:8123
-cargo run -p oss-verdict-server        # applies migrations, then serves on :8080
+OSS_VERDICT_AUTH=none cargo run -p oss-verdict-server   # no authentication: local only; applies migrations, then serves on :8080
 curl -s -X POST $OTLP_HTTP_ENDPOINT/v1/traces -H 'content-type: application/json' \
   --data @fixtures/thread_happy.json
 ```

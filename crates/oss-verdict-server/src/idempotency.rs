@@ -28,6 +28,46 @@ fn has_nul(v: &serde_json::Value) -> bool {
     }
 }
 
+pub(crate) type Object = serde_json::Map<String, serde_json::Value>;
+
+/// A write's body as a JSON object, with its bytes; otherwise the 413 or 400
+/// that says why it is not one.
+pub(crate) async fn json_object(
+    body: Body,
+    rid: &str,
+) -> Result<(axum::body::Bytes, Object), Response> {
+    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "request body too large",
+            rid,
+        )
+        .into_response()
+    })?;
+    let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(o)) => o,
+        Ok(_) => {
+            return Err(
+                ApiError::bad_request("request body must be a JSON object", rid).into_response(),
+            )
+        }
+        Err(e) => {
+            return Err(
+                ApiError::bad_request(format!("request body is not valid JSON: {e}"), rid)
+                    .into_response(),
+            )
+        }
+    };
+    // Postgres cannot store a NUL character in text, so no store may.
+    if body.iter().any(|(k, v)| k.contains('\0') || has_nul(v)) {
+        return Err(
+            ApiError::bad_request("text cannot contain NUL characters", rid).into_response(),
+        );
+    }
+    Ok((bytes, body))
+}
+
 pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let rid = req
         .extensions()
@@ -52,40 +92,21 @@ pub async fn layer(State(st): State<AppState>, req: Request, next: Next) -> Resp
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let (parts, body) = req.into_parts();
-    let bytes = match to_bytes(body, MAX_BODY).await {
-        Ok(b) => b,
-        Err(_) => {
-            return ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "request body too large",
-                &rid,
-            )
-            .into_response()
-        }
+    let (bytes, body) = match json_object(body, &rid).await {
+        Ok(read) => read,
+        Err(refused) => return refused,
     };
-    let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(v @ serde_json::Value::Object(_)) => v,
-        Ok(_) => {
-            return ApiError::bad_request("request body must be a JSON object", &rid)
-                .into_response()
-        }
-        Err(e) => {
-            return ApiError::bad_request(format!("request body is not valid JSON: {e}"), &rid)
-                .into_response()
-        }
-    };
-    // Postgres cannot store a NUL character in text, so no store may.
-    if has_nul(&body) {
-        return ApiError::bad_request("text cannot contain NUL characters", &rid).into_response();
-    }
     // Scope is "METHOD path" plus the tenant, so two organizations reusing an
-    // Idempotency-Key never collide.
+    // Idempotency-Key never collide, and plus the caller when requests are
+    // authenticated, so one credential can neither replay nor block another's.
     let tenant = ["tenant", "tenant_id"]
         .iter()
         .find_map(|k| body.get(*k).and_then(|t| t.as_str()))
         .unwrap_or_default();
-    let scope = format!("{method} {path} {tenant}");
+    let scope = match parts.extensions.get::<crate::auth::Caller>() {
+        Some(caller) => format!("{method} {path} {tenant} {}", caller.caller_id),
+        None => format!("{method} {path} {tenant}"),
+    };
     let hash = hex::encode(Sha256::digest(&bytes));
 
     match st.store.idem_claim(&scope, &key, &hash).await {

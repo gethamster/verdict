@@ -73,7 +73,7 @@ The stored verdict record:
 - `environment_id`: the environment it was judged in. A verdict weighs only evidence collected there, and the same files get one verdict per environment.
 - `runner_id`: who asked for it; the CLI writes `oss-verdict-cli` and the attempt id.
 - `tenant_id`: the organization.
-- `principal_issuer` and `principal_subject`: who acted, recorded as given and not verified.
+- `principal_issuer` and `principal_subject`: who acted. On a service with credentials, `oss-verdict` and the caller whose token issued it; otherwise recorded as given and not verified.
 - `obligations`: one row per obligation, each with:
   - `obligation_id`: which obligation.
   - `state`: `supported`, `contradicted`, `unknown` or `inconclusive`.

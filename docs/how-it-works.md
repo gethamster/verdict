@@ -66,7 +66,7 @@ Accepted work can come back later as a revert, a reopened ticket or a follow-up 
 
 - `boomerang`: it had to be corrected. `clean`: it was looked at later and held.
 - A person records one with `oss-verdict outcome VERDICT boomerang|clean [--cites TEXT] [--note TEXT]`, or `POST /v1/outcomes`. VERDICT is the number in the Verdict row (`1` for `#1`). Only accepted verdicts have outcomes; the stores refuse any other.
-- Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`; traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
+- Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`, a service with credentials records `oss-verdict` and the token's caller, and traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
 - A trace records one by itself, when the service [reads traces](#traces) on Postgres:
   - The event is a `verdict.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`verdict.thread.id`, else `gen_ai.conversation.id`).
   - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
@@ -128,4 +128,4 @@ Writes take JSON. A malformed body, including one sent without `Content-Type: ap
 
 ## Tenancy
 
-Each organization runs its own oss-verdict. Contracts, attempts, artifacts, evidence and verdicts also carry the organization as `tenant_id`, and every reference between them includes it. The acting principal on each write (`principal_issuer`, `principal_subject`) is recorded as given and is not yet verified.
+Each organization runs its own oss-verdict. Contracts, attempts, artifacts, evidence and verdicts also carry the organization as `tenant_id`, and every reference between them includes it. The acting principal on each write (`principal_issuer`, `principal_subject`) comes from the token on a service with [credentials](server.md#authentication): `oss-verdict` and the credential's `caller_id`, whatever the request says. A local store, or a service started with `OSS_VERDICT_AUTH=none`, records it as given, unverified.
