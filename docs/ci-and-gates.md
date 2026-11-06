@@ -78,3 +78,26 @@ oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_S
 - The service has no authentication. Anyone who can reach it can freeze a contract, so keep it on a private network and keep freezing to the people or job you trust. [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
 - With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.
 - A job that runs the change's own workflow file can reach the service, so it could freeze a contract of its own. For a gate, freeze from a job the change cannot edit, and gate on the protected branch's contract as above.
+
+## This repository's own checks
+
+oss-verdict's own checks are [Dagger](https://dagger.io) functions in `.dagger/`. Each runs in a container with the toolchain `rust-toolchain.toml` pins, and the services the tests need (Postgres, ClickHouse, the OTel Collector) run as containers too, so a laptop and any CI run exactly the same checks. All a machine needs is the Dagger CLI, at the version in `dagger.json`, and a container runtime such as Docker.
+
+```sh
+dagger call check           # every check at once; exits non-zero if any fails
+dagger call test-postgres   # or one check on its own
+```
+
+| Function | Runs |
+|---|---|
+| `fmt` | `cargo fmt --check` |
+| `clippy` | `cargo clippy --all-targets -- -D warnings` |
+| `test` | `cargo test --workspace` |
+| `test-postgres` | the Postgres-backed tests (`-- --ignored`) against Postgres 17 |
+| `test-clickhouse` | the round trip through the OTel Collector into ClickHouse, with `REQUIRE_CLICKHOUSE=1`. A skipped or ignored test fails it, and so does a run with no tests |
+| `contract` | `scripts/verify-contract.sh` |
+| `windows` | `cargo clippy` and `cargo build` of every target for `x86_64-pc-windows-gnu`, with mingw-w64. The tests are not run: there is no Windows to run them on |
+
+- **From any CI:** give the job a container runtime, install the Dagger CLI and run `dagger call check`. Its exit code is the result.
+- Cargo's home, and a copy of the checkout with its target directory, live in Dagger cache volumes. A run after an edit rebuilds only what the edit changed, and a run on unchanged files is answered from Dagger's cache.
+- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks.
