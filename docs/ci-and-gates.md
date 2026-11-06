@@ -19,7 +19,7 @@ exit $code
 
 - **Write the verdict outside the checkout.** The shell creates the output file before oss-verdict starts, so a file inside the checkout becomes part of the files being judged.
 - **Name the environment** with `--env`, so a gate can ask for that environment's verdict.
-- **Run on a fresh clone.** The judged files are then exactly the commit's tree (`git rev-parse HEAD^{tree}`), and the verdict lists no limitations. A fresh clone also has a `.git` that the work being judged did not write (see below).
+- **Run on a fresh clone.** The judged files are then exactly the commit as this machine checks it out, which is what `show --commit` takes of it, and the verdict lists no limitations.
 - Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup, 4 retry.
 
 ## GitHub Actions (non-blocking)
@@ -75,7 +75,8 @@ oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_S
 
 ## What to trust
 
-- Gate on the verdict CI computes on a fresh clone, not on one from a developer's or agent's checkout. A run judges the files on disk, but it trusts the repository's own `.git` (its config, refs and index) beyond the settings it pins and refuses ([the artifact](cli.md#the-artifact)). In a checkout the work was done in, whoever did the work could have written there; in a fresh clone in CI, nobody did.
+- Gate on the verdict CI computes on a fresh clone, not on one from a developer's or agent's checkout. A run judges the bytes on disk, but git decides which untracked files are ignored, and in a checkout the work was done in, whoever did the work could have told it to ignore more (the verdict names what was left out).
+- `run` reuses any verdict already recorded for the same files and environment, so a gate is only as trustworthy as whoever can write to the store it reads. Agents must not be able to write to the gate's store: give them their own local store, and let only CI write to the shared one.
 - The service has no authentication. Anyone who can reach it can freeze a contract, so keep it on a private network and keep freezing to the people or job you trust. [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
 - With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.
 - A job that runs the change's own workflow file can reach the service, so it could freeze a contract of its own. For a gate, freeze from a job the change cannot edit, and gate on the protected branch's contract as above.
