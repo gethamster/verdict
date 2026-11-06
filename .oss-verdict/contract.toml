@@ -1,0 +1,95 @@
+# What "done" means for a change to oss-verdict: the checks `dagger call check`
+# runs, one obligation each. Every check runs in a container (see .dagger/), so
+# it needs the Dagger CLI and a container runtime, nothing else. To change
+# anything below, bump `version` and freeze again.
+project = "oss-verdict"
+thread = "main"
+version = 1
+
+[[check]]
+id = "fmt"
+run = "dagger call fmt"
+expect = "fmt: ok"
+timeout_secs = 1800
+
+[[check]]
+id = "clippy"
+run = "dagger call clippy"
+expect = "clippy: ok"
+timeout_secs = 3600
+
+[[check]]
+id = "test"
+run = "dagger call test"
+expect = "test: ok"
+timeout_secs = 3600
+
+[[check]]
+id = "test-postgres"
+run = "dagger call test-postgres"
+expect = "test-postgres: ok"
+timeout_secs = 3600
+
+[[check]]
+id = "test-clickhouse"
+run = "dagger call test-clickhouse"
+expect = "test-clickhouse: ok"
+timeout_secs = 3600
+
+[[check]]
+id = "contract"
+run = "dagger call contract"
+expect = "contract OK:"
+timeout_secs = 1800
+
+[[check]]
+id = "windows"
+run = "dagger call windows"
+expect = "windows: ok"
+timeout_secs = 3600
+
+[[obligation]]
+id = "formatted"
+claim = "Every crate is formatted as rustfmt formats it."
+falsifier = "cargo fmt --check, with the toolchain rust-toolchain.toml pins, would reformat a file"
+check = "fmt"
+
+[[obligation]]
+id = "no-clippy-warnings"
+claim = "Clippy finds no warning in any target of the workspace."
+falsifier = "cargo clippy --all-targets -- -D warnings reports a warning or an error"
+check = "clippy"
+
+[[obligation]]
+id = "tests-pass"
+claim = "The workspace tests pass."
+falsifier = "any test in cargo test --workspace fails"
+check = "test"
+
+[[obligation]]
+id = "postgres-tests-pass"
+claim = "Every store passes the Postgres-backed tests against Postgres 17."
+falsifier = "any of the ignored Postgres-backed tests fails, or none runs"
+check = "test-postgres"
+kind = "integration"
+
+[[obligation]]
+id = "clickhouse-round-trip"
+claim = "Fixture spans sent to the OTel Collector land in ClickHouse and are read back and deduplicated."
+falsifier = "a round-trip test fails, is ignored or skips, or none runs"
+check = "test-clickhouse"
+kind = "integration"
+
+[[obligation]]
+id = "contract-unchanged"
+claim = "contract/ matches contract/MANIFEST.sha256."
+falsifier = "a file under contract/ was edited, added or removed without a regenerated manifest"
+check = "contract"
+kind = "preservation"
+
+[[obligation]]
+id = "windows-builds"
+claim = "Every target compiles and lints clean for Windows."
+falsifier = "cargo clippy or cargo build for x86_64-pc-windows-gnu fails or warns"
+check = "windows"
+limitations = "cross-compiled with mingw-w64 in a Linux container; the tests are not run on Windows"
