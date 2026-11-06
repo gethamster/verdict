@@ -10,11 +10,11 @@
 //! converts, filters, expands or caches can change the digest: it names the
 //! bytes the checks read.
 //!
-//! Left out: each repository's own `.git`; ignored files, names that are not
-//! UTF-8, pipes, sockets and devices, and what cannot be read, which are
-//! named as limitations. Also named: empty folders git doesn't track,
-//! submodules not checked out, and Git LFS pointer files (the checks saw
-//! pointers, not content).
+//! Left out: each repository's own `.git`; ignored files, pipes, sockets and
+//! devices, and what cannot be read, which are named as limitations. Also
+//! named: empty folders git doesn't track, submodules not checked out, and
+//! Git LFS pointer files (the checks saw pointers, not content). A name that
+//! is not UTF-8 and not ignored is refused: no entry could name it.
 //!
 //! After the checks the disk is walked again and compared with what was
 //! hashed ([`changed_since`]), asking git only whether new paths are ignored.
@@ -142,8 +142,6 @@ struct Seen {
     skipped_git: Vec<String>,
     /// Empty folders (hashed): git keeps none, so a checkout has none.
     empty: Vec<String>,
-    /// Names that are not UTF-8, as far as they can be shown.
-    unnamed: Vec<String>,
 }
 
 impl Artifact {
@@ -178,11 +176,6 @@ impl Artifact {
                 &s.empty,
                 "empty folders git doesn't track were present, so a checkout of these files has \
                  none",
-            ),
-            (
-                &s.unnamed,
-                "files whose names are not UTF-8 were present, which the artifact digest does \
-                 not cover",
             ),
             (
                 &s.ignored,
@@ -351,6 +344,12 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
         )
     };
     let (objects, lfs) = (path_of("objects")?, path_of("lfs")?);
+    // The export reads REPO's objects, so it has their format, whatever
+    // this machine gives new repositories.
+    let format = format!(
+        "--object-format={}",
+        git_out(dir, &["rev-parse", "--show-object-format"])?
+    );
     let common = git_out(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -379,7 +378,7 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
     // tree (and so outside the export, which is in it or freshly made).
     let tools = Tools::for_files(dir)?;
     let failed = |e: Error| Error::Local(format!("exporting {rev} failed: {e}"));
-    fresh_git(&tools, &files, &["init", "-q", "--template=", "."]).map_err(failed)?;
+    fresh_git(&tools, &files, &["init", "-q", "--template=", &format, "."]).map_err(failed)?;
     let alternates = files.join(".git/objects/info/alternates");
     std::fs::create_dir_all(alternates.parent().unwrap_or(&files))
         .and_then(|()| std::fs::write(&alternates, format!("{objects}\n")))
@@ -393,9 +392,13 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
         .split('\0')
         .filter(|r| !r.is_empty() && !r.starts_with("160000 "))
         .count();
-    let artifact = Walk::new(&files, None)?.artifact(commit)?;
-    let written =
-        artifact.entries.iter().filter(|e| e.mode != FOLDER).count() + artifact.seen.unnamed.len();
+    let artifact = Walk::new(&files, None)?
+        .artifact(commit)
+        .map_err(|e| match e {
+            Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
+            e => e,
+        })?;
+    let written = artifact.entries.iter().filter(|e| e.mode != FOLDER).count();
     if written < listed {
         return Err(Error::Usage(format!(
             "commit {rev} has paths that are the same file on this file system (they differ \
@@ -404,6 +407,16 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
         )));
     }
     Ok(artifact)
+}
+
+/// The refusal for `path` (shown lossily), whose name is not UTF-8 and is
+/// not ignored: no manifest entry can name it, and leaving it out would let
+/// files that differ in it share a digest.
+fn not_utf8(path: &str) -> Error {
+    Error::Usage(format!(
+        "{path} (shown with U+FFFD) has a name that is not UTF-8, which the artifact digest \
+         cannot name, so these files cannot be judged. Rename it, or git-ignore it."
+    ))
 }
 
 /// For a partial clone (which lacks the blobs; nothing here fetches them),
@@ -951,10 +964,9 @@ impl<'t> Walk<'t> {
                 continue;
             }
             if os_name.to_str().is_none() {
-                // No manifest path can hold it: named, and left out.
-                self.seen.unnamed.push(child.clone());
-                self.gits.insert(child);
-                continue;
+                // No manifest path can hold it, and leaving it out would let
+                // files that differ in it share a digest.
+                return Err(not_utf8(&child));
             }
             let ft = entry.file_type().map_err(|e| io_error(&path, &e))?;
             if ft.is_dir() {
@@ -1204,6 +1216,7 @@ impl Binding {
             reads: Vec::new(),
             changes: Vec::new(),
             new: Vec::new(),
+            raw: BTreeMap::new(),
             new_folders: BTreeSet::new(),
         };
         let mut dirs = vec![String::new()];
@@ -1212,7 +1225,11 @@ impl Binding {
             for dir in std::mem::take(&mut dirs) {
                 again.dir(&dir)?;
             }
-            for (path, folder) in self.not_ignored(std::mem::take(&mut again.new))? {
+            let new = std::mem::take(&mut again.new);
+            for (path, folder) in self.not_ignored(new, &again.raw)? {
+                if again.raw.contains_key(&path) {
+                    return Err(not_utf8(&path));
+                }
                 if folder {
                     again.new_folders.insert(path.clone());
                     dirs.push(path);
@@ -1256,12 +1273,18 @@ impl Binding {
     /// Of `paths` (each marked if a folder), the ones git does not ignore,
     /// asked of the repository each is in. Which files git tracks does not
     /// matter: these were not on disk before.
-    fn not_ignored(&self, paths: Vec<(String, bool)>) -> Result<Vec<(String, bool)>> {
+    fn not_ignored(
+        &self,
+        paths: Vec<(String, bool)>,
+        raw: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Vec<(String, bool)>> {
         if paths.is_empty() || !self.git {
             return Ok(paths);
         }
         let tools = Tools::for_files(&self.root)?;
-        let mut by_repo: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        // From the repository holding it: its bytes, which git echoes (and
+        // which read back as the shown path).
+        let mut by_repo: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
         for (path, _) in &paths {
             let repo = self
                 .nested
@@ -1272,17 +1295,20 @@ impl Binding {
                 })
                 .max_by_key(|n| n.len())
                 .map_or("", String::as_str);
+            // The repository's part is UTF-8, so the same bytes in both.
+            let bytes = raw.get(path).map_or(path.as_bytes(), Vec::as_slice);
+            let inside = &bytes[repo.len()..];
             by_repo
                 .entry(repo)
                 .or_default()
-                .push(path[repo.len()..].trim_start_matches('/'));
+                .push(inside.strip_prefix(b"/").unwrap_or(inside));
         }
         let mut ignored = BTreeSet::new();
         for (repo, inside) in by_repo {
             // `./`, so a name like `:(glob)x` is that file, not pathspec magic.
             let input: Vec<u8> = inside
                 .iter()
-                .flat_map(|p| [b"./", p.as_bytes(), b"\0"].concat())
+                .flat_map(|p| [b"./", *p, b"\0"].concat())
                 .collect();
             let args = ["check-ignore", "--no-index", "-z", "--stdin"];
             // 1: none of them is ignored.
@@ -1324,6 +1350,8 @@ struct Rewalk<'r> {
     changes: Vec<Change>,
     /// Paths not in the record, each marked if a folder.
     new: Vec<(String, bool)>,
+    /// The bytes of new paths whose names are not UTF-8, by shown path.
+    raw: BTreeMap<String, Vec<u8>>,
     /// New folders git does not ignore: one left empty is new too.
     new_folders: BTreeSet<String>,
 }
@@ -1347,11 +1375,16 @@ impl Rewalk<'_> {
                 continue;
             }
             if os_name.to_str().is_none() {
-                // New, whatever its shown name looks like.
-                self.changes.push(Change {
-                    path: child,
-                    how: How::Created,
-                });
+                // New, whatever its shown name looks like: refused unless git
+                // ignores it, asked by its own bytes (`rel` is UTF-8, as only
+                // such folders are walked).
+                let mut raw = rel.as_bytes().to_vec();
+                if !rel.is_empty() {
+                    raw.push(b'/');
+                }
+                raw.extend_from_slice(os_name.as_encoded_bytes());
+                self.raw.insert(child.clone(), raw);
+                self.new.push((child, false));
                 continue;
             }
             let ft = entry.file_type().map_err(|e| io_error(&entry.path(), &e))?;

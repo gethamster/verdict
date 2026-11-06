@@ -610,6 +610,48 @@ async fn line_endings_follow_the_repository() {
     }
 }
 
+#[tokio::test]
+async fn show_commit_takes_the_repository_s_object_format() {
+    // A SHA-256 repository, and a SHA-1 one on a gate whose new repositories
+    // are SHA-256: the gate finds the verdict the run recorded.
+    for (tag, format, gate_hash) in [("sha256", "sha256", None), ("sha1", "sha1", Some("sha256"))] {
+        let dir = project_dir(&format!("format-{tag}"), "true");
+        git(&dir, &["init", "-q", &format!("--object-format={format}")]);
+        git(&dir, &["add", "--all"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        let stored = temp(&format!("format-{tag}-store"));
+        let store = format!("sqlite://{}", sh_path(&stored.join("s.db")));
+        for args in [
+            &["freeze", "--store", &store][..],
+            &["run", "--store", &store, "--quiet"],
+            &["show", "--store", &store, "--commit", "HEAD"],
+        ] {
+            let mut c = bin();
+            c.args(args).arg(&*dir);
+            if let Some(hash) = gate_hash {
+                c.env("GIT_DEFAULT_HASH", hash);
+            }
+            let r = ran(c).await;
+            assert_eq!(r.code, 0, "{tag} {args:?}: {}{}", r.stdout, r.stderr);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_that_is_not_utf8_is_refused_in_one_line() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = project_dir("not-utf8-run", "true");
+    let name = dir.join(std::ffi::OsStr::from_bytes(b"t_\xff"));
+    if std::fs::write(&name, "x").is_err() {
+        eprintln!("skipped: this file system refuses names that are not UTF-8");
+        return;
+    }
+    git_repo(&dir);
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(&r, 3, &["t_\u{fffd}", "not UTF-8"], "not utf-8");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn reading_the_files_fails_with_what_and_when() {

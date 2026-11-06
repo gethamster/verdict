@@ -867,26 +867,49 @@ async fn untracked_empty_folders_are_named_and_a_stale_submodule_entry_is_not() 
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
-async fn a_name_that_is_not_utf8_is_named_and_left_out() {
+async fn a_name_that_is_not_utf8_is_refused_unless_ignored() {
+    // No manifest entry can name it, and leaving it out would let files that
+    // differ in it share a digest. Ignored, it is left out like any other.
     use std::os::unix::ffi::OsStrExt;
     let dir = temp("not-utf8");
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
     says_yes(&dir);
-    let clean = artifact::digest(&dir, Source::Auto).unwrap();
-    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"a\xff")), "x").unwrap();
+    let named = |b: &[u8]| dir.join(std::ffi::OsStr::from_bytes(b));
+    if std::fs::write(named(b"a\xff.log"), "x").is_err() {
+        eprintln!("skipped: this file system refuses names that are not UTF-8");
+        return;
+    }
     let a = artifact::digest(&dir, Source::Auto).unwrap();
-    assert_eq!(a.digest(), clean.digest());
-    assert!(
-        a.limitations().iter().any(|l| l.contains("not UTF-8")),
-        "{:?}",
-        a.limitations()
-    );
-    // One a check makes is new, as any new file is.
-    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"b\xff")), "y").unwrap();
+    assert_eq!(a.ignored(), ["a\u{fffd}.log"]);
+    // After the checks: an ignored one they made is output; another stops.
+    std::fs::write(named(b"b\xff.log"), "y").unwrap();
     let changes = artifact::changed_since(&a).unwrap();
-    assert_eq!(changes.len(), 1, "{changes:?}");
-    assert_eq!(changes[0].how, artifact::How::Created);
+    assert!(changes.is_empty(), "{changes:?}");
+    std::fs::write(named(b"c\xff"), "z").unwrap();
+    let refused = |e: Error| {
+        let e = e.to_string();
+        assert!(e.contains("c\u{fffd}") && e.contains("not UTF-8"), "{e}");
+    };
+    refused(artifact::changed_since(&a).unwrap_err());
+    // Before them, and in a commit that tracks it.
+    refused(artifact::digest(&dir, Source::Auto).unwrap_err());
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "-q", "-m", "tracked"]);
+    let tree = artifact::commit_tree(&dir, "HEAD").unwrap();
+    refused(artifact::at_commit(&dir, &tree, "HEAD").unwrap_err());
+}
+
+#[tokio::test]
+async fn the_export_takes_the_repository_s_object_format() {
+    let dir = temp("sha256");
+    std::fs::remove_dir(dir.join(".oss-verdict")).unwrap();
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git(&dir, &["init", "-q", "--object-format=sha256"]);
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    assert_eq!(exported(&dir, "HEAD"), digest(&dir));
 }
 
 #[tokio::test]
