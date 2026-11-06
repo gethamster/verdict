@@ -160,8 +160,9 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
 }
 
 /// Run `check` in `dir` with `sh` (from [`sh`]), with a PATH of only the
-/// absolute directories on PATH (see [`Tools::check_path`]). With `echo`,
-/// its output is copied to stderr as it arrives.
+/// absolute directories on PATH (see [`Tools::check_path`]) and without the
+/// service token ([`crate::api::TOKEN_VAR`]). With `echo`, its output is
+/// copied to stderr as it arrives.
 pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
@@ -183,7 +184,8 @@ pub async fn run(sh: &Path, check: &Check, dir: &Path, echo: bool) -> Result<Out
             cmd.env("MSYS", kept.join(" "));
         }
     }
-    cmd.env("PATH", Tools::for_files(dir).check_path());
+    cmd.env("PATH", Tools::for_files(dir).check_path())
+        .env_remove(crate::api::TOKEN_VAR);
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

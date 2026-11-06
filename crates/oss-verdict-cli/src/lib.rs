@@ -43,6 +43,10 @@ pub enum Error {
     /// Retrying may work.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// The service refused the token: there is none, it is unknown, or its
+    /// credential does not allow the request.
+    #[error("{0}")]
+    Refused(String),
     /// The service refused a request.
     #[error("{what} failed with HTTP {status} ({code}): {message}")]
     Api {

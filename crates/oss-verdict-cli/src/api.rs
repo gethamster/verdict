@@ -4,6 +4,9 @@
 //! that is not the service's own "not found", is an error rather than an empty
 //! result, so a wrong `--server` URL can never look like "no verdict yet". A
 //! 409 is read by its error code.
+//!
+//! A running service is sent the bearer token in [`TOKEN_VAR`], if set; a
+//! store in this process needs none.
 
 use crate::{Error, Result};
 use axum::body::Body;
@@ -20,6 +23,10 @@ use tower::ServiceExt;
 
 pub struct Api(Transport);
 
+/// The variable holding the token sent to a running service. It is taken out
+/// of every check's environment.
+pub const TOKEN_VAR: &str = "OSS_VERDICT_TOKEN";
+
 /// How long a write waits for an identical request in flight elsewhere.
 const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
@@ -31,7 +38,12 @@ enum Transport {
         label: String,
     },
     /// A running service.
-    Remote { http: reqwest::Client, base: String },
+    Remote {
+        http: reqwest::Client,
+        base: String,
+        /// `Authorization: Bearer <token>`, when there is a token.
+        token: Option<reqwest::header::HeaderValue>,
+    },
 }
 
 /// The outcome of a write.
@@ -104,9 +116,31 @@ impl Api {
         }
     }
 
-    /// A running service at `base`. Requests time out, and redirects are
-    /// not followed, because a redirected POST would silently become a GET.
+    /// A running service at `base`, sent the token in [`TOKEN_VAR`] if it is
+    /// set and not empty. Requests time out, and redirects are not followed,
+    /// because a redirected POST would silently become a GET (and the token
+    /// must go nowhere else).
     pub fn remote(base: &str) -> Result<Self> {
+        let token = match std::env::var(TOKEN_VAR) {
+            Ok(t) => Some(t).filter(|t| !t.is_empty()),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Error::Usage(format!("${TOKEN_VAR} is not valid text")))
+            }
+        };
+        let token = token
+            .map(|t| {
+                let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
+                    .map_err(|_| {
+                        Error::Usage(format!(
+                            "${TOKEN_VAR} cannot be sent in an HTTP header: it has a control \
+                             or non-ASCII character"
+                        ))
+                    })?;
+                v.set_sensitive(true);
+                Ok(v)
+            })
+            .transpose()?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
@@ -116,6 +150,7 @@ impl Api {
         Ok(Self(Transport::Remote {
             http,
             base: base.trim_end_matches('/').to_owned(),
+            token,
         }))
     }
 
@@ -125,7 +160,7 @@ impl Api {
         match reply.status {
             200 => reply.json(what).map(Some),
             404 if reply.code().as_deref() == Some("not_found") => Ok(None),
-            _ => Err(reply.fail(what)),
+            _ => Err(self.fail(&reply, what)),
         }
     }
 
@@ -159,7 +194,7 @@ impl Api {
                          shortly"
                     )))
                 }
-                _ => return Err(reply.fail(what)),
+                _ => return Err(self.fail(&reply, what)),
             }
         }
     }
@@ -194,9 +229,12 @@ impl Api {
                     .to_vec();
                 Ok(Reply { status, bytes })
             }
-            Transport::Remote { http, base } => {
+            Transport::Remote { http, base, token } => {
                 let url = format!("{base}{path}");
                 let mut req = http.request(method, &url);
+                if let Some(t) = token {
+                    req = req.header(reqwest::header::AUTHORIZATION, t.clone());
+                }
                 if let (Some(k), Some(b)) = (&key, body) {
                     req = req
                         .header("idempotency-key", k)
@@ -217,6 +255,29 @@ impl Api {
                 Ok(Reply { status, bytes })
             }
         }
+    }
+
+    /// Why a request failed. A service that refuses the token (401 or 403)
+    /// gets one line saying what to fix: there is no token, the service does
+    /// not know it, or what its credential does not allow.
+    fn fail(&self, reply: &Reply, what: &'static str) -> Error {
+        let Transport::Remote { base, token, .. } = &self.0 else {
+            return reply.fail(what);
+        };
+        if !matches!(reply.status, 401 | 403) {
+            return reply.fail(what);
+        }
+        let at = oss_verdict_store::redact_url(base);
+        Error::Refused(match (reply.status, token) {
+            (_, None) => format!("{what}: the service at {at} needs a token: set ${TOKEN_VAR}"),
+            (401, Some(_)) => {
+                format!("{what}: the token in ${TOKEN_VAR} is unknown to the service at {at}")
+            }
+            _ => format!(
+                "{what}: the service at {at} refused the token in ${TOKEN_VAR}: {}",
+                reply.message()
+            ),
+        })
     }
 }
 

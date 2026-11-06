@@ -96,6 +96,8 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 - Nothing is written into the project, and a store inside the judged files is refused.
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
+- With `--server`, the CLI sends the token in `$OSS_VERDICT_TOKEN` as `Authorization: Bearer <token>`, if it is set and not empty. There is no flag for it, since a command line is visible to other processes. A store in this process (the default SQLite file, `sqlite://`, `postgres://` or `memory`) needs no token. What each command needs the token's credential to allow is in [the server's operations](server.md#authentication).
+- `$OSS_VERDICT_TOKEN` is taken out of every check's environment. That is not a boundary on a shared runner, where a process can read its parent's environment: see [where the token lives](ci-and-gates.md#where-the-token-lives).
 - In `sqlite://~/…`, `~` is your home directory: `$HOME`, else `%USERPROFILE%` on Windows. Without either, it is refused.
 - `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
@@ -112,8 +114,10 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 | 0 | accept | Done. |
 | 1 | reject | Fix the work and run again. |
 | 2 | undecided. From `run`: another run of these files issued the verdict first. From `show`: these files have no verdict yet | Run again to read the settled verdict, or `oss-verdict run` for a first one. |
-| 3 | error, including invalid arguments; nothing was recorded | Fix the cause and run again. |
+| 3 | error, including invalid arguments or a token the service refused; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
+
+A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service, or its credential does not allow the operation it names (such as `verdict:issue`) or is for another organization. It never exits 4 for that, since retrying cannot help. A token without `verdict:issue` stops `run` after its attempt and evidence are recorded.
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted. Unknown and inconclusive states come from evidence posted through the [service's API](server.md).
 

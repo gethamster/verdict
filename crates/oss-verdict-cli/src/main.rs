@@ -255,8 +255,8 @@ struct Where {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store. Default:
-    /// $OSS_VERDICT_SERVER
+    /// Use a running oss-verdict-server instead of a local store, sent the
+    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
     #[arg(
         long,
         value_name = "URL",
@@ -281,8 +281,8 @@ struct At {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store. Default:
-    /// $OSS_VERDICT_SERVER
+    /// Use a running oss-verdict-server instead of a local store, sent the
+    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
     #[arg(
         long,
         value_name = "URL",

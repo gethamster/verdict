@@ -25,7 +25,7 @@ To keep freezing contracts and marking accepted work `clean` in your hands, deny
 }
 ```
 
-This stops Claude's Bash tool from running `oss-verdict freeze` or recording a `clean` outcome, including inside a compound command; it can still record a `boomerang` on work it had to fix. A boomerang whose note contains " clean" is denied too, and a quoted `'clean'` is not matched. It is not a security boundary: the same command run from a script, through `sh -c` or by its full path is not matched ([Claude Code permissions](https://code.claude.com/docs/en/permissions)).
+This stops Claude's Bash tool from running `oss-verdict freeze` or recording a `clean` outcome, including inside a compound command; it can still record a `boomerang` on work it had to fix. A boomerang whose note contains " clean" is denied too, and a quoted `'clean'` is not matched. It is not a security boundary: the same command run from a script, through `sh -c` or by its full path is not matched ([Claude Code permissions](https://code.claude.com/docs/en/permissions)). With a shared [service](server.md#authentication), the boundary is the token: give the agent's `$OSS_VERDICT_TOKEN` a credential without `contract:freeze`.
 
 ## The next task
 

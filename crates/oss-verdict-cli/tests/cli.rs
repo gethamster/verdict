@@ -690,6 +690,156 @@ async fn through_a_service() {
     assert_eq!(show.code, 0, "{}", show.stderr);
 }
 
+/// Tokens for the service [`with_credentials`] serves.
+const TOKEN_ALL: &str = "cli-test-token-all-000000000000000000000001";
+const TOKEN_NO_VERDICT: &str = "cli-test-token-no-verdict-0000000000000001";
+const TOKEN_ELSEWHERE: &str = "cli-test-token-elsewhere-00000000000000001";
+
+/// The service over an in-memory store, behind credentials: one for `local`
+/// that may do everything, one there that may not issue verdicts, and one
+/// for another organization.
+fn with_credentials() -> axum::Router {
+    use sha2::Digest;
+    let all = [
+        "read",
+        "contract:freeze",
+        "attempt:write",
+        "evidence:write",
+        "verdict:issue",
+        "outcome:write",
+    ];
+    let grant = |token: &str, tenant: &str, ops: &[&str]| {
+        serde_json::json!({
+            "caller_id": "cli-test", "tenant_id": tenant,
+            "token_sha256": hex::encode(sha2::Sha256::digest(token.as_bytes())),
+            "allowed_operations": ops,
+        })
+    };
+    let creds = serde_json::json!([
+        grant(TOKEN_ALL, "local", &all),
+        grant(TOKEN_NO_VERDICT, "local", &all[..4]),
+        grant(TOKEN_ELSEWHERE, "elsewhere", &all),
+    ]);
+    oss_verdict_server::app_with_credentials(
+        std::sync::Arc::new(oss_verdict_store::MemStore::new()),
+        None,
+        None,
+        oss_verdict_server::auth::Credentials::parse(&creds.to_string()).unwrap(),
+    )
+}
+
+/// The CLI with `args` on `dir`, and `$OSS_VERDICT_TOKEN` set to `token`.
+async fn with_token(args: &[&str], dir: &Path, token: Option<&str>) -> Ran {
+    let mut c = bin();
+    c.args(args).arg(dir);
+    if let Some(t) = token {
+        c.env("OSS_VERDICT_TOKEN", t);
+    }
+    ran(c).await
+}
+
+#[tokio::test]
+async fn a_service_with_credentials_takes_the_token_from_the_environment() {
+    let url = serve(with_credentials()).await;
+    let at = ["--server", url.as_str()];
+    let tokens = [TOKEN_ALL, TOKEN_NO_VERDICT, TOKEN_ELSEWHERE];
+    let refused = |r: &Ran, says: &[&str], what: &str| {
+        one_line_fix(r, 3, says, what);
+        for t in tokens {
+            assert!(
+                !r.stderr.contains(t),
+                "{what}: the token is in {}",
+                r.stderr
+            );
+        }
+    };
+
+    // No token, an unknown one, and one for another organization: exit 3,
+    // never 4, and nothing is recorded.
+    let dir = project_dir("token", "true");
+    let freeze = [&["freeze"][..], &at].concat();
+    let r = with_token(&freeze, &dir, None).await;
+    refused(&r, &["needs a token", "$OSS_VERDICT_TOKEN"], "no token");
+    let r = with_token(&freeze, &dir, Some("")).await;
+    refused(&r, &["needs a token"], "an empty token is no token");
+    let r = with_token(
+        &freeze,
+        &dir,
+        Some("two\nlines-of-a-token-00000000000000000001"),
+    )
+    .await;
+    refused(
+        &r,
+        &["$OSS_VERDICT_TOKEN cannot be sent"],
+        "a token that is not a header",
+    );
+    let r = with_token(
+        &freeze,
+        &dir,
+        Some("cli-test-token-unknown-00000000000000001"),
+    )
+    .await;
+    refused(&r, &["$OSS_VERDICT_TOKEN is unknown"], "unknown token");
+    let r = with_token(&freeze, &dir, Some(TOKEN_ELSEWHERE)).await;
+    refused(
+        &r,
+        &["refused the token", "another organization"],
+        "another organization",
+    );
+    let run = [&["run", "--quiet"][..], &at].concat();
+    let r = with_token(&run, &dir, Some(TOKEN_ALL)).await;
+    assert!(r.stderr.contains("is not frozen"), "{}", r.stderr);
+
+    // With the token: freeze, run and show.
+    let r = with_token(&freeze, &dir, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = with_token(&run, &dir, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let show = [&["show"][..], &at].concat();
+    let r = with_token(&show, &dir, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+
+    // A token whose credential lacks an operation names it.
+    std::fs::write(dir.join("new-file"), "changed").unwrap();
+    let r = with_token(&run, &dir, Some(TOKEN_NO_VERDICT)).await;
+    refused(
+        &r,
+        &["refused the token", "`verdict:issue`"],
+        "no verdict:issue",
+    );
+}
+
+#[tokio::test]
+async fn checks_never_see_the_token() {
+    // The check fails if $OSS_VERDICT_TOKEN reaches it.
+    let check = "test x$OSS_VERDICT_TOKEN = x";
+    let dir = project_dir("token-memory", check);
+    let r = with_token(
+        &["run", "--quiet", "--store", "memory"],
+        &dir,
+        Some(TOKEN_ALL),
+    )
+    .await;
+    assert_eq!(r.code, 0, "the check saw the token: {}", r.stdout);
+
+    let url = serve(with_credentials()).await;
+    let dir = project_dir("token-service", check);
+    let at = ["--server", url.as_str()];
+    let r = with_token(&[&["freeze"][..], &at].concat(), &dir, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = with_token(
+        &[&["run", "--quiet"][..], &at].concat(),
+        &dir,
+        Some(TOKEN_ALL),
+    )
+    .await;
+    assert_eq!(
+        r.code, 0,
+        "the check saw the token: {}{}",
+        r.stdout, r.stderr
+    );
+}
+
 /// The real service, with replies under `prefix` for `method` rewritten.
 fn rewrite(method: Method, prefix: &'static str, f: fn(Response) -> Response) -> axum::Router {
     mem_app().layer(from_fn(move |req: Request, next: Next| {
