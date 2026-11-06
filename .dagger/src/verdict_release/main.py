@@ -314,7 +314,8 @@ gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
     def _build_windows(self, source: dagger.Directory) -> dagger.Directory:
         """verdict-windows-amd64.zip: oss-verdict.exe and LICENSE, cross-built with mingw-w64.
 
-        Built in a linux/amd64 container like the Linux release, whatever the host.
+        Built in a linux/amd64 container like the Linux release, whatever the host,
+        and without a timestamp, so the same files give the same archive.
         """
         return (
             dag.container(platform=dagger.Platform("linux/amd64"))
@@ -323,6 +324,10 @@ gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
             .with_exec(["rustup", "target", "add", WINDOWS_TARGET])
             .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
             .with_workdir("/src")
+            # Without this the linker stamps the build time into the .exe.
+            .with_env_variable(
+                "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS", "-C link-arg=-Wl,--no-insert-timestamp"
+            )
             .with_exec(["cargo", "build", "--locked", "--release", "-p", "oss-verdict-cli", "--target", WINDOWS_TARGET])
             .with_exec([
                 "python3", "scripts/package-release.py",
