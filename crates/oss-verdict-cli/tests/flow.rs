@@ -374,7 +374,6 @@ fn digest(dir: &Path) -> String {
     let before = index_bytes(dir);
     let a = artifact::digest(dir, Source::Auto).unwrap();
     assert_eq!(index_bytes(dir), before, "the git index changed");
-    assert_eq!(a.kind_name(), "manifest");
     a.digest().to_owned()
 }
 
@@ -456,7 +455,8 @@ async fn a_clean_checkout_is_its_commit_as_this_machine_writes_it() {
     git(&dir, &["commit", "-q", "-m", "ignore"]);
     let clean = digest(&dir);
     assert_eq!(exported(&dir, "HEAD"), clean);
-    let bare = temp("clean-bare").join("bare.git");
+    let parent = temp("clean-bare");
+    let bare = parent.join("bare.git");
     git(
         &dir,
         &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
@@ -464,18 +464,88 @@ async fn a_clean_checkout_is_its_commit_as_this_machine_writes_it() {
     assert_eq!(exported(&bare, "HEAD"), clean);
 }
 
+/// The digest of a fresh clone of `dir` checked out at `commit`.
+fn cloned_at(dir: &Path, commit: &str) -> String {
+    let parent = temp("cloned");
+    let clone = parent.join("co");
+    git(
+        dir,
+        &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
+    );
+    git(
+        &clone,
+        &["-c", "core.ignoreCase=false", "checkout", "-q", commit],
+    );
+    artifact::digest(&clone, Source::Auto)
+        .unwrap()
+        .digest()
+        .to_owned()
+}
+
 #[tokio::test]
-async fn line_endings_follow_the_repository() {
-    // With core.autocrlf=true (Git for Windows' default) a checkout has CRLF
-    // files whose commit holds LF. Such a checkout is judged as it is, and
-    // is what `show --commit` takes of its commit on the same machine.
-    let dir = temp("crlf");
-    std::fs::remove_dir(dir.join(".oss-verdict")).unwrap();
-    std::fs::write(dir.join("a.txt"), "a\nb\n").unwrap();
-    git_repo(&dir);
+async fn show_commit_takes_the_commit_as_a_fresh_clone_does() {
+    // The repository's own config (a smudge filter, core.autocrlf) plays no
+    // part, and runs nothing: a fresh clone does not have it.
+    let dir = temp("export-config");
+    std::fs::write(dir.join(".gitattributes"), "*.txt filter=own\n").unwrap();
+    says_yes(&dir);
+    let marks = temp("export-config-marks");
+    let program = marks.join("smudge.sh");
+    let mark = sh_path(&marks.join("ran"));
+    script(&program, &format!("#!/bin/sh\necho ran > '{mark}'\ncat\n"));
+    git(&dir, &["config", "filter.own.smudge", &sh_path(&program)]);
     git(&dir, &["config", "core.autocrlf", "true"]);
-    std::fs::write(dir.join("a.txt"), "a\r\nb\r\n").unwrap();
-    assert_eq!(digest(&dir), exported(&dir, "HEAD"));
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    assert_eq!(exported(&dir, "HEAD"), cloned_at(&dir, &head));
+    assert!(!marks.join("ran").exists(), "the repository's filter ran");
+
+    // A commit with `X/` and `x/`, each with its own rules, as any machine
+    // can make one: where the file system takes them for one folder, no
+    // checkout holds the commit, so it is refused; elsewhere it is what a
+    // fresh clone writes.
+    let blobs = temp("export-blobs");
+    let blob = |name: &str, text: &str| {
+        std::fs::write(blobs.join(name), text).unwrap();
+        git(
+            &dir,
+            &["hash-object", "-w", blobs.join(name).to_str().unwrap()],
+        )
+    };
+    let (crlf, plain, ok) = (
+        blob("crlf", "f.txt text eol=crlf\n"),
+        blob("plain", "# none\n"),
+        blob("ok", "ok\n"),
+    );
+    for (id, path) in [
+        (&crlf, "X/.gitattributes"),
+        (&plain, "x/.gitattributes"),
+        (&ok, "x/f.txt"),
+    ] {
+        let info = format!("100644,{id},{path}");
+        git(
+            &dir,
+            &[
+                "-c",
+                "core.ignoreCase=false",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &info,
+            ],
+        );
+    }
+    let tree = git(&dir, &["-c", "core.ignoreCase=false", "write-tree"]);
+    let aliased = git(&dir, &["commit-tree", &tree, "-p", "HEAD", "-m", "aliased"]);
+    let got = artifact::at_commit(&dir, &tree, &aliased);
+    if dir.join("ANSWER.TXT").exists() {
+        let err = got.unwrap_err();
+        assert!(
+            err.to_string().contains("same file on this file system"),
+            "{err}"
+        );
+    } else {
+        assert_eq!(got.unwrap().digest(), cloned_at(&dir, &aliased));
+    }
 }
 
 #[tokio::test]
@@ -743,7 +813,8 @@ async fn submodules_not_checked_out_and_lfs_pointers_are_named() {
     std::fs::write(dir.join("fake.bin"), format!("{pointer}more\n")).unwrap();
     git(&dir, &["add", "--all"]);
     git(&dir, &["commit", "-q", "-m", "sub"]);
-    let clone = temp("submodule-clone").join("co");
+    let parent = temp("submodule-clone");
+    let clone = parent.join("co");
     git(
         &dir,
         &["clone", "-q", "--no-local", ".", clone.to_str().unwrap()],
@@ -763,6 +834,119 @@ async fn submodules_not_checked_out_and_lfs_pointers_are_named() {
             .iter()
             .any(|l| l.contains("Git LFS pointer files") && l.ends_with(": big.bin")),
         "{limits:?}"
+    );
+}
+
+#[tokio::test]
+async fn untracked_empty_folders_are_named_and_a_stale_submodule_entry_is_not() {
+    // An empty folder is hashed and named, since no checkout has it. A
+    // .gitmodules entry over a folder of tracked files names no submodule,
+    // and one outside the work tree is no submodule of it.
+    let dir = temp("empty-named");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/a.txt"), "a\n").unwrap();
+    std::fs::write(
+        dir.join(".gitmodules"),
+        "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n\
+         [submodule \"up\"]\n\tpath = ..\n\turl = ../up\n",
+    )
+    .unwrap();
+    says_yes(&dir);
+    std::fs::create_dir(dir.join("notes")).unwrap();
+    let limits = artifact::digest(&dir, Source::Auto)
+        .unwrap()
+        .limitations()
+        .join("\n");
+    assert!(
+        limits.contains("empty folders git doesn't track") && limits.contains("notes"),
+        "{limits}"
+    );
+    assert!(
+        !limits.contains("submodules were not checked out"),
+        "{limits}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_name_that_is_not_utf8_is_named_and_left_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp("not-utf8");
+    says_yes(&dir);
+    let clean = artifact::digest(&dir, Source::Auto).unwrap();
+    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"a\xff")), "x").unwrap();
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    assert_eq!(a.digest(), clean.digest());
+    assert!(
+        a.limitations().iter().any(|l| l.contains("not UTF-8")),
+        "{:?}",
+        a.limitations()
+    );
+    // One a check makes is new, as any new file is.
+    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"b\xff")), "y").unwrap();
+    let changes = artifact::changed_since(&a).unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].how, artifact::How::Created);
+}
+
+#[tokio::test]
+async fn an_ignored_folder_is_named_once() {
+    // As in a Python venv, whose own .gitignore ignores all of it.
+    let dir = temp("venv");
+    says_yes(&dir);
+    std::fs::create_dir_all(dir.join(".venv/bin")).unwrap();
+    std::fs::write(dir.join(".venv/.gitignore"), "*\n").unwrap();
+    std::fs::write(dir.join(".venv/bin/python"), "x").unwrap();
+    std::fs::write(dir.join(".venv/pyvenv.cfg"), "x").unwrap();
+    let a = artifact::digest(&dir, Source::Auto).unwrap();
+    assert_eq!(a.ignored(), [".venv/"]);
+    let limits = a.limitations();
+    let ignored = limits
+        .iter()
+        .find(|l| l.starts_with("judged in a work tree with ignored files"))
+        .unwrap_or_else(|| panic!("{limits:?}"));
+    assert!(ignored.ends_with(": .venv/"), "{ignored}");
+}
+
+#[tokio::test]
+async fn an_export_that_fails_says_so() {
+    // A repository missing an object of the commit.
+    let dir = temp("export-fails");
+    says_yes(&dir);
+    let blob = git(&dir, &["rev-parse", "HEAD:answer.txt"]);
+    let object = dir.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    // Git writes objects read-only, which Windows will not remove.
+    let mut writable = std::fs::metadata(&object).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&object, writable).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    let tree = artifact::commit_tree(&dir, "HEAD").unwrap();
+    let err = artifact::at_commit(&dir, &tree, "HEAD").unwrap_err();
+    assert!(err.to_string().contains("exporting HEAD failed"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exports_a_killed_run_left_are_cleared() {
+    let dir = temp("stale-export");
+    says_yes(&dir);
+    let (stale, recent) = (
+        dir.join(".git/oss-verdict-export-stale"),
+        dir.join(".git/oss-verdict-export-recent"),
+    );
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::create_dir(&recent).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::open(&stale)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    exported(&dir, "HEAD");
+    assert!(!stale.exists(), "the stale export was kept");
+    assert!(
+        recent.exists(),
+        "a recent export (maybe in use) was removed"
     );
 }
 
@@ -943,7 +1127,7 @@ async fn manifest_is_plain_and_names_what_changed() {
     );
     // What changed since a digest: the files on disk now, against it.
     let changed = |since: &artifact::Artifact| -> Vec<String> {
-        artifact::changed_since(since, &dir)
+        artifact::changed_since(since)
             .unwrap()
             .into_iter()
             .map(|c| c.path)

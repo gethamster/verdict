@@ -65,6 +65,11 @@ impl Tools {
         })
     }
 
+    /// The judged root, links resolved.
+    pub fn real_root(&self) -> &Path {
+        &self.real_root
+    }
+
     /// The PATH entries that are not absolute, which a check does not get, if
     /// any: for a command that was not found.
     pub fn dropped(&self) -> Option<String> {
@@ -224,13 +229,20 @@ pub(crate) fn repository_top(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether `dotgit` is a repository's `.git`: a git directory, or a file
-/// naming one (`gitdir: …`, as a submodule or linked worktree has).
+/// Whether `dotgit` is a repository's `.git`, as git would take it: a git
+/// directory, or a file naming one (`gitdir: …`, as a submodule or linked
+/// worktree has).
 pub(crate) fn is_repository(dotgit: &Path) -> bool {
+    // As git's is_git_directory: a HEAD that is a ref or an object id, and
+    // objects/ and refs/ here or in the folder `commondir` names.
     let is_git_dir = |d: &Path| {
-        let shared = d.join("commondir").is_file();
-        d.join("HEAD").is_file()
-            && (shared || (d.join("objects").is_dir() && d.join("refs").is_dir()))
+        let common = std::fs::read_to_string(d.join("commondir"))
+            .ok()
+            .map(|c| d.join(c.trim_end()));
+        let shared = common.as_deref().unwrap_or(d);
+        valid_head(&d.join("HEAD"))
+            && shared.join("objects").is_dir()
+            && shared.join("refs").is_dir()
     };
     if dotgit.is_dir() {
         return is_git_dir(dotgit);
@@ -244,6 +256,21 @@ pub(crate) fn is_repository(dotgit: &Path) -> bool {
     dotgit
         .parent()
         .is_some_and(|parent| is_git_dir(&parent.join(target)))
+}
+
+/// Whether `head` is a HEAD git would read: `ref: refs/…`, an object id, or
+/// a link into `refs/`.
+fn valid_head(head: &Path) -> bool {
+    if let Ok(target) = std::fs::read_link(head) {
+        return target.starts_with("refs");
+    }
+    let Ok(text) = std::fs::read_to_string(head) else {
+        return false;
+    };
+    let text = text.trim_end();
+    text.strip_prefix("ref: ")
+        .is_some_and(|r| r.starts_with("refs/"))
+        || (matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// `path` made absolute, resolving links in the part of it that exists.

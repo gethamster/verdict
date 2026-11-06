@@ -25,7 +25,7 @@ States are never averaged, and optional obligations never block. These rules are
    - `2` undecided: from `run`, another run of these files issued the verdict first (run again to read it); from `show`, these files have no verdict yet. Evidence posted through the service's API can also leave an obligation unknown or inconclusive; the output says which.
    - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
    - `4` unavailable: the store or service could not be reached; retry.
-6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, and `--commit REV` reads the verdict for a commit's files without checking it out.
+6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, and `--commit REV` reads the verdict for a commit's files without touching your work tree (REV is checked out into a private temporary folder).
 
 **When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
 

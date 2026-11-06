@@ -576,7 +576,7 @@ async fn no_store_is_made_when_the_files_cannot_be_read() {
 }
 
 #[tokio::test]
-async fn a_crlf_checkout_is_found_by_its_commit() {
+async fn line_endings_follow_the_repository() {
     // The user's core.autocrlf=true (Git for Windows' default): a CRLF
     // checkout of a commit that holds LF is judged as it is, and a gate on
     // this machine finds that verdict by the commit (`show --commit`).
@@ -596,7 +596,8 @@ async fn a_crlf_checkout_is_found_by_its_commit() {
     );
     let dir = parent.join("co");
     assert_eq!(std::fs::read(dir.join("answer.txt")).unwrap(), b"yes\r\n");
-    let store = format!("sqlite://{}", sh_path(&temp("crlf-store").join("s.db")));
+    let stored = temp("crlf-store");
+    let store = format!("sqlite://{}", sh_path(&stored.join("s.db")));
     for args in [
         &["freeze", "--store", &store][..],
         &["run", "--store", &store, "--quiet"],
@@ -820,8 +821,10 @@ async fn a_stopped_digest_leaves_nothing_behind() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!alive(&filter), "git's filter outlived the CLI");
+    // The export goes beside the repository's objects, or in TMPDIR.
     let left: Vec<_> = std::fs::read_dir(&*tmp)
         .unwrap()
+        .chain(std::fs::read_dir(dir.join(".git")).unwrap())
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("oss-verdict-export-"))
@@ -1869,6 +1872,66 @@ async fn freeze_waits_for_an_identical_request_in_flight() {
     assert!(TRIES.load(Ordering::SeqCst) >= 4, "it never waited");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_folder_git_does_not_take_does_not_move_the_root() {
+    // A `.git` git rejects is not a repository: the judged files stay the
+    // whole work tree, so an sh in its bin/ is among them, not the one that
+    // runs the check. Git wants a HEAD that is a ref or an object id, and
+    // objects/ and refs/ where `commondir` points.
+    for (tag, head, commondir) in [
+        ("fake-head", "junk\n", None),
+        (
+            "fake-commondir",
+            "ref: refs/heads/main\n",
+            Some("nowhere\n"),
+        ),
+    ] {
+        let repo = temp(tag);
+        std::fs::write(repo.join("top.txt"), "r\n").unwrap();
+        let dir = repo.join("proj");
+        std::fs::create_dir_all(dir.join(FILE).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(FILE), contract_text(1, "It works.", "false")).unwrap();
+        script(&repo.join("bin/sh"), "#!/bin/sh\nexit 0\n");
+        git_repo(&repo);
+        let dotgit = dir.join(".git");
+        std::fs::create_dir_all(&dotgit).unwrap();
+        std::fs::write(dotgit.join("HEAD"), head).unwrap();
+        match commondir {
+            Some(c) => std::fs::write(dotgit.join("commondir"), c).unwrap(),
+            None => {
+                std::fs::create_dir(dotgit.join("objects")).unwrap();
+                std::fs::create_dir(dotgit.join("refs")).unwrap();
+            }
+        }
+        let mut c = bin();
+        c.args(["run", "--quiet", "--store", "memory"])
+            .arg(&dir)
+            .env("PATH", path_first(&[repo.join("bin")]));
+        let r = ran(c).await;
+        assert_eq!(r.code, 1, "{tag}: {}{}", r.stdout, r.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_root_git_does_not_work_in_is_refused() {
+    // git takes a `.git` whose refs is an executable file (it asks only that
+    // refs be searchable); the programs were told apart by another root, so
+    // the run is refused rather than trusting either.
+    let repo = temp("split-root");
+    std::fs::write(repo.join("top.txt"), "r\n").unwrap();
+    let dir = repo.join("proj");
+    std::fs::create_dir_all(dir.join(FILE).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(FILE), contract_text(1, "It works.", "true")).unwrap();
+    git_repo(&repo);
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    script(&dir.join(".git/refs"), "");
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(&r, 3, &["could not be told apart"], "split root");
+}
+
 #[tokio::test]
 async fn files_the_checks_change_are_named_with_the_fix() {
     for (tag, run, says) in [
@@ -1883,19 +1946,152 @@ async fn files_the_checks_change_are_named_with_the_fix() {
             &["kept.txt (deleted)", "Keep check output out"][..],
         ),
         (
-            // An empty folder is part of the files too.
-            "creates-folder",
-            "mkdir made",
-            &["made/ (created)", "Commit the new files"][..],
+            "file-to-folder",
+            "rm kept.txt && mkdir kept.txt",
+            &["kept.txt (changed)", "Keep check output out"][..],
+        ),
+        (
+            // Even an ignored name, as in the digest.
+            "fills-empty-folder",
+            "touch empty/x.log",
+            &["empty (changed)", "Keep check output out"][..],
         ),
     ] {
         let dir = project_dir(tag, run);
         std::fs::write(dir.join("kept.txt"), "x").unwrap();
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
         git_repo(&dir);
+        std::fs::create_dir(dir.join("empty")).unwrap();
         let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
         one_line_fix(&r, 3, says, tag);
         assert!(r.stderr.contains("Nothing was recorded"), "{}", r.stderr);
     }
+}
+
+#[tokio::test]
+async fn an_empty_folder_a_check_makes_is_its_output() {
+    // Like an ignored file: allowed, and named on the verdict.
+    let dir = project_dir("makes-folder", "mkdir made");
+    git_repo(&dir);
+    let r = cli(
+        &["run", "--quiet", "--store", "memory", "--format", "json"],
+        Some(&dir),
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout.contains("created empty folders") && r.stdout.contains("made/"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_a_check_makes_a_folder_is_a_change() {
+    // A tracked link to shared/, with dist/ ignored: replacing it with a
+    // folder of build output changes the files.
+    let dir = project_dir("dist-link", "rm dist; mkdir dist; echo x > dist/bundle.js");
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    std::fs::write(dir.join("shared/s.js"), "s").unwrap();
+    std::os::unix::fs::symlink("shared", dir.join("dist")).unwrap();
+    std::fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+    git_repo(&dir);
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(&r, 3, &["dist (changed)"], "dist");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_path_is_taken_as_written() {
+    // Not a pathspec git would read as magic.
+    let dir = project_dir("literal", "touch ':(glob)b.txt'");
+    git_repo(&dir);
+    let r = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
+    one_line_fix(&r, 3, &[":(glob)b.txt (created)"], "literal");
+}
+
+#[tokio::test]
+async fn show_commit_in_a_partial_clone_says_so() {
+    let dir = project_dir("partial-src", "true");
+    git_repo(&dir);
+    git(&dir, &["config", "uploadpack.allowFilter", "true"]);
+    let parent = temp("partial-gate");
+    let url = format!("file:///{}", sh_path(&dir).trim_start_matches('/'));
+    git(
+        &parent,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--filter=blob:none",
+            &url,
+            "partial.git",
+        ],
+    );
+    let r = cli(
+        &["show", "--store", "memory", "--commit", "HEAD"],
+        Some(&parent.join("partial.git")),
+    )
+    .await;
+    one_line_fix(&r, 3, &["is a partial clone", "fetch"], "partial");
+
+    // A checkout has the contract of an older commit, but not all its files.
+    std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+    git(&dir, &["add", "a.txt"]);
+    git(&dir, &["commit", "-q", "-m", "one"]);
+    std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+    git(&dir, &["commit", "-q", "-am", "two"]);
+    git(
+        &parent,
+        &["clone", "-q", "--filter=blob:none", &url, "partial-co"],
+    );
+    let r = cli(
+        &["show", "--store", "memory", "--commit", "HEAD~1"],
+        Some(&parent.join("partial-co")),
+    )
+    .await;
+    one_line_fix(&r, 3, &["is a partial clone", "HEAD~1"], "partial checkout");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn show_commit_runs_no_filter_from_the_repository() {
+    // The machine's own filter, named by its global config: a program of
+    // that name in the work tree, even on PATH, is not the one that runs.
+    let dir = project_dir("export-filter-path", "true");
+    std::fs::write(dir.join(".gitattributes"), "*.toml filter=own\n").unwrap();
+    let marks = temp("export-filter-marks");
+    let mark = sh_path(&marks.join("ran"));
+    script(
+        &dir.join("bin/own-smudge"),
+        &format!("#!/bin/sh\necho ran > '{mark}'\ncat\n"),
+    );
+    git_repo(&dir);
+    let global = marks.join("gitconfig");
+    std::fs::write(&global, "[filter \"own\"]\n\tsmudge = own-smudge\n").unwrap();
+    let mut c = bin();
+    c.args(["show", "--store", "memory", "--commit", "HEAD"])
+        .arg(&*dir)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("PATH", path_first(&[dir.join("bin")]));
+    let r = ran(c).await;
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+    assert!(!marks.join("ran").exists(), "the work tree's filter ran");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn show_commit_exports_beside_the_repository() {
+    // On REPO's own volume (in its git folder), so not in TMPDIR.
+    let dir = project_dir("beside", "true");
+    git_repo(&dir);
+    let mut c = bin();
+    c.args(["show", "--store", "memory", "--commit", "HEAD"])
+        .arg(&*dir)
+        .env("TMPDIR", dir.join("no-such-folder"));
+    let r = ran(c).await;
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
 }
 
 #[tokio::test]

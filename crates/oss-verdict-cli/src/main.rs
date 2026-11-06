@@ -127,8 +127,9 @@ enum Command {
         env: Option<String>,
         /// Show the verdict for a commit's files instead of the files in
         /// DIR, reading its contract from that commit. DIR may be a bare
-        /// repository; nothing is checked out. With --contract, FILE is a
-        /// path inside the commit, relative to DIR
+        /// repository. Your work tree is not touched: REV is checked out
+        /// into a private temporary folder. With --contract, FILE is a path
+        /// inside the commit, relative to DIR
         #[arg(
             long,
             value_name = "REV",

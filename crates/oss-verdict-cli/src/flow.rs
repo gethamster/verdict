@@ -197,9 +197,9 @@ fn nothing_recorded(e: Error, after_checks: bool) -> Error {
 
 /// What the checks changed in the files `artifact` was digested from, read
 /// off the async runtime too.
-async fn changed_since(p: &Project, artifact: &Artifact) -> Result<Vec<artifact::Change>> {
-    let (dir, before) = (p.dir.clone(), artifact.clone());
-    tokio::task::spawn_blocking(move || artifact::changed_since(&before, &dir))
+async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
+    let before = artifact.clone();
+    tokio::task::spawn_blocking(move || artifact::changed_since(&before))
         .await
         .map_err(|e| Error::Local(format!("comparing the files after the checks: {e}")))?
 }
@@ -270,9 +270,19 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             list.join(", ")
         )));
     }
-    let changes = changed_since(p, &artifact)
+    let (made_empty, changes): (Vec<_>, Vec<_>) = changed_since(&artifact)
         .await
-        .map_err(|e| nothing_recorded(e, true))?;
+        .map_err(|e| nothing_recorded(e, true))?
+        .into_iter()
+        .partition(|c| c.how == artifact::How::EmptyFolder);
+    // Empty folders a check made are its output, as ignored files are.
+    let made_empty = (!made_empty.is_empty()).then(|| {
+        let paths: Vec<&str> = made_empty.iter().map(|c| c.path.as_str()).collect();
+        format!(
+            "the checks created empty folders, which the artifact digest does not cover: {}",
+            paths.join(", ")
+        )
+    });
     if !changes.is_empty() {
         let list: Vec<String> = changes.iter().map(ToString::to_string).collect();
         let fix = if changes.iter().all(|c| c.how == artifact::How::Created) {
@@ -336,7 +346,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 collection_status: "complete".into(),
                 artifact_match: true,
             },
-            artifact_kind: artifact.kind_name().into(),
+            artifact_kind: "manifest".into(),
             artifact_ref: None,
         };
         let stored = api
@@ -361,6 +371,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             .limitations()
             .into_iter()
             .chain(path_limitations.into_iter().flatten())
+            .chain(made_empty)
             .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run
