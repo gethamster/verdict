@@ -6,7 +6,7 @@
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
-| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, read from git without a checkout ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
+| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
@@ -53,28 +53,32 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ## Checks
 
-- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in a PATH directory that is absolute and outside the judged files (the git work tree holding the project, else the project directory), so the files being judged never supply it.
-- The check's PATH keeps every absolute directory, in order, and drops relative ones, which would be read in the project. So its other commands may come from PATH directories inside the files, such as an activated `.venv` or `node_modules/.bin`; the verdict then lists those directories as a limitation.
-- What is trusted: the programs in PATH directories outside the files, your global and system git config, and the in-project PATH directories the verdict lists.
+- A check runs as `sh -c <run>` in the project directory, in a session of its own. `sh` is the first one in a PATH directory that is absolute and outside the judged files, so the files being judged never supply it. The judged files are everything under the nearest folder above the project whose `.git` is a repository, as git finds it (an empty `.git` folder does not count, and the search stops at `GIT_CEILING_DIRECTORIES`), else the project directory.
+- A directory counts as inside the judged files when its path as written or its real path (links resolved) is under them.
+- The check's PATH keeps every absolute directory, in order, and drops relative ones, which would be read in the project. The verdict lists dropped entries as a limitation, and a check whose command is not found names them. So a check's other commands may come from PATH directories inside the files, such as an activated `.venv` or `node_modules/.bin`; the verdict then lists those directories as a limitation.
+- What is trusted: the programs in PATH directories outside the files; your system and global git config (wherever `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` point) and command-line git config (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, or `git -c`); the in-project PATH directories the verdict lists; and the repository's own `.git` (see [the artifact](#the-artifact)).
 - **Pass:** exit 0, with the `expect` text in its output when one is set. **Fail:** any other exit, including a crash.
 - A pipeline's status is its last command's, so set `expect` when an earlier stage could fail unseen.
 - **Could not run:** the command cannot start, is not found or not executable (126, 127), times out, or is stopped by SIGHUP, SIGINT, SIGKILL or SIGTERM (129, 130, 137, 143). The cause may be the files or the machine, so nothing about the files is recorded: fix it and run again. Any check stops the run this way, even one behind an optional obligation.
 - Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
 - When a check's shell exits, its process group is killed. [On Windows](#on-windows) it is a job object.
-- Checks must not write into the files they judge. If they do, the run stops with exit 3 and names what changed: commit lock files and git-ignore build output.
+- Checks must not write into the files they judge. After the checks, the files are read from disk again and compared with what was hashed before them, without asking git about them, since a check may have changed `.git`; git is asked only which new files it ignores. A file changed (or replaced by a folder) or deleted, a file put in a folder that was empty, or a new file git does not ignore, stops the run with exit 3, naming them: commit lock files and git-ignore build output. An empty folder a check creates is its output, like an ignored file: it is allowed, and the verdict names it. A file a check changes and puts back before it ends is not seen; that is out of scope.
+- A check that reads git's own state (tags, `git describe`, a link into `.git`) depends on something the digest does not cover, so its result may differ in another clone of the same files.
 
 ## The artifact
 
-The verdict judges the project's files, identified by a digest:
+The verdict judges the project's files exactly as they are on disk, identified by a digest:
 
-- **In a git work tree:** the whole work tree, as the tree git would write with every change staged. That is tracked files plus untracked files that are not ignored, including `.oss-verdict/contract.toml` itself. Your index is untouched, and on a clean checkout the tree is `HEAD^{tree}`.
-- Line endings are converted as `git add` would with the repository's own settings (`core.autocrlf`, `.gitattributes`), so the digest is the tree you would commit. With Git for Windows' default `core.autocrlf=true`, a CRLF checkout hashes as the LF files in its commit.
-- `git` is found like `sh` and runs with a PATH of only the directories outside the files, so the files being judged never supply it or a program it runs, such as a filter driver. A repository whose own config defines a filter driver (`filter.<name>.clean` or `.process`) is refused, since git would hash the files through it; drivers from your global or system git config, such as Git LFS, are used.
-- A project directory the repository ignores, or a nested repository with uncommitted changes, is refused.
-- Ignored files present before the checks are named in the verdict's limitations, so a verdict from a clean CI checkout has none.
-- **Outside git:** a manifest of every file's hash. There are no ignore rules there, so keep build output out of the project directory.
+- **The files:** everything under the judged root (the git work tree holding the project, else the project directory), including `.oss-verdict/contract.toml` itself. Every regular file and symlink and every empty folder is hashed as it sits on disk, by path, kind, executable bit (the owner's, as git records it) and SHA-256. Nothing git converts, filters, expands or caches can change the digest: line endings, filters, `ident` and the index play no part.
+- **What is left out:** each repository's own `.git`, in a git work tree the untracked files git ignores (asked of the judged repository and of each one nested in it). A tracked file in an ignored folder is still hashed. A project directory the repository ignores is refused, and so is a name that is not UTF-8 unless git ignores it (no entry could name it), before the checks, after them and in `show --commit`.
+- Nested repositories and checked-out submodules are files like any others, and their ignored files are left out by their own rules.
+- Named in the verdict's limitations: ignored files present before the checks, empty folders git doesn't track (no checkout has them, so `show --commit` finds no verdict for such files), pipes, sockets and devices, folders and files that could not be read, submodules not checked out (their folder is empty, or the index has a submodule there), Git LFS pointer files (the checks saw pointers, not content), and empty folders the checks created. A verdict from a fresh CI clone has none, unless the commit has submodules or CI checks out LFS pointers ([gates](ci-and-gates.md#a-merge-gate-on-any-git-server)).
+- `git` is found like `sh`, must be 2.31 or later, and runs with a PATH of only the directories outside the files, with no hooks, no file-system monitor and no fetching. It only lists what is ignored, so nothing in the repository's config runs while the files are read.
+- **Outside git**, nothing is ignored, and nested repositories' `.git` folders are left out and named.
 
-[How to recompute either digest](verdict-predicate-v1.md#artifact-digest).
+`show --commit REV` finds a commit's verdict without touching your work tree: REV is checked out into a private temporary folder, as `git clone` on that machine writes it (with the machine's global and system git config and the commit's own attributes, never the repository's own config or hooks), and those files are digested. A commit whose paths are one file on that file system (they differ only in case or Unicode normalization) is refused. A gate finds CI's verdict when both check out files the same way: the same OS family and line-ending settings, and in a repository with Git LFS files, both smudge them or neither ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)).
+
+[How to recompute the digest](verdict-predicate-v1.md#recompute-the-subject).
 
 ## Environments
 
@@ -129,14 +133,14 @@ A check from the CLI either passes or fails, and a check that could not run stop
 
 Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a contract means the same as on macOS and Linux. The differences:
 
-- `sh` is the first `sh.exe` in a PATH directory outside the files, else `bin\sh.exe` of the Git for Windows install that a `git.exe` there belongs to (`git.exe` in its `cmd\`, `bin\` or `mingw64\bin\`, and the install has `usr\bin\sh.exe`). Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
-- `noglob` in `$MSYS` is left out for the `sh` that runs a check, since sh would then read its command line without the quoting that keeps the run text whole.
+- `sh` is the first `sh.exe` in a PATH directory outside the files, else `bin\sh.exe` of the Git for Windows install that a `git.exe` there belongs to (`git.exe` in its `cmd\` or `mingw64\bin\` (`clangarm64\bin\` on Arm), and the install has `usr\bin\sh.exe`). Without one, `run` stops with exit 3 and records nothing: install Git for Windows, or use WSL.
+- `noglob` is removed from `$MSYS` for a check and everything it runs, since sh would otherwise read its command line without the quoting that keeps the run text whole.
 - A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
 - A check's input is empty, and reading `/dev/tty` in sh ends at once, but a Windows program that reads keys from the console itself waits until the check's timeout.
 - Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
-- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed. So does a Windows program that exits with a negative code (`exit -1` in PowerShell, say).
+- A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed. So can a Windows program that exits with a negative code, such as `exit -1` in PowerShell.
 - sh keeps only the low byte of a Windows program's exit code, so a code that is a multiple of 256 arrives as 0, a pass. Set `expect` on a check whose program could exit that way.
 - Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
 - sh rewrites arguments that look like Unix paths (`/x`) when it starts a Windows program. Set `MSYS_NO_PATHCONV=1` in the check to pass them as written.
-- Files have no executable bit. Outside git every file's mode in the manifest is `100644`, so a project with executable files gets a different digest than on macOS or Linux. Under git, modes come from the index.
+- Files have no executable bit, so every file's mode in the digest is `100644`, and a project with executable files gets a different digest than on macOS or Linux.
 - The default store is in `%LOCALAPPDATA%\oss-verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.

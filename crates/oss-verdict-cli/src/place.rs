@@ -89,9 +89,14 @@ impl Place {
         let Self::Local(StoreUrl::Sqlite(path)) = self else {
             return Ok(());
         };
-        let (Some(file), Ok(root)) = (crate::tools::absolute(path), judged.canonicalize()) else {
-            return Ok(());
+        let unresolved = |what: &Path, e: std::io::Error| {
+            Error::Local(format!(
+                "cannot resolve {} to keep the store outside the files being judged: {e}",
+                what.display()
+            ))
         };
+        let file = crate::tools::absolute(path).map_err(|e| unresolved(path, e))?;
+        let root = judged.canonicalize().map_err(|e| unresolved(judged, e))?;
         if file.starts_with(&root) {
             return Err(Error::Usage(format!(
                 "the store {} is inside the files being judged ({}), so every write would \

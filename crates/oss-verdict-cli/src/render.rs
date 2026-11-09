@@ -46,12 +46,7 @@ pub fn markdown(r: &Report) -> String {
             key.tenant, key.project, key.thread, key.version
         ))
     );
-    let _ = writeln!(
-        s,
-        "| Artifact | {} ({}) |",
-        code(r.artifact.digest()),
-        r.artifact.kind_name().replace('_', " ")
-    );
+    let _ = writeln!(s, "| Artifact | {} (manifest) |", code(r.artifact.digest()));
     let _ = writeln!(s, "| Environment | {} |", code(&v.verdict.environment_id));
     let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
     let _ = writeln!(s, "| Verdict | #{} |\n", v.id);

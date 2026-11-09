@@ -127,8 +127,9 @@ enum Command {
         env: Option<String>,
         /// Show the verdict for a commit's files instead of the files in
         /// DIR, reading its contract from that commit. DIR may be a bare
-        /// repository; nothing is checked out. With --contract, FILE is a
-        /// path inside the commit, relative to DIR
+        /// repository. Your work tree is not touched: REV is checked out
+        /// into a private temporary folder. With --contract, FILE is a path
+        /// inside the commit, relative to DIR
         #[arg(
             long,
             value_name = "REV",
@@ -337,7 +338,7 @@ impl At {
     /// Open the records for `p`, refusing a store among the judged files.
     async fn connect(&self, p: &Project) -> Result<oss_verdict_cli::api::Api> {
         let place = self.place()?;
-        place.check_outside(&artifact::root(&p.dir))?;
+        place.check_outside(&artifact::root(&p.dir)?)?;
         place.connect().await
     }
 }
@@ -359,6 +360,7 @@ async fn main() {
         r = run(cli.command) => r,
         name = stop_signal() => {
             check::stop_all();
+            artifact::stop_all();
             Err(Error::Local(format!("interrupted by {name}")))
         }
     };
@@ -469,7 +471,13 @@ async fn run(command: Command) -> Result<i32> {
                     let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
                     let name = format!("{} in {rev}", path.display());
                     let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
-                    (p, Some(artifact::at_tree(&at.dir, &tree)?))
+                    // Off the async runtime, so a stop signal is still heard.
+                    let (dir, rev) = (at.dir.clone(), rev.clone());
+                    let exported =
+                        tokio::task::spawn_blocking(move || artifact::at_commit(&dir, &tree, &rev))
+                            .await
+                            .map_err(|e| Error::Local(format!("exporting the commit: {e}")))??;
+                    (p, Some(exported))
                 }
             };
             let api = at.connect(&p).await?;

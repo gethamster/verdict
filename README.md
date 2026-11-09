@@ -54,7 +54,7 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 ## Highlights
 
 - **"Done" is defined first.** The obligations and the checks that prove them are frozen before the work. A frozen version never changes, and every verdict names the version it was judged against.
-- **Bound to the exact files.** A verdict names a digest of the files it judged (on a clean checkout, the git tree), so changed files need a new verdict.
+- **Bound to the exact files.** A verdict names a digest of the bytes of the files it judged, so changed files need a new verdict.
 - **No averaging.** One contradicted mandatory obligation rejects, whatever else passed. The rules are fixed and versioned.
 - **Local by default.** One binary and one SQLite file, with nothing to start. Use Postgres or a shared server when a team needs one.
 - **Made for agents.** An agent skill, a Claude Code Stop hook, and exit codes that agents and CI can act on.
