@@ -21,7 +21,7 @@ scripts/verify-contract.sh                             # contract/ matches MANIF
 DATABASE_URL=postgres://... cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector   # Postgres-backed tests
 ```
 
-Before opening a pull request, run `dagger call check`. It runs all of the above, the ClickHouse round trip and the Windows build in containers, with nothing to install but Dagger and Docker ([how](docs/ci-and-gates.md#this-repositorys-own-checks)).
+Before opening a pull request, run `dagger call check`. It runs all of the above, the ClickHouse round trip and a Windows lint in containers, with nothing to install but Dagger and Docker ([how](docs/ci-and-gates.md#this-repositorys-own-checks)).
 
 Releases are the maintainer's: don't tag or publish anything. `dagger call build --platform linux/amd64` (or `windows/amd64`) builds a release archive.
 
