@@ -1,6 +1,5 @@
 # oss-verdict
 
-[![CI](https://github.com/gethamster/oss-verdict/actions/workflows/ci.yml/badge.svg)](https://github.com/gethamster/oss-verdict/actions/workflows/ci.yml)
 [![License: Apache-2.0 with Commons Clause](https://img.shields.io/badge/license-Apache--2.0%20%2B%20Commons%20Clause-blue)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](rust-toolchain.toml)
 
