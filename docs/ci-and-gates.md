@@ -99,5 +99,8 @@ dagger call test-postgres   # or one check on its own
 | `windows` | `cargo clippy` and `cargo build` of every target for `x86_64-pc-windows-gnu`, with mingw-w64. The tests are not run: there is no Windows to run them on |
 
 - **From any CI:** give the job a container runtime, install the Dagger CLI and run `dagger call check`. Its exit code is the result.
-- Cargo's home, and a copy of the checkout with its target directory, live in Dagger cache volumes. A run after an edit rebuilds only what the edit changed, and a run on unchanged files is answered from Dagger's cache.
-- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks.
+- The cargo checks run one after another in one cache volume, which holds cargo's home, its target directory and a copy of the checkout, and they build without debug info or incremental data. A run after an edit rebuilds only what the edit changed, and a run on unchanged files is answered from Dagger's cache.
+- A cold `dagger call check` leaves about 10 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
+- To cap the cache, put `{"gc": {"maxUsedSpace": "15GB"}}` in `engine.json` in Dagger's config folder (`~/.config/dagger/` on Linux, `~/Library/Application Support/dagger/` on macOS) before the CLI creates its engine container.
+- To empty it, run `dagger core engine local-cache prune`.
+- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. An optional obligation reports the cache budget.
