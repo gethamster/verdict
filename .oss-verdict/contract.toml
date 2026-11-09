@@ -48,6 +48,12 @@ run = "dagger call windows"
 expect = "windows: ok"
 timeout_secs = 3600
 
+[[check]]
+id = "engine-cache-budget"
+run = "scripts/engine-cache-budget.sh"
+expect = "GB budget"
+timeout_secs = 3600
+
 [[obligation]]
 id = "formatted"
 claim = "Every crate is formatted as rustfmt formats it."
@@ -93,3 +99,12 @@ claim = "Every target compiles and lints clean for Windows."
 falsifier = "cargo clippy or cargo build for x86_64-pc-windows-gnu fails or warns"
 check = "windows"
 limitations = "cross-compiled with mingw-w64 in a Linux container; the tests are not run on Windows"
+
+[[obligation]]
+id = "engine-cache-within-budget"
+claim = "After `dagger call check`, Dagger's engine cache, images included, is at most 15 GB."
+falsifier = "Dagger counts more than 15 GB in the engine's cache after `dagger call check`"
+check = "engine-cache-budget"
+kind = "efficiency"
+mandatory = false
+limitations = "measures the whole engine cache, so it holds only on an engine used for these checks alone, such as a CI runner's or one pruned before a cold run. An engine that caches other work can fail it with no fault in these files, so it does not block a verdict"
