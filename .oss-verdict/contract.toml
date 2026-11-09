@@ -4,7 +4,7 @@
 # anything below, bump `version` and freeze again.
 project = "oss-verdict"
 thread = "main"
-version = 1
+version = 2
 
 [[check]]
 id = "fmt"
@@ -95,10 +95,10 @@ kind = "preservation"
 
 [[obligation]]
 id = "windows-builds"
-claim = "Every target compiles and lints clean for Windows."
-falsifier = "cargo clippy or cargo build for x86_64-pc-windows-gnu fails or warns"
+claim = "Clippy finds no warning or error in any target of the workspace for Windows."
+falsifier = "cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings reports a warning or an error"
 check = "windows"
-limitations = "cross-compiled with mingw-w64 in a Linux container; the tests are not run on Windows"
+limitations = "checked with mingw-w64 in a Linux container without linking, so a link error shows up only in the release build (dagger call build --platform windows/amd64); the tests are not run on Windows"
 
 [[obligation]]
 id = "engine-cache-within-budget"
