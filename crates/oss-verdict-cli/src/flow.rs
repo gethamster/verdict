@@ -12,7 +12,10 @@
 //! If any check could not run, the others are stopped and nothing about the
 //! files is recorded, so fixing the cause and running again works. Then it
 //! records a fresh attempt and one piece of evidence per obligation, in the
-//! contract's order, and asks the service for the verdict.
+//! contract's order, and asks the service for the verdict. With
+//! [`Options::fail_fast`], a check behind a mandatory obligation that fails
+//! stops the others too; the checks that ended are recorded, and the
+//! obligations of the ones that did not have no evidence.
 //!
 //! A [`Report`] holds the service's records as it returned them, plus this
 //! run's notes. A run *settles* its verdict only when the verdict weighed all
@@ -78,6 +81,32 @@ pub fn default_jobs() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
 }
 
+/// Whether to stop at the first fail behind a mandatory obligation:
+/// `fail_fast` (from `--fail-fast`, `true` when given without a value) if
+/// given, else `$OSS_VERDICT_FAIL_FAST` if set, else off. The flag takes
+/// `true` or `false`; the variable `1` or `true`, `0` or `false`.
+pub fn fail_fast_or_default(fail_fast: Option<String>) -> Result<bool> {
+    if let Some(value) = fail_fast {
+        return match value.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(Error::Usage(format!(
+                "--fail-fast takes no value or =true (on), or =false (off), not {value:?}"
+            ))),
+        };
+    }
+    let Some(value) = std::env::var_os("OSS_VERDICT_FAIL_FAST") else {
+        return Ok(false);
+    };
+    match value.to_string_lossy().as_ref() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        value => Err(Error::Usage(format!(
+            "$OSS_VERDICT_FAIL_FAST is 1 or true (on), or 0 or false (off), not {value:?}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The environment id this run's evidence is collected in.
@@ -89,6 +118,10 @@ pub struct Options {
     /// The most checks to run at once. They start in the order the
     /// obligations name them; with 1, each ends before the next starts.
     pub jobs: NonZeroUsize,
+    /// Once a check behind a mandatory obligation fails, which rejects
+    /// whatever the other checks find, stop the checks still running and
+    /// start no more. The verdict names the checks that did not run.
+    pub fail_fast: bool,
     /// Freeze the contract if it is not frozen yet. Only for a throwaway
     /// in-memory store.
     pub freeze: bool,
@@ -327,6 +360,9 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let path_limitations = [tools.limitation(), tools.dropped()];
     let sh = check::sh(&tools)?;
     let mut to_run: Vec<&Check> = Vec::new();
+    // A fail from one of these contradicts a mandatory obligation, which
+    // rejects whatever the other checks find.
+    let mut decisive = BTreeSet::new();
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         let check = checks.get(id).ok_or_else(|| Error::Protocol {
@@ -339,8 +375,24 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         if !to_run.iter().any(|c| c.id == id) {
             to_run.push(check);
         }
+        if o.mandatory {
+            decisive.insert(id);
+        }
     }
-    let outcomes = run_checks(&tools, &sh, &to_run, &p.dir, opts).await?;
+    let (outcomes, failed) = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, opts).await?;
+    let stopped_early = failed.map(|failed| {
+        let not_run: Vec<String> = to_run
+            .iter()
+            .filter(|c| !outcomes.contains_key(c.id.as_str()))
+            .map(|c| format!("`{}`", c.id))
+            .collect();
+        format!(
+            "the run stopped early (fail-fast) once check `{failed}` failed, so these checks \
+             were stopped or never started, and the obligations they prove have no evidence: \
+             {}",
+            not_run.join(", ")
+        )
+    });
     let (made_empty, changes): (Vec<_>, Vec<_>) = changed_since(&artifact)
         .await
         .map_err(|e| nothing_recorded(e, true))?
@@ -398,6 +450,11 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let mut stored_ids = BTreeSet::new();
     for o in &obligations {
         let producer = o.evidence_requirement.producer.clone();
+        // A check fail-fast stopped observed nothing: its obligations stay
+        // unknown.
+        let Some(outcome) = outcomes.get(producer.as_str()) else {
+            continue;
+        };
         let body = AttachEvidenceRequest {
             evidence: NewEvidence {
                 contract_id: contract.id,
@@ -412,7 +469,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 principal_issuer: ISSUER.into(),
                 principal_subject: RUNNER.into(),
                 check_run_id: None,
-                observation: outcomes[producer.as_str()].observation(),
+                observation: outcome.observation(),
                 limitations: Vec::new(),
                 collection_status: "complete".into(),
                 artifact_match: true,
@@ -443,6 +500,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             .into_iter()
             .chain(path_limitations.into_iter().flatten())
             .chain(made_empty)
+            .chain(stopped_early)
             .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run
@@ -473,14 +531,18 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
 
 /// Run `checks` in `dir`, at most `opts.jobs` at once, starting them in
 /// order. When one could not run, the ones still running are killed (with
-/// their process groups), no more start, and the error says so.
+/// their process groups), no more start, and the error says so. With
+/// `opts.fail_fast` the same happens, without an error, when a check in
+/// `decisive` fails while others are left: the outcomes are then only those
+/// of the checks that ended, and the one that failed is returned too.
 async fn run_checks<'a>(
     tools: &Tools,
     sh: &Path,
     checks: &[&'a Check],
+    decisive: &BTreeSet<&str>,
     dir: &Path,
     opts: &Options,
-) -> Result<BTreeMap<&'a str, Outcome>> {
+) -> Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>)> {
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
     let mut outcomes = BTreeMap::new();
@@ -490,17 +552,25 @@ async fn run_checks<'a>(
             running.push(async move { (c, check::run(tools, sh, c, dir, opts.echo).await) });
         }
         let Some((c, ran)) = running.next().await else {
-            return Ok(outcomes);
+            return Ok((outcomes, None));
         };
+        let others_left = !running.is_empty() || waiting.len() > 0;
         match ran {
             Ok(outcome) => {
+                let failed = matches!(outcome, Outcome::Fail { .. });
                 outcomes.insert(c.id.as_str(), outcome);
+                if opts.fail_fast && failed && others_left && decisive.contains(c.id.as_str()) {
+                    // Dropping a running check kills its process group, so
+                    // it is never taken for one that could not run.
+                    drop(running);
+                    return Ok((outcomes, Some(c.id.as_str())));
+                }
             }
             Err(e) => {
-                let stopped = if running.is_empty() && waiting.len() == 0 {
-                    ""
-                } else {
+                let stopped = if others_left {
                     ", so the other checks were stopped"
+                } else {
+                    ""
                 };
                 // Dropping a running check kills its process group.
                 drop(running);

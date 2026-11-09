@@ -299,6 +299,159 @@ async fn a_check_that_could_not_run_stops_the_others() {
     assert_eq!(size("alone"), 0, "a check started after one could not run");
 }
 
+/// Each obligation the verdict judged: its id, state and how much evidence
+/// it weighed.
+fn states(r: &flow::Report) -> Vec<(String, ObligationState, usize)> {
+    r.judged
+        .iter()
+        .map(|j| (j.obligation.id.clone(), j.state, j.evidence_ids.len()))
+        .collect()
+}
+
+/// The limitations of `r` that say its run stopped early.
+fn stopped_early(r: &flow::Report) -> Vec<&str> {
+    r.verdict
+        .verdict
+        .limitations
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.contains("stopped early"))
+        .collect()
+}
+
+#[tokio::test]
+async fn fail_fast_stops_at_a_mandatory_fail_and_rejects() {
+    use ObligationState::{Contradicted, Supported, Unknown};
+    let row = |id: &str, state: ObligationState, n: usize| (id.to_owned(), state, n);
+    // `slow`, named first, beats into a file outside the files from a
+    // background loop. `opt` fails behind an optional obligation, which does
+    // not stop the run; `bad` fails behind a mandatory one after both. With
+    // fail-fast the run rejects at once: `slow` dies with its loop, and its
+    // obligation is unknown, with no evidence and a limitation naming it.
+    let scratch = temp("ff-scratch");
+    let size = || std::fs::metadata(scratch.join("beat")).map_or(0, |m| m.len());
+    let (beat, opt_ran) = (
+        sh_path(&scratch.join("beat")),
+        sh_path(&scratch.join("opt")),
+    );
+    let dir = temp("ff-stops");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[
+            (
+                "slow",
+                &format!("(while :; do echo >> {beat}; sleep 0.2; done) & sleep 30"),
+            ),
+            ("opt", &format!("touch {opt_ran}; exit 1")),
+            (
+                "bad",
+                &format!(
+                    "until [ -s {beat} ] && [ -e {opt_ran} ]; do sleep 0.1; done; sleep 0.3; \
+                     exit 1"
+                ),
+            ),
+        ])
+        .replace("check = \"opt\"\n", "check = \"opt\"\nmandatory = false\n"),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let fail_fast = flow::Options {
+        jobs: 3.try_into().unwrap(),
+        fail_fast: true,
+        ..opts("env-a", Source::Manifest)
+    };
+    let started = std::time::Instant::now();
+    let r = flow::run(&Api::memory(), &p, &fail_fast).await.unwrap();
+    assert!(started.elapsed().as_secs() < 20, "it waited for `slow`");
+    assert_eq!(
+        (r.decision, r.settled, r.exit_code()),
+        (Decision::Reject, true, 1)
+    );
+    assert_eq!(
+        states(&r),
+        [
+            row("slow", Unknown, 0),
+            row("opt", Contradicted, 1),
+            row("bad", Contradicted, 1)
+        ]
+    );
+    let checks: Vec<_> = r
+        .evidence
+        .iter()
+        .map(|e| e.evidence.procedure_id.as_deref())
+        .collect();
+    assert_eq!(checks, [Some("opt"), Some("bad")]);
+    let said = stopped_early(&r);
+    assert!(
+        said.len() == 1 && said[0].contains("`slow`") && !said[0].contains("`opt`"),
+        "{said:?}"
+    );
+    assert!(render::markdown(&r).contains(&format!("Limitation: {}", said[0])));
+    // A write already under way may still land; then the beats stop.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = size();
+    assert!(before > 0);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(size(), before, "`slow` lived on");
+
+    // One at a time, the checks after `bad` never start. Without fail-fast
+    // they do, and nothing says the run stopped early.
+    let later = scratch.join("later");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[
+            ("first", "true"),
+            ("bad", "exit 1"),
+            ("later", &format!("touch {}", sh_path(&later))),
+        ]),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let one = flow::Options {
+        jobs: 1.try_into().unwrap(),
+        ..fail_fast
+    };
+    let r = flow::run(&Api::memory(), &p, &one).await.unwrap();
+    assert_eq!(r.decision, Decision::Reject);
+    assert!(!later.exists(), "a check started after `bad` failed");
+    assert_eq!(
+        states(&r),
+        [
+            row("first", Supported, 1),
+            row("bad", Contradicted, 1),
+            row("later", Unknown, 0)
+        ]
+    );
+    let said = stopped_early(&r);
+    assert!(
+        said.len() == 1 && said[0].contains("`later`") && !said[0].contains("`first`"),
+        "{said:?}"
+    );
+    let all = flow::Options {
+        fail_fast: false,
+        ..one.clone()
+    };
+    let r = flow::run(&Api::memory(), &p, &all).await.unwrap();
+    assert!(later.exists());
+    assert_eq!(states(&r)[2], row("later", Supported, 1));
+    assert!(stopped_early(&r).is_empty());
+
+    // With `bad` last nothing is left to stop, so fail-fast changes nothing.
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[("first", "true"), ("bad", "exit 1")]),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let mut seen = Vec::new();
+    for o in [&all, &one] {
+        let r = flow::run(&Api::memory(), &p, o).await.unwrap();
+        seen.push((r.decision, states(&r), r.verdict.verdict.limitations));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert!(seen[1].2.is_empty(), "{:?}", seen[1].2);
+}
+
 #[tokio::test]
 async fn checks_run_together_up_to_jobs_and_are_recorded_in_order() {
     // Each check counts the checks running as it starts, in a folder outside

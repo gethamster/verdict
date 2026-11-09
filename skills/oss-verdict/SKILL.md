@@ -33,6 +33,8 @@ States are never averaged, and optional obligations never block. These rules are
 
 **A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
+**In your own loop, `oss-verdict run --fail-fast`** (or `OSS_VERDICT_FAIL_FAST=1`) stops at the first fail of a check behind a mandatory obligation: it kills the checks still running, starts no more, and rejects. The verdict names the checks it stopped, and their obligations are unknown. That reject is final for those files, contract and environment, so the stopped checks never run on them: to see every failure, run without `--fail-fast` first, or change the files. A gate's run should not use it, so the gate keeps evidence from every check.
+
 On Windows, stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
 
 `oss-verdict traces THREAD` shows what a thread's OpenTelemetry traces say (model calls, tokens, cost, checks, corrections), from a service that reads them. `oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.
