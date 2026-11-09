@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "checks": {
+    "fmt": [
+      [
+        "cargo",
+        "fmt",
+        "--all",
+        "--check"
+      ]
+    ],
+    "clippy": [
+      [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--target",
+        "aarch64-apple-darwin",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    ],
+    "test": [
+      [
+        "cargo",
+        "test",
+        "--locked",
+        "--workspace",
+        "--target",
+        "aarch64-apple-darwin"
+      ]
+    ]
+  },
+  "build": [
+    [
+      "cargo",
+      "build",
+      "--locked",
+      "--release",
+      "-p",
+      "oss-verdict-cli",
+      "--target",
+      "aarch64-apple-darwin"
+    ],
+    [
+      "python3",
+      "scripts/package-release.py",
+      "--target",
+      "aarch64-apple-darwin",
+      "--output",
+      "dist-native/verdict-darwin-arm64.tar.gz"
+    ]
+  ],
+  "artifacts": "dist-native"
+}
