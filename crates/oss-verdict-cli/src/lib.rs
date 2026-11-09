@@ -14,6 +14,7 @@ pub mod demo;
 pub mod flow;
 pub mod init;
 pub mod intoto;
+pub mod memory;
 pub mod place;
 pub mod progress;
 pub mod render;

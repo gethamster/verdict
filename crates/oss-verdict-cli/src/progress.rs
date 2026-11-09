@@ -16,7 +16,6 @@
 
 use crate::check::{self, Outcome};
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The longest time without a progress line while checks run.
@@ -51,14 +50,17 @@ pub struct Progress<'a> {
     /// How long the checks that started so far waited for a free slot.
     waited: Duration,
     jobs: usize,
+    /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`, rather than the default.
+    jobs_given: bool,
     cpus: usize,
 }
 
 impl<'a> Progress<'a> {
-    /// Start counting for `checks` checks run at most `jobs` at once, and
-    /// show the header when `shown`.
-    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize) -> Self {
-        let cpus = crate::flow::default_jobs().get();
+    /// Start counting for `checks` checks run at most `jobs` at once (given
+    /// by `--jobs` or `$OSS_VERDICT_JOBS` when `jobs_given`, else the
+    /// default), and show the header when `shown`.
+    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize, jobs_given: bool) -> Self {
+        let cpus = crate::flow::cpus().get();
         let mut p = Self {
             shown,
             start: Instant::now(),
@@ -69,10 +71,11 @@ impl<'a> Progress<'a> {
             waiting: checks,
             waited: Duration::ZERO,
             jobs: jobs.get(),
+            jobs_given,
             cpus,
         };
         if shown {
-            let memory = memory()
+            let memory = crate::memory::limit()
                 .map(|m| format!(", {}", size(m)))
                 .unwrap_or_default();
             p.line(format!(
@@ -137,7 +140,7 @@ impl<'a> Progress<'a> {
         let wall = self.start.elapsed();
         // Checks that never started waited until now.
         let waited = self.waited + wall * self.waiting as u32;
-        let line = summary_line(ending, wall, waited, self.jobs, self.cpus);
+        let line = summary_line(ending, wall, waited, self.jobs, self.jobs_given, self.cpus);
         self.line(line).await;
     }
 
@@ -168,13 +171,15 @@ impl<'a> Progress<'a> {
 
 /// The summary: how the checks ended after `wall`, and how long they
 /// `waited` for a free slot in all. When they waited, it says what would run
-/// more of them at once: a higher `jobs` when it is below the `cpus`, else
-/// more CPUs.
+/// more of them at once. With `jobs` below the `cpus`: a higher `--jobs`
+/// when it was given (`jobs_given`), else more memory, since only memory
+/// holds the default below the CPUs. Otherwise more CPUs.
 fn summary_line(
     ending: Ending,
     wall: Duration,
     waited: Duration,
     jobs: usize,
+    jobs_given: bool,
     cpus: usize,
 ) -> String {
     let wall = time(wall);
@@ -186,10 +191,13 @@ fn summary_line(
     if waited < NO_WAIT {
         return format!("{how}; checks waited 0s for a free slot");
     }
-    let hint = if jobs < cpus {
+    let hint = if jobs >= cpus {
+        "more CPUs would run more of them at once"
+    } else if jobs_given {
         "a higher --jobs (or more CPUs) would run more of them at once"
     } else {
-        "more CPUs would run more of them at once"
+        "a machine with more memory would run more of them at once (the default gives each \
+         check 2 GiB, so fewer run at once than there are CPUs)"
     };
     let waited = time(waited);
     format!("{how}; checks waited {waited} in all for a free slot; {hint}")
@@ -221,121 +229,64 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The memory this process may use: the lowest cgroup v2 memory limit on its
-/// cgroup or a parent when one is below the machine's physical memory, else
-/// that. In a container, the physical memory is the whole machine's.
-fn memory() -> Option<u64> {
-    let limit = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|own| cgroup_memory_max(Path::new("/sys/fs/cgroup"), &own));
-    physical_memory().into_iter().chain(limit).min()
-}
-
-/// The lowest `memory.max` of the cgroup v2 that `own` (the text of
-/// `/proc/self/cgroup`) names and of its parents, read under `root`, where
-/// cgroup2 is mounted. In a cgroup namespace (as in a container) the cgroup
-/// may not be found under `root`; `root` is then its own. `None` when none
-/// sets a limit.
-fn cgroup_memory_max(root: &Path, own: &str) -> Option<u64> {
-    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let mut dir = root.join(path.trim_start_matches('/'));
-    if !dir.is_dir() {
-        dir = root.to_path_buf();
-    }
-    dir.ancestors()
-        .take_while(|d| d.starts_with(root))
-        .filter_map(|d| std::fs::read_to_string(d.join("memory.max")).ok())
-        .filter_map(|max| max.trim().parse().ok())
-        .min()
-}
-
-#[cfg(unix)]
-fn physical_memory() -> Option<u64> {
-    // SAFETY: sysconf only reads system values.
-    let (pages, size) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
-        )
-    };
-    (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
-}
-
-#[cfg(windows)]
-fn physical_memory() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `status` is a MEMORYSTATUSEX with its length set, as the call
-    // requires.
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_lowest_cgroup_memory_limit_counts() {
-        let root = crate::private_temp_dir("ov-cgroup-").unwrap();
-        let root = root.path();
-        let write = |dir: &str, max: &str| {
-            let d = root.join(dir);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("memory.max"), max).unwrap();
-        };
-        // A container: its own cgroup is the root, with a limit.
-        write("", "4294967296\n");
-        assert_eq!(cgroup_memory_max(root, "0::/\n"), Some(4 << 30));
-        // On a host, the lowest limit on the cgroup or a parent counts, and
-        // "max" is no limit.
-        write("user.slice", "max\n");
-        write("user.slice/app.slice", "1073741824\n");
-        write("user.slice/app.slice/run.scope", "2147483648\n");
-        let own = "0::/user.slice/app.slice/run.scope\n";
-        assert_eq!(cgroup_memory_max(root, own), Some(1 << 30));
-        // A cgroup not found under the mount is read at its root.
-        assert_eq!(cgroup_memory_max(root, "0::/elsewhere\n"), Some(4 << 30));
-        // Cgroup v1 alone, a cgroup without limits, or no cgroup: none.
-        assert_eq!(cgroup_memory_max(root, "4:memory:/user.slice\n"), None);
-        std::fs::remove_file(root.join("memory.max")).unwrap();
-        assert_eq!(cgroup_memory_max(root, "0::/user.slice\n"), None);
-        assert_eq!(cgroup_memory_max(root, ""), None);
-    }
-
-    #[test]
     fn the_summary_says_what_would_run_more_at_once_only_when_checks_waited() {
-        let s = |ending, waited_ms, jobs, cpus| {
+        let s = |ending, waited_ms, jobs, given, cpus| {
             let wall = Duration::from_secs(9);
-            summary_line(ending, wall, Duration::from_millis(waited_ms), jobs, cpus)
+            summary_line(
+                ending,
+                wall,
+                Duration::from_millis(waited_ms),
+                jobs,
+                given,
+                cpus,
+            )
         };
+        for given in [true, false] {
+            assert_eq!(
+                s(Ending::Done, 0, 4, given, 16),
+                "done in 9.0s; checks waited 0s for a free slot"
+            );
+            // A wait too short to show is none.
+            assert_eq!(
+                s(Ending::Done, 40, 1, given, 16),
+                "done in 9.0s; checks waited 0s for a free slot"
+            );
+        }
+        // A given --jobs below the CPUs: a higher --jobs would.
         assert_eq!(
-            s(Ending::Done, 0, 4, 16),
-            "done in 9.0s; checks waited 0s for a free slot"
-        );
-        // A wait too short to show is none.
-        assert_eq!(
-            s(Ending::Done, 40, 1, 16),
-            "done in 9.0s; checks waited 0s for a free slot"
-        );
-        // Fewer jobs than CPUs: a higher --jobs would. As many: more CPUs.
-        assert_eq!(
-            s(Ending::Done, 6_000, 2, 16),
+            s(Ending::Done, 6_000, 2, true, 16),
             "done in 9.0s; checks waited 6.0s in all for a free slot; a higher --jobs (or more \
              CPUs) would run more of them at once"
         );
+        // The default below the CPUs, which only memory makes it: more memory
+        // would, never a higher --jobs.
+        let memory = s(Ending::Done, 6_000, 1, false, 2);
+        assert_eq!(
+            memory,
+            "done in 9.0s; checks waited 6.0s in all for a free slot; a machine with more memory \
+             would run more of them at once (the default gives each check 2 GiB, so fewer run at \
+             once than there are CPUs)"
+        );
+        assert!(!memory.contains("--jobs"), "{memory}");
+        // As many jobs as CPUs, or more, given or not: more CPUs.
         for (jobs, cpus) in [(2, 2), (3, 2)] {
-            assert_eq!(
-                s(Ending::Done, 6_000, jobs, cpus),
-                "done in 9.0s; checks waited 6.0s in all for a free slot; more CPUs would run \
-                 more of them at once"
-            );
+            for given in [true, false] {
+                assert_eq!(
+                    s(Ending::Done, 6_000, jobs, given, cpus),
+                    "done in 9.0s; checks waited 6.0s in all for a free slot; more CPUs would run \
+                     more of them at once"
+                );
+            }
         }
         // A run that stopped says so, and gives no check a result.
-        assert!(s(Ending::FailFast, 0, 2, 2).starts_with("stopped early (fail-fast) after 9.0s;"));
-        assert!(s(Ending::CouldNotRun, 0, 2, 2).starts_with("stopped after 9.0s;"));
+        let stopped = s(Ending::FailFast, 0, 2, true, 2);
+        assert!(stopped.starts_with("stopped early (fail-fast) after 9.0s;"));
+        assert!(s(Ending::CouldNotRun, 0, 2, true, 2).starts_with("stopped after 9.0s;"));
     }
 
     #[test]

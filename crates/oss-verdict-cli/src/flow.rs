@@ -10,7 +10,9 @@
 //! files and environment.
 //! Otherwise every check runs once, several at once (see [`Options::jobs`]).
 //! If any check could not run, the others are stopped and nothing about the
-//! files is recorded, so fixing the cause and running again works. Then it
+//! files is recorded, so fixing the cause and running again works. The same
+//! goes, on Linux, when the kernel killed a process for lack of memory while
+//! the checks ran (see [`crate::memory`]), whatever they found. Then it
 //! records a fresh attempt and one piece of evidence per obligation, in the
 //! contract's order, and asks the service for the verdict. With
 //! [`Options::fail_fast`], a check behind a mandatory obligation that fails
@@ -26,6 +28,7 @@ use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Check, Project, FILE};
+use crate::memory::{self, OomKills};
 use crate::progress::{Ending, Progress};
 use crate::tools::Tools;
 use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
@@ -60,16 +63,16 @@ pub fn env_or_default(env: Option<String>) -> Result<String> {
     }
 }
 
-/// How many checks to run at once: `jobs` (from `--jobs`) if given, else
-/// `$OSS_VERDICT_JOBS` if set, else [`default_jobs`]. Either must be a whole
-/// number, 1 or more.
-pub fn jobs_or_default(jobs: Option<String>) -> Result<NonZeroUsize> {
+/// How many checks to run at once, when it is given: `jobs` (from `--jobs`)
+/// if given, else `$OSS_VERDICT_JOBS` if set. Either must be a whole number,
+/// 1 or more. `None` when neither is, for [`default_jobs`].
+pub fn jobs_given(jobs: Option<String>) -> Result<Option<NonZeroUsize>> {
     let (from, value) = match (jobs, std::env::var_os("OSS_VERDICT_JOBS")) {
         (Some(j), _) => ("--jobs", j),
         (None, Some(j)) => ("$OSS_VERDICT_JOBS", j.to_string_lossy().into_owned()),
-        (None, None) => return Ok(default_jobs()),
+        (None, None) => return Ok(None),
     };
-    value.parse().map_err(|_| {
+    value.parse().map(Some).map_err(|_| {
         Error::Usage(format!(
             "{from} takes how many checks to run at once, a whole number from 1 up (1 runs \
              them one at a time), not {value:?}"
@@ -77,9 +80,27 @@ pub fn jobs_or_default(jobs: Option<String>) -> Result<NonZeroUsize> {
     })
 }
 
-/// The number of CPUs, the most checks it makes sense to run at once.
-pub fn default_jobs() -> NonZeroUsize {
+/// The memory the default allows each check running at once.
+const MEMORY_PER_JOB: u64 = 2 << 30;
+
+/// The number of CPUs this process may use, which follows a container's CPU
+/// limit.
+pub fn cpus() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
+/// The most checks it makes sense to run at once: one per CPU, but no more
+/// than one per 2 GiB of the memory this process may use
+/// ([`memory::limit`]), and at least one.
+pub fn default_jobs() -> NonZeroUsize {
+    jobs_for(cpus(), memory::limit())
+}
+
+fn jobs_for(cpus: NonZeroUsize, memory: Option<u64>) -> NonZeroUsize {
+    let by_memory = memory.map_or(usize::MAX, |m| {
+        usize::try_from(m / MEMORY_PER_JOB).unwrap_or(usize::MAX)
+    });
+    NonZeroUsize::new(cpus.get().min(by_memory)).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// Whether to stop at the first fail behind a mandatory obligation:
@@ -119,6 +140,9 @@ pub struct Options {
     /// The most checks to run at once. They start in the order the
     /// obligations name them; with 1, each ends before the next starts.
     pub jobs: NonZeroUsize,
+    /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`; otherwise it is
+    /// [`default_jobs`], which only memory holds below the CPUs.
+    pub jobs_given: bool,
     /// Once a check behind a mandatory obligation fails, which rejects
     /// whatever the other checks find, stop the checks still running and
     /// start no more. The verdict names the checks that did not run.
@@ -380,7 +404,18 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             decisive.insert(id);
         }
     }
-    let (outcomes, failed) = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, opts).await?;
+    // On Linux, the kernel's count of OOM kills in this process's cgroup,
+    // before the first check starts and after the last one ends.
+    let oom = OomKills::start();
+    let ran = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, opts).await;
+    // A process killed for lack of memory can turn any check's result into a
+    // fail (a wrapper such as cargo or make reports the kill as its own exit
+    // status) or a pass (a pipeline can hide it), so this comes first:
+    // whatever the checks found, and before the files are read again.
+    if let Some(kills) = oom.as_ref().and_then(OomKills::since) {
+        return Err(out_of_memory(kills, ran.err().as_ref()));
+    }
+    let (outcomes, failed) = ran?;
     let stopped_early = failed.map(|failed| {
         let not_run: Vec<String> = to_run
             .iter()
@@ -530,13 +565,58 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     Ok(r)
 }
 
+/// A check that could not run, which stopped the run.
+struct Stopped<'a> {
+    id: &'a str,
+    why: check::CouldNotRun,
+    /// Other checks were running or waiting, and were stopped.
+    others_left: bool,
+}
+
+impl From<Stopped<'_>> for Error {
+    fn from(s: Stopped<'_>) -> Self {
+        let stopped = if s.others_left {
+            ", so the other checks were stopped"
+        } else {
+            ""
+        };
+        Error::Local(format!(
+            "could not run `{}` ({}){stopped}. The cause may be the files (a hang, a missing or \
+             broken script) or this machine; nothing about the files was recorded. Fix it and \
+             run again.",
+            s.id, s.why.reason
+        ))
+    }
+}
+
+/// The error of a run during whose checks the kernel killed `kills`
+/// processes for lack of memory, and `stopped` names the check that could
+/// not run, if one stopped the run.
+fn out_of_memory(kills: u64, stopped: Option<&Stopped>) -> Error {
+    let processes = if kills == 1 {
+        "1 process".to_owned()
+    } else {
+        format!("{kills} processes")
+    };
+    let check = stopped
+        .map(|s| format!(", and check `{}` could not run ({})", s.id, s.why.reason))
+        .unwrap_or_default();
+    Error::Local(format!(
+        "the machine ran out of memory while the checks ran: the kernel killed {processes} to \
+         free memory (OOM){check}. A kill can turn a check's result into a fail or a pass, so \
+         nothing about the files was recorded. Run again with --jobs 1, or on a machine with \
+         more memory."
+    ))
+}
+
 /// Run `checks` in `dir`, at most `opts.jobs` at once, starting them in
 /// order, with their progress on stderr when `opts.echo` (see
 /// [`crate::progress`]). When one could not run, the ones still running are
-/// killed (with their process groups), no more start, and the error says so.
-/// With `opts.fail_fast` the same happens, without an error, when a check in
-/// `decisive` fails while others are left: the outcomes are then only those
-/// of the checks that ended, and the one that failed is returned too.
+/// killed (with their process groups), no more start, and it is returned as
+/// the error. With `opts.fail_fast` the same happens, without an error, when
+/// a check in `decisive` fails while others are left: the outcomes are then
+/// only those of the checks that ended, and the one that failed is returned
+/// too.
 async fn run_checks<'a>(
     tools: &Tools,
     sh: &Path,
@@ -544,8 +624,8 @@ async fn run_checks<'a>(
     decisive: &BTreeSet<&str>,
     dir: &Path,
     opts: &Options,
-) -> Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>)> {
-    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs).await;
+) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
+    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs, opts.jobs_given).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
     let mut outcomes = BTreeMap::new();
@@ -581,21 +661,15 @@ async fn run_checks<'a>(
                     return Ok((outcomes, Some(c.id.as_str())));
                 }
             }
-            Err(e) => {
-                let stopped = if others_left {
-                    ", so the other checks were stopped"
-                } else {
-                    ""
-                };
+            Err(why) => {
                 // Dropping a running check kills its process group.
                 drop(running);
                 progress.summary(Ending::CouldNotRun).await;
-                return Err(Error::Local(format!(
-                    "could not run `{}` ({}){stopped}. The cause may be the files (a hang, a \
-                     missing or broken script) or this machine; nothing about the files was \
-                     recorded. Fix it and run again.",
-                    c.id, e.reason
-                )));
+                return Err(Stopped {
+                    id: c.id.as_str(),
+                    why,
+                    others_left,
+                });
             }
         }
     }
@@ -779,4 +853,53 @@ async fn report(
         settled: false,
         notes: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_runs_one_check_per_cpu_and_2_gib() {
+        let jobs = |cpus: usize, gib: Option<f64>| {
+            let memory = gib.map(|g| (g * (1u64 << 30) as f64) as u64);
+            jobs_for(NonZeroUsize::new(cpus).unwrap(), memory).get()
+        };
+        for (cpus, gib, want) in [
+            (1, 1.0, 1),
+            (1, 2.0, 1),
+            (2, 2.0, 1),
+            (2, 4.0, 2),
+            (4, 8.0, 4),
+            (8, 7.0, 3),
+            (8, 12.2, 6),
+            (16, 128.0, 16),
+            (4, 0.5, 1),
+        ] {
+            assert_eq!(jobs(cpus, Some(gib)), want, "{cpus} CPUs, {gib} GiB");
+        }
+        // Memory unknown: the CPUs alone.
+        assert_eq!(jobs(8, None), 8);
+    }
+
+    #[test]
+    fn running_out_of_memory_says_how_many_were_killed_and_what_to_try() {
+        let text = out_of_memory(2, None).to_string();
+        assert!(text.starts_with("the machine ran out of memory while the checks ran"));
+        assert!(text.contains("killed 2 processes"), "{text}");
+        assert!(text.contains("--jobs 1"), "{text}");
+        assert!(!text.contains('\n'), "{text}");
+        let stopped = Stopped {
+            id: "tests",
+            why: check::CouldNotRun {
+                reason: "stopped by SIGKILL (exit 137)".into(),
+            },
+            others_left: false,
+        };
+        let text = out_of_memory(1, Some(&stopped)).to_string();
+        assert!(
+            text.contains("killed 1 process to free memory (OOM), and check `tests` could not run (stopped by SIGKILL (exit 137))"),
+            "{text}"
+        );
+    }
 }
