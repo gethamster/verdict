@@ -1,6 +1,5 @@
 # oss-verdict
 
-[![CI](https://github.com/gethamster/oss-verdict/actions/workflows/ci.yml/badge.svg)](https://github.com/gethamster/oss-verdict/actions/workflows/ci.yml)
 [![License: Apache-2.0 with Commons Clause](https://img.shields.io/badge/license-Apache--2.0%20%2B%20Commons%20Clause-blue)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](rust-toolchain.toml)
 
@@ -64,32 +63,14 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 
 ## Install
 
-### Prebuilt binaries
-
-Each GitHub release carries `oss-verdict` and `oss-verdict-server` archives for macOS, Linux and Windows, with installers and SHA-256 checksums. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04 or newer); musl and Alpine are not supported yet. To install `oss-verdict` from the latest release into `~/.cargo/bin`:
+With Rust 1.85 or newer, install the command, and the server if you run the service:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gethamster/oss-verdict/releases/latest/download/oss-verdict-cli-installer.sh | sh
+cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
+cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-server
 ```
 
-While the repository is private, those URLs need GitHub auth. Download from the latest release with the [GitHub CLI](https://cli.github.com) instead, using your target (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`):
-
-```sh
-gh release download --repo gethamster/oss-verdict --pattern 'oss-verdict-cli-aarch64-apple-darwin.tar.gz*'
-shasum -a 256 -c oss-verdict-cli-aarch64-apple-darwin.tar.gz.sha256
-tar xzf oss-verdict-cli-aarch64-apple-darwin.tar.gz
-```
-
-On Linux, `sha256sum -c` works in place of `shasum -a 256 -c`. Then put `oss-verdict-cli-aarch64-apple-darwin/oss-verdict` on your `PATH`. The server ships the same way, as `oss-verdict-server-<target>.tar.gz`.
-
-### From source
-
-With Rust 1.85 or newer, from a clone:
-
-```sh
-git clone https://github.com/gethamster/oss-verdict
-cargo install --locked --path oss-verdict/crates/oss-verdict-cli
-```
+While the repository is private, cargo needs your git credentials for it: set `CARGO_NET_GIT_FETCH_WITH_CLI=true` so that it fetches with the `git` command.
 
 It needs a POSIX shell, and git for projects under git. It works on macOS, Linux, WSL and Windows, where it needs [Git for Windows](https://gitforwindows.org) for `sh`.
 

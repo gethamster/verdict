@@ -419,7 +419,10 @@ rm /tmp/{archive}
     def build(
         self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]
     ) -> dagger.Directory:
-        """Build the release archive for linux/amd64 or windows/amd64."""
+        """Build the release archive for linux/amd64 or windows/amd64.
+
+        It holds `oss-verdict`, `oss-verdict-server` and LICENSE.
+        """
         if platform == "windows/amd64":
             return self._build_windows(source)
         if platform != "linux/amd64":
@@ -431,18 +434,19 @@ rm /tmp/{archive}
             .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
             .with_workdir("/src")
             .with_exec(["sh", "-ec", """
-cargo build --locked --release -p oss-verdict-cli
+cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server
 mkdir -p /out /package
 install -m 755 target/release/oss-verdict /package/oss-verdict
+install -m 755 target/release/oss-verdict-server /package/oss-verdict-server
 install -m 644 LICENSE /package/LICENSE
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /package -cf /tmp/verdict.tar oss-verdict LICENSE
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /package -cf /tmp/verdict.tar oss-verdict oss-verdict-server LICENSE
 gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
 """])
             .directory("/out")
         )
 
     def _build_windows(self, source: dagger.Directory) -> dagger.Directory:
-        """verdict-windows-amd64.zip: oss-verdict.exe and LICENSE, cross-built with mingw-w64.
+        """verdict-windows-amd64.zip: oss-verdict.exe, oss-verdict-server.exe and LICENSE, cross-built with mingw-w64.
 
         Built in a linux/amd64 container like the Linux release, whatever the host,
         and without a timestamp, so the same files give the same archive. The
@@ -465,8 +469,8 @@ gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
                 "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS", "-C link-arg=-Wl,--no-insert-timestamp"
             )
             .with_exec(["sh", "-ec", f"""
-cargo build --locked --release -p oss-verdict-cli --target {WINDOWS_TARGET}
-python3 scripts/package-release.py --target {WINDOWS_TARGET} --output /out/verdict-windows-amd64.zip
+cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server --target {WINDOWS_TARGET}
+python3 scripts/package-release.py --target {WINDOWS_TARGET} --bin oss-verdict --bin oss-verdict-server --output /out/verdict-windows-amd64.zip
 rm -rf target /usr/local/cargo/registry
 """])
             .directory("/out")
