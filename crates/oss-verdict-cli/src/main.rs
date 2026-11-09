@@ -78,6 +78,9 @@ enum Command {
     /// rejects. Like any verdict, that reject is final for these files,
     /// contract and environment, so the stopped checks never run on them: to
     /// see every failure, run without --fail-fast first, or change the files.
+    /// On Linux, if the kernel killed a process because memory ran out while
+    /// the checks ran, nothing is recorded either: run again with --jobs 1,
+    /// or with more memory.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
@@ -86,7 +89,7 @@ enum Command {
         #[arg(long, short)]
         quiet: bool,
         /// How many checks to run at once. Default: $OSS_VERDICT_JOBS, else
-        /// the number of CPUs
+        /// the number of CPUs, but no more than one per 2 GiB of memory
         #[arg(long, short, value_name = "N")]
         jobs: Option<String>,
         /// Stop at the first fail of a check behind a mandatory obligation:

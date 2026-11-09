@@ -16,7 +16,6 @@
 
 use crate::check::{self, Outcome};
 use std::num::NonZeroUsize;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The longest time without a progress line while checks run.
@@ -58,7 +57,7 @@ impl<'a> Progress<'a> {
     /// Start counting for `checks` checks run at most `jobs` at once, and
     /// show the header when `shown`.
     pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize) -> Self {
-        let cpus = crate::flow::default_jobs().get();
+        let cpus = crate::flow::cpus().get();
         let mut p = Self {
             shown,
             start: Instant::now(),
@@ -72,7 +71,7 @@ impl<'a> Progress<'a> {
             cpus,
         };
         if shown {
-            let memory = memory()
+            let memory = crate::memory::limit()
                 .map(|m| format!(", {}", size(m)))
                 .unwrap_or_default();
             p.line(format!(
@@ -221,89 +220,9 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The memory this process may use: the lowest cgroup v2 memory limit on its
-/// cgroup or a parent when one is below the machine's physical memory, else
-/// that. In a container, the physical memory is the whole machine's.
-fn memory() -> Option<u64> {
-    let limit = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|own| cgroup_memory_max(Path::new("/sys/fs/cgroup"), &own));
-    physical_memory().into_iter().chain(limit).min()
-}
-
-/// The lowest `memory.max` of the cgroup v2 that `own` (the text of
-/// `/proc/self/cgroup`) names and of its parents, read under `root`, where
-/// cgroup2 is mounted. In a cgroup namespace (as in a container) the cgroup
-/// may not be found under `root`; `root` is then its own. `None` when none
-/// sets a limit.
-fn cgroup_memory_max(root: &Path, own: &str) -> Option<u64> {
-    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let mut dir = root.join(path.trim_start_matches('/'));
-    if !dir.is_dir() {
-        dir = root.to_path_buf();
-    }
-    dir.ancestors()
-        .take_while(|d| d.starts_with(root))
-        .filter_map(|d| std::fs::read_to_string(d.join("memory.max")).ok())
-        .filter_map(|max| max.trim().parse().ok())
-        .min()
-}
-
-#[cfg(unix)]
-fn physical_memory() -> Option<u64> {
-    // SAFETY: sysconf only reads system values.
-    let (pages, size) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
-        )
-    };
-    (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
-}
-
-#[cfg(windows)]
-fn physical_memory() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `status` is a MEMORYSTATUSEX with its length set, as the call
-    // requires.
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_lowest_cgroup_memory_limit_counts() {
-        let root = crate::private_temp_dir("ov-cgroup-").unwrap();
-        let root = root.path();
-        let write = |dir: &str, max: &str| {
-            let d = root.join(dir);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("memory.max"), max).unwrap();
-        };
-        // A container: its own cgroup is the root, with a limit.
-        write("", "4294967296\n");
-        assert_eq!(cgroup_memory_max(root, "0::/\n"), Some(4 << 30));
-        // On a host, the lowest limit on the cgroup or a parent counts, and
-        // "max" is no limit.
-        write("user.slice", "max\n");
-        write("user.slice/app.slice", "1073741824\n");
-        write("user.slice/app.slice/run.scope", "2147483648\n");
-        let own = "0::/user.slice/app.slice/run.scope\n";
-        assert_eq!(cgroup_memory_max(root, own), Some(1 << 30));
-        // A cgroup not found under the mount is read at its root.
-        assert_eq!(cgroup_memory_max(root, "0::/elsewhere\n"), Some(4 << 30));
-        // Cgroup v1 alone, a cgroup without limits, or no cgroup: none.
-        assert_eq!(cgroup_memory_max(root, "4:memory:/user.slice\n"), None);
-        std::fs::remove_file(root.join("memory.max")).unwrap();
-        assert_eq!(cgroup_memory_max(root, "0::/user.slice\n"), None);
-        assert_eq!(cgroup_memory_max(root, ""), None);
-    }
 
     #[test]
     fn the_summary_says_what_would_run_more_at_once_only_when_checks_waited() {
