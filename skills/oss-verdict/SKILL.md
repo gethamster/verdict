@@ -25,7 +25,7 @@ States are never averaged, and optional obligations never block. These rules are
    - `2` undecided: from `run`, another run of these files issued the verdict first (run again to read it); from `show`, these files have no verdict yet. Evidence posted through the service's API can also leave an obligation unknown or inconclusive; the output says which.
    - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
    - `4` unavailable: the store or service could not be reached; retry.
-6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, and `--commit REV` reads the verdict for a commit's files without checking it out.
+6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, and `--commit REV` reads the verdict for a commit's files without touching your work tree (REV is checked out into a private temporary folder).
 
 **When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
 
@@ -61,9 +61,9 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 
 - Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
 - `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name, or keep the has-tests check `init` writes.
-- A check's commands may come from PATH directories inside the project (an activated `.venv`, say); the verdict lists those directories as a limitation. Relative PATH entries are dropped.
+- A check's commands may come from PATH directories inside the judged files (the git work tree holding the project, else the project), such as an activated `.venv`; the verdict lists those directories as a limitation. Relative PATH entries are dropped, and the verdict lists them too.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
-- Commit lock files, and git-ignore build output. If a check creates or changes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
+- Commit lock files, and git-ignore build output. If a check creates, changes or deletes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
 - Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:
   - secrets or credentials in output;
   - unusual inputs: paths, URLs, empty values, values out of range;

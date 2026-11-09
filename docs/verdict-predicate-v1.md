@@ -5,40 +5,59 @@
 ```json
 {
   "_type": "https://in-toto.io/Statement/v1",
-  "subject": [{ "name": "my-project", "digest": { "gitTree": "9f2c…" } }],
+  "subject": [{ "name": "my-project", "digest": { "ossVerdictManifestSha256": "9f2c…" } }],
   "predicateType": "https://github.com/gethamster/oss-verdict/blob/main/docs/verdict-predicate-v1.md",
-  "predicate": { "verdict": {}, "contract": {}, "evidence": [] }
+  "predicate": { "verdict": {}, "contract": {}, "evidence": [], "commit": "4e1a…" }
 }
 ```
 
-The statement has the standard fields `_type`, `subject`, `predicateType` and `predicate`. The `predicate` holds three records exactly as the service returned them: the `verdict`, the frozen `contract` it was judged under, and the `evidence` it weighed. Only the `subject` is computed by the CLI, from the files. The verdict's `artifact_digest` must match it, and the CLI refuses to print a statement where it does not.
+The statement has the standard fields `_type`, `subject`, `predicateType` and `predicate`. The `predicate` holds three records exactly as the service returned them: the `verdict`, the frozen `contract` it was judged under, and the `evidence` it weighed. Only the `subject` is computed by the CLI, from the files. The verdict's `artifact_digest` must match it, and the CLI refuses to print a statement where it does not. `commit`, when there is one, is informational: the commit checked out where the files were read (or the one `show --commit` exported); the files may differ from it, and only the subject identifies them.
 
 The statement is unsigned. To sign it, wrap it in a [DSSE envelope](https://github.com/secure-systems-lab/dsse/blob/master/envelope.md) with `payloadType` `application/vnd.in-toto+json`, or in a Sigstore bundle. A consumer should also pin the contract `digest` it expects: the contract's checks are commands chosen by whoever wrote the contract.
 
 ## Subject
 
-One entry. `name` is the contract's project. `digest` has one key:
+One entry. `name` is the contract's project. `digest` has one key, `ossVerdictManifestSha256`: the hex part of the verdict's `artifact_digest`, which hashes a manifest of the files exactly as they were on disk (below). It is not the standard `sha256` key, because it is not a hash of one file's bytes.
 
-- `gitTree`, in a git work tree: the lowercase hex id of the tree git would write if every change to files git does not ignore were staged, with line endings converted as the repository's own settings say (`core.autocrlf`, `.gitattributes`). That is tracked files, including ones that now match `.gitignore`, plus untracked files that are not ignored; files flagged `assume-unchanged` or `skip-worktree` are looked at like any other. On a clean checkout it equals `git rev-parse HEAD^{tree}`. A nested repository or submodule counts at its checked-out commit; with uncommitted changes inside it, the CLI refuses to judge. Ignored files present before the checks are not covered, and the verdict names them in its `limitations`.
-- `ossVerdictManifestSha256`, outside git: the hex part of the verdict's `artifact_digest`, which hashes a manifest of the files (below). It is not the standard `sha256` key, because it is not a hash of one file's bytes.
+The files are everything under the judged root: the top of the git work tree holding the project, else the project directory. Every regular file and symlink and every empty folder is an entry; nothing git converts, filters or caches plays a part. Left out are each repository's own `.git`, untracked files git ignores (asked of the judged repository and of each one nested in it), and pipes, sockets and devices; a name that is not UTF-8 and not ignored is refused. The verdict's `limitations` name all of these but the `.git` folders, and also empty folders git doesn't track and submodules not checked out. A verdict from a fresh CI clone has none, unless the commit has submodules or CI checks out Git LFS pointers. After the checks the CLI reads the files again and compares them with what it hashed, so the subject is the files the checks ran on, unless a check changed a file and put it back before it ended.
+
+`oss-verdict show --commit REV` takes the same digest of a commit: it checks REV out into a private temporary folder as `git clone` on that machine would write it (the machine's global and system git config and the commit's own attributes, never the repository's own config), and digests that. So a gate finds CI's verdict for a commit when both check out files the same way: the same OS family and line-ending settings, and, in a repository with Git LFS files, the same smudging.
 
 ### Recompute the subject
 
-Run this from the top of the work tree, with git 2.31 or later. It prints the `gitTree` value and leaves the real index and your shell as they were:
+On a fresh clone (no ignored files, so nothing to leave out but `.git`), from the top of the work tree, this prints the subject's hex value. It needs Python 3, not git:
 
-```sh
-(
-  real="$(git rev-parse --path-format=absolute --git-path index)"
-  tmp="$(mktemp -d)"
-  [ -f "$real" ] && cp "$real" "$tmp/index"
-  export GIT_INDEX_FILE="$tmp/index"
-  set -- -c core.safecrlf=false -c core.fsmonitor=false -c core.untrackedCache=false
-  git "$@" ls-files -z | git "$@" update-index --no-assume-unchanged -z --stdin
-  git "$@" ls-files -z | git "$@" update-index --no-skip-worktree -z --stdin
-  git "$@" add --all
-  git "$@" write-tree
-  rm -rf "$tmp"
-)
+```python
+import hashlib, json, os, stat
+
+entries = []
+
+def walk(rel):
+    names = os.listdir(rel or ".")
+    if rel and not names:
+        entries.append({"path": rel, "mode": "040000"})
+    for name in names:
+        if name == ".git":
+            continue
+        path = f"{rel}/{name}" if rel else name
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path).replace(os.sep, "/")
+            digest = hashlib.sha256(os.fsencode(target)).hexdigest()
+            entries.append({"path": path, "mode": "120000", "sha256": digest})
+        elif stat.S_ISDIR(st.st_mode):
+            walk(path)
+        elif stat.S_ISREG(st.st_mode):
+            run = os.name != "nt" and st.st_mode & 0o100
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            entries.append({"path": path, "mode": "100755" if run else "100644", "sha256": digest})
+
+walk("")
+entries.sort(key=lambda e: e["path"].encode())
+body = {"digest_version": 2, "kind": "manifest", "entries": entries}
+canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+print(hashlib.sha256(b"oss-verdict.artifact\0" + canon.encode()).hexdigest())
 ```
 
 ## Artifact digest
@@ -49,10 +68,9 @@ The verdict's `artifact_digest` is
 "sha256:" + hex(SHA-256("oss-verdict.artifact" || 0x00 || JCS(body)))
 ```
 
-where JCS is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON and `body` is one of:
+where JCS is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON and `body` is `{"digest_version": 2, "kind": "manifest", "entries": [{"path", "mode", "sha256"}, …]}`: one entry per file, symlink and empty folder, sorted by the bytes of `path`. `path` is relative to the judged root, `/`-separated, as the name is on disk (a `\` in a name is kept, except on Windows, where it separates folders), and UTF-8 (files with a name that is not, unless it is ignored, are not judged). `mode` is `100644`, `100755` (the owner may execute it; Windows files never are), `120000` (symlink) or `040000` (empty folder). `sha256` is the hex SHA-256 of the bytes, or of a symlink's target path; an empty folder has none.
 
-- `{"digest_version": 1, "kind": "git_tree", "object_format": "sha1", "tree": "<gitTree>"}`, where `object_format` is `sha1` or `sha256`, as `git rev-parse --show-object-format` prints it;
-- `{"digest_version": 1, "kind": "manifest", "files": [{"path", "mode", "sha256"}, …]}`. This is one entry per file under the directory, sorted by `path`, skipping anything named `.git`. `path` is relative and `/`-separated. `mode` is `100644`, `100755` (any execute bit) or `120000` (symlink). `sha256` is the hex SHA-256 of the content, or of the symlink's target path. Paths must be UTF-8, and other file types are refused.
+Older verdicts have `digest_version` 1. In a git work tree its body was `{"digest_version": 1, "kind": "git_tree", "object_format": "sha1", "tree": "<id>"}`, the id of the tree git would write if every change were staged (line endings converted as the repository said), and the statement's subject key was `gitTree`. Outside git it was `{"digest_version": 1, "kind": "manifest", "files": [{"path", "mode", "sha256"}, …]}`. A version 1 digest never equals a version 2 one, so files judged under it are judged again.
 
 ## Predicate
 

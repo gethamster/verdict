@@ -176,9 +176,39 @@ async fn digest(p: &Project, source: Source) -> Result<Artifact> {
         .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
 }
 
+/// `e`, from reading the files, saying that nothing was recorded, and, when
+/// it came after the checks, so.
+fn nothing_recorded(e: Error, after_checks: bool) -> Error {
+    let note = |m: String| {
+        let m = if after_checks {
+            format!("after the checks, reading the files again: {m}")
+        } else {
+            m
+        };
+        let sep = if m.ends_with('.') { " " } else { ". " };
+        format!("{m}{sep}Nothing was recorded.")
+    };
+    match e {
+        Error::Usage(m) => Error::Usage(note(m)),
+        Error::Local(m) => Error::Local(note(m)),
+        e => e,
+    }
+}
+
+/// What the checks changed in the files `artifact` was digested from, read
+/// off the async runtime too.
+async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
+    let before = artifact.clone();
+    tokio::task::spawn_blocking(move || artifact::changed_since(&before))
+        .await
+        .map_err(|e| Error::Local(format!("comparing the files after the checks: {e}")))?
+}
+
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let (contract, contract_raw) = frozen(api, p, opts).await?;
-    let artifact = digest(p, opts.source).await?;
+    let artifact = digest(p, opts.source)
+        .await
+        .map_err(|e| nothing_recorded(e, false))?;
     if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {
         let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
         r.notes.push(format!(
@@ -204,7 +234,11 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let mut could_not_run = Vec::new();
-    let sh = check::sh(&p.dir)?;
+    // One view of PATH for the whole run: the sh, the checks' PATH and the
+    // limitation naming the folders inside the files all come from it.
+    let tools = Tools::for_files(&p.dir)?;
+    let path_limitations = [tools.limitation(), tools.dropped()];
+    let sh = check::sh(&tools)?;
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
         if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
@@ -217,7 +251,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 o.id
             ),
         })?;
-        match check::run(&sh, check, &p.dir, opts.echo).await {
+        match check::run(&tools, &sh, check, &p.dir, opts.echo).await {
             Ok(outcome) => {
                 outcomes.insert(id, outcome);
             }
@@ -236,9 +270,20 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             list.join(", ")
         )));
     }
-    let after = digest(p, opts.source).await?;
-    if after.digest() != artifact.digest() {
-        let changes = artifact::changed(&artifact, &after);
+    let (made_empty, changes): (Vec<_>, Vec<_>) = changed_since(&artifact)
+        .await
+        .map_err(|e| nothing_recorded(e, true))?
+        .into_iter()
+        .partition(|c| c.how == artifact::How::EmptyFolder);
+    // Empty folders a check made are its output, as ignored files are.
+    let made_empty = (!made_empty.is_empty()).then(|| {
+        let paths: Vec<&str> = made_empty.iter().map(|c| c.path.as_str()).collect();
+        format!(
+            "the checks created empty folders, which the artifact digest does not cover: {}",
+            paths.join(", ")
+        )
+    });
+    if !changes.is_empty() {
         let list: Vec<String> = changes.iter().map(ToString::to_string).collect();
         let fix = if changes.iter().all(|c| c.how == artifact::How::Created) {
             "Commit the new files if they belong to the project (a lock file usually does), \
@@ -301,7 +346,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 collection_status: "complete".into(),
                 artifact_match: true,
             },
-            artifact_kind: artifact.kind_name().into(),
+            artifact_kind: "manifest".into(),
             artifact_ref: None,
         };
         let stored = api
@@ -323,9 +368,10 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         principal_issuer: ISSUER.into(),
         principal_subject: RUNNER.into(),
         limitations: artifact
-            .limitation()
+            .limitations()
             .into_iter()
-            .chain(Tools::for_files(&p.dir).limitation())
+            .chain(path_limitations.into_iter().flatten())
+            .chain(made_empty)
             .collect(),
     };
     // A conflict (or a replay, which this run never sends) means another run
@@ -385,7 +431,7 @@ pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<O
 }
 
 /// The verdict for `artifact` in `env`, if there is one: for example the
-/// files of a commit, from [`artifact::at_tree`].
+/// files of a commit, from [`artifact::at_commit`].
 pub async fn show_artifact(
     api: &Api,
     p: &Project,
