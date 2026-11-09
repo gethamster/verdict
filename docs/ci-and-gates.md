@@ -4,14 +4,33 @@ oss-verdict knows nothing about GitHub or any other git host. It gives an exit c
 
 ## Two setups
 
-- **A shared service (a real gate).** An [`oss-verdict-server`](server.md) keeps contracts frozen before the work. CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So a change cannot write a new definition of "done". It could still point its contract file at a different frozen one, such as an older version, so a gate also checks that the contract file is the one on the protected branch (below).
+- **A shared service (a real gate).** An [`oss-verdict-server`](server.md) with [credentials](server.md#authentication) keeps contracts frozen before the work, and one trusted caller issues the verdicts the gate reads ([below](#how-a-gates-verdicts-are-made)). CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`, send a token from `$OSS_VERDICT_TOKEN`, and name the token's organization with `--tenant` or `$OSS_VERDICT_TENANT`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So a change cannot write a new definition of "done". It could still point its contract file at a different frozen one, such as an older version, so a gate also checks that the contract file is the one on the protected branch ([below](#a-merge-gate-on-any-git-server)).
 - **No service (a report).** `oss-verdict run --store memory` freezes the contract from the checkout and runs it. Nothing is kept, and a change can edit its own contract, so treat the result as a report, not a gate.
+
+## How a gate's verdicts are made
+
+A verdict is final for its contract, files and environment: the first one issued is the one every later run and every gate reads. So a gate must know who issued it.
+
+1. **One trusted caller, bound to the gate's environment.** Give the gate's runner a credential such as `{"caller_id": "ci-gate", "tenant_id": "acme", "token_sha256": "…", "allowed_operations": ["read", "attempt:write", "evidence:write", "verdict:issue"], "environments": ["ci-gate"]}`, and give no other credential `evidence:write` or `verdict:issue` for `ci-gate`. A credential without `environments` writes for every environment, the gate's included, so bind every other writing credential to environments of its own.
+2. **A job the change cannot edit.** The runner's job comes from the protected branch (on GitHub, a workflow read from the base branch) or from a runner the platform operates outside the repository. A job defined in the change's own workflow file can use its token as it likes.
+3. **Checks in containers without the token.** The change's code runs only inside containers that do not get the token, so only the `oss-verdict` process, which records the evidence and asks for the verdict, holds it ([where the token lives](#where-the-token-lives)).
+4. **The gate reads only that caller's verdicts.** It always passes `--issued-by ci-gate` (or `$OSS_VERDICT_ISSUED_BY`) to `show`, which then exits 2 with "no verdict issued by ci-gate for these files" for a verdict anyone else issued.
+5. **Everyone else reports.** Pull request jobs, pull requests from forks and coding agents use `--store memory`, or a credential bound to a different environment (such as `"environments": ["pr"]`). Never give them `evidence:write` or `verdict:issue` for the gate's environment.
+
+Withholding `contract:freeze` alone is not enough. A token that can run `oss-verdict run` can also post passing evidence for failing files through the API and issue a verdict, and that verdict would then be the one the honest run reprints. What makes the gate honest is that only the trusted caller can write for its environment, and that the gate reads only that caller's verdicts.
+
+## Where the token lives
+
+- Put each token in the CI system's secret store, and set `OSS_VERDICT_TOKEN` only on the step that runs `oss-verdict`. Never pass it on a command line or in the `--server` URL, where other processes and logs can read it; the CLI refuses a URL with a user or password.
+- **Removing the token from the checks' environment is not a boundary.** oss-verdict takes `OSS_VERDICT_TOKEN` out of the environment of every check it runs, but on a shared runner a process can read its parent's environment. When the token and the checks share a job, write each check's `run` to start a container that does not get the token (with [Dagger](https://dagger.io), say, or `docker run --rm -v "$PWD":/src -w /src IMAGE COMMAND`, without `-e OSS_VERDICT_TOKEN`), so the change's code never runs beside it. A check that runs a script from the checkout on the runner itself hands the change the token.
+- The container sees the checkout, so check out without leaving credentials in `.git/config` (`persist-credentials: false` on GitHub).
+- **Pull requests from forks get no secrets on GitHub**, so they have no token. They can only be judged report-only, with `--store memory`.
 
 ## Any CI
 
 ```sh
 out=$(mktemp)                            # outside the checkout
-oss-verdict run --env ci-linux > "$out"   # with $OSS_VERDICT_SERVER set
+oss-verdict run --env ci-gate > "$out"   # with $OSS_VERDICT_SERVER, $OSS_VERDICT_TENANT and $OSS_VERDICT_TOKEN set
 code=$?
 cat "$out"
 exit $code
@@ -20,53 +39,89 @@ exit $code
 - **Write the verdict outside the checkout.** The shell creates the output file before oss-verdict starts, so a file inside the checkout becomes part of the files being judged.
 - **Name the environment** with `--env`, so a gate can ask for that environment's verdict.
 - **Run on a fresh clone.** The judged files are then exactly the commit as this machine checks it out, which is what `show --commit` takes of it. The verdict lists no limitations, unless the commit has submodules or CI checks out Git LFS pointers ([below](#a-merge-gate-on-any-git-server)).
-- Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup, 4 retry.
+- `run` first asks the service who the token belongs to, and exits 3 with nothing recorded when its credential lacks an operation `run` needs, is for another organization, or is bound to other environments.
+- Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup (including a token the service refused), 4 retry.
 
-## GitHub Actions (non-blocking)
+## GitHub Actions
+
+### A report on every pull request
 
 ```yaml
-name: verdict
-on: [pull_request, push]
+name: verdict-report
+on: [pull_request]
 permissions:
   contents: read
 jobs:
-  verdict:
+  report:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          # The PR's own commit, not GitHub's merge preview, so a gate can find its verdict.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Install oss-verdict
         run: cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
-      - name: Verdict
+      - name: Verdict (report)
         continue-on-error: true   # report the verdict, never block the merge
-        env:
-          OSS_VERDICT_SERVER: ${{ vars.OSS_VERDICT_SERVER }}
         run: |
           set +e
-          oss-verdict run --env ci-linux > "$RUNNER_TEMP/verdict.md"
+          oss-verdict run --store memory --env pr > "$RUNNER_TEMP/verdict.md"
           code=$?
           cat "$RUNNER_TEMP/verdict.md" >> "$GITHUB_STEP_SUMMARY"
           exit $code
 ```
 
-- The verdict appears in the run's summary. The job stays green whatever the verdict. Remove `continue-on-error` if a reject should show as a failed check.
-- The runner must reach the service. A service on a private network needs a self-hosted runner on that network. Without one, use `--store memory` and treat the result as a report.
+- It runs the change's own workflow file and code, forks included, so it holds no token and keeps nothing.
+- The verdict appears in the run's summary. Remove `continue-on-error` if a reject should show as a failed check.
+
+### The gate's runner
+
+```yaml
+name: verdict-gate
+on: pull_request_target   # this file is read from the base branch, so a change cannot edit it
+permissions:
+  contents: read
+jobs:
+  gate:
+    # Pull requests from forks get the report, not the gate.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: verdict-gate   # holds the gate's token; let only the protected branch use it
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The PR's own commit, not GitHub's merge preview, so the gate can find its verdict.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install oss-verdict
+        run: cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
+      - name: Verdict
+        env:
+          OSS_VERDICT_SERVER: ${{ vars.OSS_VERDICT_SERVER }}
+          OSS_VERDICT_TENANT: acme
+          OSS_VERDICT_TOKEN: ${{ secrets.OSS_VERDICT_GATE_TOKEN }}   # ci-gate, bound to the ci-gate environment
+        run: oss-verdict run --env ci-gate > "$RUNNER_TEMP/verdict.md"
+```
+
+- This job has your secrets and checks out the change's code, so every check in the frozen contract must run that code in a container without the token ([where the token lives](#where-the-token-lives)).
+- oss-verdict is installed from its own repository, never from the checkout.
+- Keep the gate's token in an environment whose deployment branches are only the protected branch, so a workflow the change adds cannot name it.
+- The runner must reach the service. A service on a private network needs a self-hosted runner on that network.
 - Until there are prebuilt binaries, the install step builds from source. That needs read access to this repository while it is private.
 
 ## A merge gate on any git server
 
-Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to a self-hosted git server or a bare repository), read the verdict for that exact commit:
+Wherever a commit is promoted (a required check, a merge queue, a server-side hook, or the job that pushes `main` to a self-hosted git server or a bare repository), read the trusted caller's verdict for that exact commit:
 
 ```sh
 # BASE is the protected branch's current commit. The contract must be the one on
 # that branch: a change to it is reviewed and frozen on its own (see below).
 git -C REPO diff --quiet "$BASE" "$COMMIT" -- .oss-verdict/contract.toml || exit 3
-oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_SERVER set
-# Promote only on exit 0.
+oss-verdict show --commit "$COMMIT" --env ci-gate --issued-by ci-gate REPO
+# With $OSS_VERDICT_SERVER, $OSS_VERDICT_TENANT and a read-only $OSS_VERDICT_TOKEN. Promote only on exit 0.
 ```
 
+- `--issued-by ci-gate` makes a verdict that anyone but `ci-gate` issued count as none (exit 2).
 - A change to the contract fails this check by design. Freeze the new version, then merge that change through review without this gate; the next commit is judged under it.
 - For a project in a subdirectory, use its path (`sub/.oss-verdict/contract.toml`) and pass `--contract sub/.oss-verdict/contract.toml REPO`.
 - `REPO` is a work tree or a bare repository, and is left as it is. `show --commit` checks the commit out into a private temporary folder (beside REPO's objects, else in the system's temporary folder) as `git clone` on this machine would, digests those files, and removes them. Its contract is read from the commit. This costs about what a checkout does, since the whole commit is written to disk: 2 to 4 seconds for 20,000 files, and as much disk space as their checkout (236 MB in one such repository).
@@ -75,16 +130,17 @@ oss-verdict show --commit "$COMMIT" --env ci-linux REPO    # with $OSS_VERDICT_S
 - **Submodules.** `show --commit` writes each submodule as an empty folder, as a clone without `--recurse-submodules` does. A CI that checks submodules out (`submodules: true`) judges files the gate never has, so the gate never finds that verdict. Check out without them: every verdict then names the submodules as a limitation, since the checks did not see their files, and a change to only a submodule's commit keeps the digest.
 - **Partial clones.** A clone made with `--filter` lacks most commits' files, and `show --commit` fetches nothing: it says so and exits 3. Fetch the commit (`git -C REPO fetch origin COMMIT`) or use a full clone.
 - A commit whose paths are one file on this machine's file system (they differ only in case or Unicode normalization) is refused with exit 3: no checkout here holds all of its files. Run the gate on a file system that keeps them apart, as CI's does.
-- `show` runs no checks. It reads the verdict that CI recorded for those files in that environment.
-- Exit 2 means no accept or reject for that commit in that environment: CI has not run on it, its contract version was never frozen, or the verdict needs more evidence.
+- `show` runs no checks. It reads the verdict that the gate's runner recorded for those files in that environment.
+- Exit 2 means no accept or reject from `ci-gate` for that commit in that environment: the runner has not run on it, its contract version was never frozen, the verdict needs more evidence, or someone else issued it.
 
 ## What to trust
 
-- Gate on the verdict CI computes on a fresh clone, not on one from a developer's or agent's checkout. A run judges the bytes on disk, but git decides which untracked files are ignored, and in a checkout the work was done in, whoever did the work could have told it to ignore more (the verdict names what was left out).
-- `run` reuses any verdict already recorded for the same files and environment, so a gate is only as trustworthy as whoever can write to the store it reads. Agents must not be able to write to the gate's store: give them their own local store, and let only CI write to the shared one.
-- The service has no authentication. Anyone who can reach it can freeze a contract, so keep it on a private network and keep freezing to the people or job you trust. [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
+- Gate on the verdict the gate's runner computes on a fresh clone, not on one from a developer's or agent's checkout. A run judges the bytes on disk, but git decides which untracked files are ignored, and in a checkout the work was done in, whoever did the work could have told it to ignore more (the verdict names what was left out).
+- With [credentials](server.md#authentication), every record names the caller whose token wrote it, and a credential writes only in its organization and, with `environments`, only for its environments. Keep `contract:freeze` to the people or job you trust; [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
+- A gate trusts one caller bound to its environment, whose job a change cannot edit, and reads only its verdicts ([above](#how-a-gates-verdicts-are-made)). Withholding `contract:freeze` from everyone else is not enough.
+- A service started with `OSS_VERDICT_AUTH=none` lets anyone who can reach it freeze a contract or write a verdict, so it is never a gate. Records it wrote, like any written before credentials were turned on, carry unverified principals.
 - With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.
-- A job that runs the change's own workflow file can reach the service, so it could freeze a contract of its own. For a gate, freeze from a job the change cannot edit, and gate on the protected branch's contract as above.
+- For a gate, freeze from people or a job the change cannot edit, and gate on the protected branch's contract as above.
 
 ## This repository's own checks
 

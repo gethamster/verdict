@@ -137,6 +137,18 @@ enum Command {
             help_heading = "Advanced"
         )]
         commit: Option<String>,
+        /// Show only a verdict that CALLER issued with its credential on a
+        /// service that authenticates; any other is "no verdict" (exit 2). A
+        /// merge gate always passes it. Default: $OSS_VERDICT_ISSUED_BY
+        #[arg(
+            long,
+            value_name = "CALLER",
+            env = "OSS_VERDICT_ISSUED_BY",
+            hide_env = true,
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        issued_by: Option<String>,
     },
     /// Print a shell completion script
     ///
@@ -256,8 +268,8 @@ struct Where {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store. Default:
-    /// $OSS_VERDICT_SERVER
+    /// Use a running oss-verdict-server instead of a local store, sent the
+    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
     #[arg(
         long,
         value_name = "URL",
@@ -282,8 +294,8 @@ struct At {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store. Default:
-    /// $OSS_VERDICT_SERVER
+    /// Use a running oss-verdict-server instead of a local store, sent the
+    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
     #[arg(
         long,
         value_name = "URL",
@@ -446,8 +458,10 @@ async fn run(command: Command) -> Result<i32> {
             format,
             env,
             commit,
+            issued_by,
         } => {
             let env = flow::env_or_default(env)?;
+            let issued_by = issued_by.filter(|c| !c.trim().is_empty());
             let (p, artifact) = match &commit {
                 None => (at.project()?, None),
                 Some(rev) => {
@@ -472,9 +486,25 @@ async fn run(command: Command) -> Result<i32> {
                 Some(a) => flow::show_artifact(&api, &p, a, &env).await,
             };
             close(&api).await;
-            match shown? {
-                Some(report) => print(&report, format),
-                None => {
+            match (shown?, issued_by) {
+                (Some(report), Some(caller)) if !issued(&report, &caller) => {
+                    let by = |k: &str| report.record[k].as_str().unwrap_or("?").to_owned();
+                    eprintln!(
+                        "oss-verdict: no verdict issued by {caller} for these files in {env}: the \
+                         one there was issued by {}/{}.",
+                        by("principal_issuer"),
+                        by("principal_subject")
+                    );
+                    Ok(EXIT_UNDECIDED)
+                }
+                (Some(report), _) => print(&report, format),
+                (None, Some(caller)) => {
+                    eprintln!(
+                        "oss-verdict: no verdict issued by {caller} for these files in {env} yet."
+                    );
+                    Ok(EXIT_UNDECIDED)
+                }
+                (None, None) => {
                     eprintln!(
                         "oss-verdict: no verdict for these files in {env} yet. Run `oss-verdict \
                          run`, or pass --env to show another environment's verdict."
@@ -601,6 +631,13 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// Whether `caller` issued the verdict in `report` with its credential: the
+/// principal a service that authenticates records.
+fn issued(report: &flow::Report, caller: &str) -> bool {
+    report.record["principal_issuer"].as_str() == Some(oss_verdict_server::auth::ISSUER)
+        && report.record["principal_subject"].as_str() == Some(caller)
 }
 
 /// The trace thread given: none when empty (such as an exported empty

@@ -23,9 +23,9 @@ States are never averaged, and optional obligations never block. These rules are
    - `0` accept: done.
    - `1` reject: fix the work, then run again. Never change the contract to get an accept.
    - `2` undecided: from `run`, another run of these files issued the verdict first (run again to read it); from `show`, these files have no verdict yet. Evidence posted through the service's API can also leave an obligation unknown or inconclusive; the output says which.
-   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); or checks that changed the files being judged.
+   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); checks that changed the files being judged; or a service that refused the token (none in `$OSS_VERDICT_TOKEN`, an unknown one, or one whose credential lacks the operation it names, is for another organization, or is bound to other environments). `run` and `freeze` check the token before running anything. Do not work around a refused token (with another store, say); report what it lacks.
    - `4` unavailable: the store or service could not be reached; retry.
-6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, and `--commit REV` reads the verdict for a commit's files without touching your work tree (REV is checked out into a private temporary folder).
+6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, `--commit REV` reads the verdict for a commit's files without touching your work tree (REV is checked out into a private temporary folder), and `--issued-by CALLER` counts only a verdict that CALLER issued with its token.
 
 **When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
 
@@ -105,7 +105,7 @@ A frozen contract never changes. To change any obligation or check, bump `versio
 
 - By default, in a SQLite file in your user data folder. Nothing needs to run.
 - `--store postgres://…` uses a Postgres database (tables in their own schema); `--store memory` keeps nothing.
-- `--server URL` uses a running `oss-verdict-server`. The server takes its store from `$DATABASE_URL` (for example `sqlite:///path/to/verdicts.db`) and listens on `$OSS_VERDICT_ADDR` (default `0.0.0.0:8080`; set `127.0.0.1:8080` to keep it local).
+- `--server URL` uses a running `oss-verdict-server`, sent the token in `$OSS_VERDICT_TOKEN` (there is no flag for it), with `--tenant` (or `$OSS_VERDICT_TENANT`) naming the token's organization. A token bound to environments runs only with one of them as `--env`. The server takes its store from `$DATABASE_URL` (for example `sqlite:///path/to/verdicts.db`), its credentials from `$OSS_VERDICT_CREDENTIALS` (or `OSS_VERDICT_AUTH=none` for no authentication), and listens on `$OSS_VERDICT_ADDR` (default `0.0.0.0:8080`, or `127.0.0.1:8080` without authentication).
 - The server lists the verdicts that weighed a decision, newest first: `GET /v1/verdicts?tenant=local&decision_ref=D` (`local` is the default organization; `limit` up to 1000, and `before=<smallest id>` for the next page).
 - The `oss-verdict` command never reads `$DATABASE_URL`, which usually belongs to your application.
 

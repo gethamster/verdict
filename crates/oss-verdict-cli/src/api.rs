@@ -4,6 +4,9 @@
 //! that is not the service's own "not found", is an error rather than an empty
 //! result, so a wrong `--server` URL can never look like "no verdict yet". A
 //! 409 is read by its error code.
+//!
+//! A running service is sent the bearer token in [`TOKEN_VAR`], if set; a
+//! store in this process needs none.
 
 use crate::{Error, Result};
 use axum::body::Body;
@@ -20,6 +23,10 @@ use tower::ServiceExt;
 
 pub struct Api(Transport);
 
+/// The variable holding the token sent to a running service. It is taken out
+/// of every check's environment.
+pub const TOKEN_VAR: &str = "OSS_VERDICT_TOKEN";
+
 /// How long a write waits for an identical request in flight elsewhere.
 const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
@@ -31,8 +38,27 @@ enum Transport {
         label: String,
     },
     /// A running service.
-    Remote { http: reqwest::Client, base: String },
+    Remote {
+        http: reqwest::Client,
+        base: String,
+        token: Option<Token>,
+    },
 }
+
+/// The token sent to a running service.
+struct Token {
+    /// `Authorization: Bearer <token>`.
+    header: reqwest::header::HeaderValue,
+    /// The token itself, to take out of anything the service sends back.
+    text: String,
+}
+
+/// How to make a token, for the errors that need one.
+const MAKE_ONE: &str =
+    "make one with: printf 'ovt_%s\\n' \"$(openssl rand -base64 33 | tr '+/' '-_')\"";
+
+/// What replaces the token in anything the service sends back.
+const REDACTED: &[u8] = b"[OSS_VERDICT_TOKEN]";
 
 /// The outcome of a write.
 #[must_use]
@@ -104,9 +130,39 @@ impl Api {
         }
     }
 
-    /// A running service at `base`. Requests time out, and redirects are
-    /// not followed, because a redirected POST would silently become a GET.
+    /// A running service at `base`, sent the token in [`TOKEN_VAR`] if it is
+    /// set and not empty. A token that is not one is refused here, before any
+    /// request. Requests time out, and redirects are not followed, because a
+    /// redirected POST would silently become a GET (and the token must go
+    /// nowhere else).
     pub fn remote(base: &str) -> Result<Self> {
+        let token = match std::env::var(TOKEN_VAR) {
+            Ok(t) => Some(t).filter(|t| !t.is_empty()),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Error::Usage(format!(
+                    "${TOKEN_VAR} is not a token: it is not valid text; {MAKE_ONE}"
+                )))
+            }
+        };
+        let token = token
+            .map(|text| {
+                if let Some(problem) = oss_verdict_server::auth::token_problem(&text) {
+                    return Err(Error::Usage(format!(
+                        "${TOKEN_VAR} is not a token: {problem}; {MAKE_ONE}"
+                    )));
+                }
+                let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {text}"))
+                    .map_err(|_| {
+                        Error::Usage(format!(
+                            "${TOKEN_VAR} cannot be sent in an HTTP header: it has a \
+                                 control or non-ASCII character; {MAKE_ONE}"
+                        ))
+                    })?;
+                header.set_sensitive(true);
+                Ok(Token { header, text })
+            })
+            .transpose()?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
@@ -116,6 +172,7 @@ impl Api {
         Ok(Self(Transport::Remote {
             http,
             base: base.trim_end_matches('/').to_owned(),
+            token,
         }))
     }
 
@@ -125,7 +182,7 @@ impl Api {
         match reply.status {
             200 => reply.json(what).map(Some),
             404 if reply.code().as_deref() == Some("not_found") => Ok(None),
-            _ => Err(reply.fail(what)),
+            _ => Err(self.fail(&reply, what)),
         }
     }
 
@@ -159,7 +216,7 @@ impl Api {
                          shortly"
                     )))
                 }
-                _ => return Err(reply.fail(what)),
+                _ => return Err(self.fail(&reply, what)),
             }
         }
     }
@@ -194,9 +251,12 @@ impl Api {
                     .to_vec();
                 Ok(Reply { status, bytes })
             }
-            Transport::Remote { http, base } => {
+            Transport::Remote { http, base, token } => {
                 let url = format!("{base}{path}");
                 let mut req = http.request(method, &url);
+                if let Some(t) = token {
+                    req = req.header(reqwest::header::AUTHORIZATION, t.header.clone());
+                }
                 if let (Some(k), Some(b)) = (&key, body) {
                     req = req
                         .header("idempotency-key", k)
@@ -213,11 +273,82 @@ impl Api {
                 };
                 let res = req.send().await.map_err(unavailable)?;
                 let status = res.status().as_u16();
-                let bytes = res.bytes().await.map_err(unavailable)?.to_vec();
+                let mut bytes = res.bytes().await.map_err(unavailable)?.to_vec();
+                // Nothing the service sends back is shown with the token in it.
+                if let Some(t) = token {
+                    bytes = redact(&bytes, t.text.as_bytes());
+                }
                 Ok(Reply { status, bytes })
             }
         }
     }
+
+    /// Why a request failed. A service that refuses the token (401 or 403)
+    /// gets one line saying what to fix: there is no token, the service does
+    /// not know it, or what its credential does not allow.
+    fn fail(&self, reply: &Reply, what: &'static str) -> Error {
+        let Transport::Remote { base, token, .. } = &self.0 else {
+            return reply.fail(what);
+        };
+        if !matches!(reply.status, 401 | 403) {
+            return reply.fail(what);
+        }
+        let at = oss_verdict_store::redact_url(base);
+        Error::Refused(match (reply.status, token) {
+            (_, None) => format!("{what}: the service at {at} needs a token: set ${TOKEN_VAR}"),
+            (401, Some(_)) => format!(
+                "{what}: the token in ${TOKEN_VAR} is unknown to the service at {at}: its \
+                 SHA-256 must be a token_sha256 in the service's OSS_VERDICT_CREDENTIALS, which \
+                 it reads when it starts (restart it after a change)"
+            ),
+            _ => format!(
+                "{what}: the service at {at} refused the token in ${TOKEN_VAR}: {}",
+                reply.message()
+            ),
+        })
+    }
+}
+
+impl Api {
+    /// Who the service says the token belongs to: `None` for a store in this
+    /// process, or a service that does not authenticate (or predates
+    /// `/v1/whoami`).
+    pub async fn whoami(&self) -> Result<Option<WhoAmI>> {
+        let what = "asking the service who the token belongs to";
+        if let Transport::Memory { .. } = self.0 {
+            return Ok(None);
+        }
+        let reply = self.send(Method::GET, "/v1/whoami", None).await?;
+        match reply.status {
+            200 => parse(&reply.json(what)?, what).map(Some),
+            404 => Ok(None),
+            _ => Err(self.fail(&reply, what)),
+        }
+    }
+}
+
+/// The credential a token belongs to, from `GET /v1/whoami`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WhoAmI {
+    pub caller_id: String,
+    pub tenant_id: String,
+    pub allowed_operations: Vec<String>,
+    /// The environments it may write attempts, evidence and verdicts for;
+    /// `None` for any.
+    pub environments: Option<Vec<String>>,
+}
+
+/// `bytes` with every `token` in them replaced.
+fn redact(bytes: &[u8], token: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(at) = memchr::memmem::find(rest, token) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(REDACTED);
+        rest = &rest[at + token.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 /// Parse a record into a typed view, failing loudly on any mismatch.

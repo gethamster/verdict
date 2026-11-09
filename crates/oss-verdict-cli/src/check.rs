@@ -157,8 +157,9 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
 }
 
 /// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
-/// checks (see [`Tools::check_path`]). With `echo`, its output is copied to
-/// stderr as it arrives.
+/// checks (see [`Tools::check_path`]) and without the service token
+/// ([`crate::api::TOKEN_VAR`]). With `echo`, its output is copied to stderr as
+/// it arrives.
 pub async fn run(
     tools: &Tools,
     sh: &Path,
@@ -186,7 +187,8 @@ pub async fn run(
             cmd.env("MSYS", kept.join(" "));
         }
     }
-    cmd.env("PATH", tools.check_path());
+    cmd.env("PATH", tools.check_path())
+        .env_remove(crate::api::TOKEN_VAR);
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
