@@ -387,17 +387,19 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
     if let Err(e) = fresh_git(&tools, &files, &["read-tree", "--reset", "-u", tree]) {
         return Err(partial_clone(dir, rev).unwrap_or_else(|| failed(e)));
     }
-    let listed = fresh_git(&tools, &files, &["ls-tree", "-r", "-z", tree])
-        .map_err(failed)?
-        .split('\0')
-        .filter(|r| !r.is_empty() && !r.starts_with("160000 "))
-        .count();
+    // The walk comes first: it names a path that is not UTF-8, which the
+    // listing below can't print.
     let artifact = Walk::new(&files, None)?
         .artifact(commit)
         .map_err(|e| match e {
             Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
             e => e,
         })?;
+    let listed = fresh_git(&tools, &files, &["ls-tree", "-r", "-z", tree])
+        .map_err(failed)?
+        .split('\0')
+        .filter(|r| !r.is_empty() && !r.starts_with("160000 "))
+        .count();
     let written = artifact.entries.iter().filter(|e| e.mode != FOLDER).count();
     if written < listed {
         return Err(Error::Usage(format!(

@@ -536,6 +536,8 @@ async fn show_commit_takes_the_commit_as_a_fresh_clone_does() {
     }
     let tree = git(&dir, &["-c", "core.ignoreCase=false", "write-tree"]);
     let aliased = git(&dir, &["commit-tree", &tree, "-p", "HEAD", "-m", "aliased"]);
+    // A clone fetches only what a ref reaches.
+    git(&dir, &["update-ref", "refs/heads/aliased", &aliased]);
     let got = artifact::at_commit(&dir, &tree, &aliased);
     if dir.join("ANSWER.TXT").exists() {
         let err = got.unwrap_err();
