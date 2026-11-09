@@ -1270,6 +1270,77 @@ async fn errors_name_the_fix() {
         &["--store", "not a SQLite database"],
         "not a database",
     );
+
+    // How many checks run at once is a whole number, 1 or more, from --jobs
+    // (-j), else $OSS_VERDICT_JOBS. The flag wins.
+    for (args, env) in [
+        (&["--jobs", "0"][..], &[][..]),
+        (&["-j", ""], &[]),
+        (&["--jobs", "two"], &[]),
+        (&[], &[("OSS_VERDICT_JOBS", "0")]),
+        (&[], &[("OSS_VERDICT_JOBS", "")]),
+        (&[], &[("OSS_VERDICT_JOBS", "-1")]),
+    ] {
+        let r = run(&[&["--store", "memory"][..], args].concat(), env).await;
+        let from = if args.is_empty() {
+            "$OSS_VERDICT_JOBS"
+        } else {
+            "--jobs"
+        };
+        one_line_fix(
+            &r,
+            3,
+            &[from, "a whole number from 1 up"],
+            &format!("{args:?} {env:?}"),
+        );
+    }
+    let r = run(
+        &["--store", "memory", "--jobs", "1"],
+        &[("OSS_VERDICT_JOBS", "0")],
+    )
+    .await;
+    assert_eq!(r.code, 0, "the flag did not win: {}", r.stderr);
+}
+
+#[tokio::test]
+async fn check_output_is_shown_a_line_at_a_time_after_its_checks_id() {
+    // Each line a check prints, on stdout or stderr, is shown on stderr on a
+    // line of its own after the check's id, whole however it was written,
+    // and a last line without a newline too. `expect` still matches the
+    // output as printed. With -q nothing is shown.
+    let dir = temp("tagged");
+    let text = checks_text(&[
+        (
+            "out",
+            "echo p-one; printf p-tw; sleep 0.1; echo o; printf p-last",
+        ),
+        ("err", "echo p-three >&2; printf p-four >&2"),
+    ])
+    .replacen(
+        "\n[[obligation]]",
+        "expect = \"p-three\\np-four\"\n\n[[obligation]]",
+        1,
+    );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let mut c = bin();
+    c.args(["run", "--store", "memory"]).arg(&*dir);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines: Vec<&str> = r.stderr.lines().collect();
+    let at = |line: &str| {
+        let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == line).collect();
+        assert_eq!(at.len(), 1, "{line:?} in {}", r.stderr);
+        at[0]
+    };
+    assert!(at("[out] p-one") < at("[out] p-two") && at("[out] p-two") < at("[out] p-last"));
+    assert!(at("[err] p-three") < at("[err] p-four"));
+    assert!(!r.stdout.contains("p-"), "{}", r.stdout);
+
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "-q"]).arg(&*dir);
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stderr.contains("p-"), "{}", r.stderr);
 }
 
 #[tokio::test]
@@ -1894,35 +1965,40 @@ fn alive(pid: &str) -> bool {
 #[cfg(unix)]
 #[tokio::test]
 async fn signals_stop_checks_and_exit_3() {
+    // Two checks run at once, and the signal stops both.
     for sig in ["TERM", "HUP", "INT"] {
         let dir = temp("signals");
         let pids = temp("signals-pids");
-        let pidfile = pids.join("check.pid");
+        let pidfile = |id: &str| pids.join(format!("{id}.pid"));
+        let run = |id: &str| format!("echo $$ > {}; sleep 60", pidfile(id).display());
         std::fs::write(
             dir.join(FILE),
-            contract_text(
-                1,
-                "It works.",
-                &format!("echo $$ > {}; sleep 60", pidfile.display()),
-            ),
+            checks_text(&[("a", &run("a")), ("b", &run("b"))]),
         )
         .unwrap();
         let mut c = bin();
-        c.args(["run", "--store", "memory", "--quiet"])
+        c.args(["run", "--store", "memory", "--quiet", "--jobs", "2"])
             .arg(&*dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let child = c.spawn().unwrap();
         let cli_pid = child.id().unwrap();
         let started = Instant::now();
-        while !pidfile.exists() {
+        let written =
+            |id: &str| std::fs::read_to_string(pidfile(id)).is_ok_and(|p| p.ends_with('\n'));
+        while !(written("a") && written("b")) {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
-                "the check never started"
+                "the checks never started"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let check_pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        let check_pids = ["a", "b"].map(|id| {
+            std::fs::read_to_string(pidfile(id))
+                .unwrap()
+                .trim()
+                .to_owned()
+        });
         std::process::Command::new("kill")
             .args([format!("-{sig}"), cli_pid.to_string()])
             .status()
@@ -1934,7 +2010,9 @@ async fn signals_stop_checks_and_exit_3() {
         assert_eq!(out.status.code(), Some(3), "SIG{sig}");
         assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("interrupted by SIG{sig}")));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!alive(&check_pid), "SIG{sig}: the check outlived the CLI");
+        for pid in &check_pids {
+            assert!(!alive(pid), "SIG{sig}: a check outlived the CLI");
+        }
     }
 
     // Started with HUP and INT ignored (as under nohup or a script's

@@ -228,6 +228,128 @@ async fn could_not_run_records_nothing_and_is_not_sticky() {
     assert_eq!(r.decision, Decision::Accept);
 }
 
+#[tokio::test]
+async fn a_check_that_could_not_run_stops_the_others() {
+    // `sleeper`, named first, beats into a file outside the files from a
+    // background loop; `broken` exits 127 once it beats. The run stops at
+    // once, records nothing, and the loop dies with its check.
+    let beats = temp("cnr-beats");
+    let beat = |name: &str| sh_path(&beats.join(name));
+    let sleeper = |file: &str| format!("(while :; do echo >> {file}; sleep 0.2; done) & sleep 30");
+    let size = |name: &str| std::fs::metadata(beats.join(name)).map_or(0, |m| m.len());
+    let dir = temp("cnr-stops");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[
+            ("sleeper", &sleeper(&beat("together"))),
+            (
+                "broken",
+                &format!(
+                    "until [ -s {} ]; do sleep 0.1; done; exit 127",
+                    beat("together")
+                ),
+            ),
+        ]),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let api = Api::memory();
+    flow::freeze(&api, &p).await.unwrap();
+    let two = flow::Options {
+        jobs: 2.try_into().unwrap(),
+        ..kept("env-a", Source::Manifest)
+    };
+    let started = std::time::Instant::now();
+    let err = flow::run(&api, &p, &two).await.unwrap_err();
+    assert!(started.elapsed().as_secs() < 20, "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("could not run `broken`")
+            && msg.contains("the other checks were stopped")
+            && !msg.contains("`sleeper`"),
+        "{msg}"
+    );
+    assert_eq!(evidence_count(&api, 1).await, 0, "evidence was recorded");
+    // A write already under way may still land; then the beats stop.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = size("together");
+    assert!(before > 0);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(size("together"), before, "the other check lived on");
+
+    // One at a time, with the broken check first, the other never starts.
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[
+            ("broken", "exit 127"),
+            ("sleeper", &sleeper(&beat("alone"))),
+        ])
+        .replace("version = 1", "version = 2"),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    flow::freeze(&api, &p).await.unwrap();
+    let one = flow::Options {
+        jobs: 1.try_into().unwrap(),
+        ..two
+    };
+    let err = flow::run(&api, &p, &one).await.unwrap_err();
+    assert!(err.to_string().contains("could not run `broken`"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(size("alone"), 0, "a check started after one could not run");
+}
+
+#[tokio::test]
+async fn checks_run_together_up_to_jobs_and_are_recorded_in_order() {
+    // Each check counts the checks running as it starts, in a folder outside
+    // the files. `a`, named first, ends last.
+    let scratch = temp("jobs-seen");
+    let (running, seen) = (scratch.join("running"), scratch.join("seen"));
+    std::fs::create_dir(&running).unwrap();
+    let check = |id: &str, secs: &str| {
+        let (r, s) = (sh_path(&running), sh_path(&seen));
+        format!("touch {r}/{id}; ls {r} | wc -l >> {s}; sleep {secs}; rm {r}/{id}")
+    };
+    let dir = temp("jobs");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[
+            ("a", &check("a", "1.5")),
+            ("b", &check("b", "1")),
+            ("c", &check("c", "1")),
+        ]),
+    )
+    .unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let mut records = Vec::new();
+    for jobs in [1, 2, 3] {
+        std::fs::write(&seen, "").unwrap();
+        let o = flow::Options {
+            jobs: jobs.try_into().unwrap(),
+            ..opts("env-a", Source::Manifest)
+        };
+        let r = flow::run(&Api::memory(), &p, &o).await.unwrap();
+        assert_eq!(r.decision, Decision::Accept, "--jobs {jobs}");
+        let counts = std::fs::read_to_string(&seen).unwrap();
+        let most = counts.split_whitespace().map(|n| n.parse().unwrap()).max();
+        assert_eq!(
+            most,
+            Some(jobs),
+            "--jobs {jobs}: most at once, of {counts:?}"
+        );
+        // The evidence follows the contract, not the order the checks ended.
+        let order: Vec<String> = r
+            .evidence
+            .iter()
+            .map(|e| e.evidence.obligation_id.clone())
+            .collect();
+        assert_eq!(order, ["a", "b", "c"], "--jobs {jobs}");
+        let states: Vec<_> = r.judged.iter().map(|j| j.state).collect();
+        records.push((order, states));
+    }
+    assert!(records.windows(2).all(|w| w[0] == w[1]), "{records:?}");
+}
+
 /// Record env-b evidence for the same files directly, as another producer
 /// might.
 async fn foreign_evidence(api: &Api, contract_id: i64, digest: &str) {

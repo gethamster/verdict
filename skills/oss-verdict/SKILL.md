@@ -64,6 +64,7 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 - A check's commands may come from PATH directories inside the judged files (the git work tree holding the project, else the project), such as an activated `.venv`; the verdict lists those directories as a limitation. Relative PATH entries are dropped, and the verdict lists them too.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
 - Commit lock files, and git-ignore build output. If a check creates, changes or deletes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
+- Checks run concurrently, so make each one independent: no shared ports, temporary files or other state, and nothing that reads what another check writes while it runs. Checks that cannot run together run one at a time with `oss-verdict run --jobs 1` (or `OSS_VERDICT_JOBS=1`).
 - Cover the ways work usually goes wrong. For each one, write an obligation, or say why it does not apply in the `limitations` of the closest obligation:
   - secrets or credentials in output;
   - unusual inputs: paths, URLs, empty values, values out of range;

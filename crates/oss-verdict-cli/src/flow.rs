@@ -8,10 +8,11 @@
 //! `run` digests the files first. Files that already have a verdict in this
 //! environment are not run again, because a verdict is final for its contract,
 //! files and environment.
-//! Otherwise every check runs once. If any check could not run, the run stops
-//! and nothing about the files is recorded, so fixing the cause and running
-//! again works. Then it records a fresh attempt and one piece of evidence per
-//! obligation, and asks the service for the verdict.
+//! Otherwise every check runs once, several at once (see [`Options::jobs`]).
+//! If any check could not run, the others are stopped and nothing about the
+//! files is recorded, so fixing the cause and running again works. Then it
+//! records a fresh attempt and one piece of evidence per obligation, in the
+//! contract's order, and asks the service for the verdict.
 //!
 //! A [`Report`] holds the service's records as it returned them, plus this
 //! run's notes. A run *settles* its verdict only when the verdict weighed all
@@ -21,9 +22,10 @@
 use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
-use crate::contract::{frozen_checks, Project, FILE};
+use crate::contract::{frozen_checks, Check, Project, FILE};
 use crate::tools::Tools;
 use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
 use oss_verdict_server::evidence::AttachEvidenceRequest;
@@ -32,6 +34,8 @@ use oss_verdict_store::{NewAttempt, NewEvidence, StoredContract, StoredEvidence,
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
+use std::path::Path;
 
 /// Who the CLI says produced its evidence and asked for its verdicts.
 const RUNNER: &str = "oss-verdict-cli";
@@ -52,13 +56,39 @@ pub fn env_or_default(env: Option<String>) -> Result<String> {
     }
 }
 
+/// How many checks to run at once: `jobs` (from `--jobs`) if given, else
+/// `$OSS_VERDICT_JOBS` if set, else [`default_jobs`]. Either must be a whole
+/// number, 1 or more.
+pub fn jobs_or_default(jobs: Option<String>) -> Result<NonZeroUsize> {
+    let (from, value) = match (jobs, std::env::var_os("OSS_VERDICT_JOBS")) {
+        (Some(j), _) => ("--jobs", j),
+        (None, Some(j)) => ("$OSS_VERDICT_JOBS", j.to_string_lossy().into_owned()),
+        (None, None) => return Ok(default_jobs()),
+    };
+    value.parse().map_err(|_| {
+        Error::Usage(format!(
+            "{from} takes how many checks to run at once, a whole number from 1 up (1 runs \
+             them one at a time), not {value:?}"
+        ))
+    })
+}
+
+/// The number of CPUs, the most checks it makes sense to run at once.
+pub fn default_jobs() -> NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The environment id this run's evidence is collected in.
     pub env: String,
     pub source: Source,
-    /// Copy check output to stderr as it runs.
+    /// Show check output on stderr as it runs, each line tagged with its
+    /// check's id.
     pub echo: bool,
+    /// The most checks to run at once. They start in the order the
+    /// obligations name them; with 1, each ends before the next starts.
+    pub jobs: NonZeroUsize,
     /// Freeze the contract if it is not frozen yet. Only for a throwaway
     /// in-memory store.
     pub freeze: bool,
@@ -284,24 +314,21 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         return Ok(r);
     }
 
-    // Each frozen check runs once, however many obligations it proves.
-    let checks: BTreeMap<String, crate::contract::Check> = frozen_checks(&contract)?
+    // Each frozen check runs once, however many obligations it proves, in the
+    // order the obligations first name them.
+    let checks: BTreeMap<String, Check> = frozen_checks(&contract)?
         .into_iter()
         .map(|c| (c.id.clone(), c))
         .collect();
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
-    let mut outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
-    let mut could_not_run = Vec::new();
     // One view of PATH for the whole run: the sh, the checks' PATH and the
     // limitation naming the folders inside the files all come from it.
     let tools = Tools::for_files(&p.dir)?;
     let path_limitations = [tools.limitation(), tools.dropped()];
     let sh = check::sh(&tools)?;
+    let mut to_run: Vec<&Check> = Vec::new();
     for o in &obligations {
         let id = o.evidence_requirement.producer.as_str();
-        if outcomes.contains_key(id) || could_not_run.iter().any(|(c, _)| c == id) {
-            continue;
-        }
         let check = checks.get(id).ok_or_else(|| Error::Protocol {
             what: "reading the contract",
             detail: format!(
@@ -309,25 +336,11 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 o.id
             ),
         })?;
-        match check::run(&tools, &sh, check, &p.dir, opts.echo).await {
-            Ok(outcome) => {
-                outcomes.insert(id, outcome);
-            }
-            Err(e) => could_not_run.push((id.to_owned(), e.reason)),
+        if !to_run.iter().any(|c| c.id == id) {
+            to_run.push(check);
         }
     }
-    if !could_not_run.is_empty() {
-        let list: Vec<String> = could_not_run
-            .iter()
-            .map(|(id, reason)| format!("`{id}` ({reason})"))
-            .collect();
-        return Err(Error::Local(format!(
-            "could not run {}. The cause may be the files (a hang, a missing or broken \
-             script) or this machine; nothing about the files was recorded. Fix it and run \
-             again.",
-            list.join(", ")
-        )));
-    }
+    let outcomes = run_checks(&tools, &sh, &to_run, &p.dir, opts).await?;
     let (made_empty, changes): (Vec<_>, Vec<_>) = changed_since(&artifact)
         .await
         .map_err(|e| nothing_recorded(e, true))?
@@ -456,6 +469,50 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     }
     settle(&mut r, &stored_ids);
     Ok(r)
+}
+
+/// Run `checks` in `dir`, at most `opts.jobs` at once, starting them in
+/// order. When one could not run, the ones still running are killed (with
+/// their process groups), no more start, and the error says so.
+async fn run_checks<'a>(
+    tools: &Tools,
+    sh: &Path,
+    checks: &[&'a Check],
+    dir: &Path,
+    opts: &Options,
+) -> Result<BTreeMap<&'a str, Outcome>> {
+    let mut waiting = checks.iter();
+    let mut running = FuturesUnordered::new();
+    let mut outcomes = BTreeMap::new();
+    loop {
+        while running.len() < opts.jobs.get() {
+            let Some(&c) = waiting.next() else { break };
+            running.push(async move { (c, check::run(tools, sh, c, dir, opts.echo).await) });
+        }
+        let Some((c, ran)) = running.next().await else {
+            return Ok(outcomes);
+        };
+        match ran {
+            Ok(outcome) => {
+                outcomes.insert(c.id.as_str(), outcome);
+            }
+            Err(e) => {
+                let stopped = if running.is_empty() && waiting.len() == 0 {
+                    ""
+                } else {
+                    ", so the other checks were stopped"
+                };
+                // Dropping a running check kills its process group.
+                drop(running);
+                return Err(Error::Local(format!(
+                    "could not run `{}` ({}){stopped}. The cause may be the files (a hang, a \
+                     missing or broken script) or this machine; nothing about the files was \
+                     recorded. Fix it and run again.",
+                    c.id, e.reason
+                )));
+            }
+        }
+    }
 }
 
 /// Decide whether this run settles the verdict: it weighed every piece of
