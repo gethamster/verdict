@@ -91,6 +91,7 @@ pub fn exit_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
         check::stop_all();
+        artifact::stop_all();
         std::process::exit(EXIT_ERROR);
     }));
 }
@@ -112,6 +113,11 @@ pub fn exit_code(decision: Decision) -> i32 {
 /// access of the temp folder: private under the default `%TEMP%`, not
 /// necessarily elsewhere.
 pub fn private_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
+    private_dir_in(&std::env::temp_dir(), prefix)
+}
+
+/// [`private_temp_dir`], in `parent` instead of the temp directory.
+pub fn private_dir_in(parent: &std::path::Path, prefix: &str) -> Result<tempfile::TempDir> {
     let mut b = tempfile::Builder::new();
     b.prefix(prefix);
     #[cfg(unix)]
@@ -119,6 +125,10 @@ pub fn private_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt;
         b.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    b.tempdir()
-        .map_err(|e| Error::Local(format!("creating a private temporary directory: {e}")))
+    b.tempdir_in(parent).map_err(|e| {
+        Error::Local(format!(
+            "creating a private directory in {}: {e}",
+            parent.display()
+        ))
+    })
 }

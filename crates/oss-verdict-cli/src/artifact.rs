@@ -1,34 +1,31 @@
-//! The digest of the artifact under evaluation: the project's files.
+//! The digest of the artifact under evaluation: the bytes of the project's
+//! files, exactly as they sit on disk.
 //!
-//! **In a git work tree** (the directory or an ancestor has a `.git` entry)
-//! the artifact is the whole work tree, as the tree git would write if every
-//! change to files git does not ignore were staged: tracked files, including
-//! ones that now match `.gitignore`, plus untracked files that are not
-//! ignored. Files flagged `assume-unchanged` or `skip-worktree` are looked at
-//! like any other. It is computed in a copy of the index inside a private
-//! temporary directory, so the real index is never touched (git does store
-//! the new blobs and trees as loose objects, as `git add` would).
+//! The judged files are everything under the judged root (the top of the git
+//! work tree holding the project, else the project directory). They are
+//! walked here and hashed as they are: every regular file and symlink (a
+//! symlink by its target) and every empty folder, by path, kind, executable
+//! bit and SHA-256. Git is asked only which untracked files it ignores (in
+//! the judged repository and in each one nested in it), so nothing git
+//! converts, filters, expands or caches can change the digest: it names the
+//! bytes the checks read.
 //!
-//! What the checks can see but the tree cannot hold is never silently left
-//! out:
-//! - a project directory that is not in the tree (for example ignored by the
-//!   repository) is an error;
-//! - a nested repository or submodule with uncommitted changes is an error
-//!   (one without them counts at its checked-out commit);
-//! - ignored files present before the checks run are reported in
-//!   [`Artifact::ignored`], and become limitations of the verdict.
+//! Left out: each repository's own `.git`; ignored files, pipes, sockets and
+//! devices, and what cannot be read, which are named as limitations. Also
+//! named: empty folders git doesn't track, submodules not checked out, and
+//! Git LFS pointer files (the checks saw pointers, not content). A name that
+//! is not UTF-8 and not ignored is refused: no entry could name it.
 //!
-//! In a work tree git has to work: any git failure is an error, never a
-//! silent switch to a manifest.
+//! After the checks the disk is walked again and compared with what was
+//! hashed ([`changed_since`]), asking git only whether new paths are ignored.
+//! An empty folder a check made is its output, as an ignored file is.
 //!
-//! **Elsewhere** it is a manifest of every file under the directory: path,
-//! git-style mode and SHA-256 of the content (a symlink's target). Entries
-//! named `.git` are skipped. There are no ignore rules, so anyone can
-//! recompute a manifest from the files alone.
+//! Outside a work tree, or with [`Source::Manifest`], git is not used: nothing
+//! is ignored, and nested repositories' `.git` folders are left out and named.
 //!
-//! Either way the digest is `sha256:` of `oss-verdict.artifact`, a zero byte
-//! and the canonical JSON (RFC 8785) of a body that names the kind. See
-//! `docs/verdict-predicate-v1.md` for the exact bodies and how to recompute them.
+//! The digest is `sha256:` of `oss-verdict.artifact`, a zero byte and the
+//! canonical JSON (RFC 8785) of the manifest. See `docs/verdict-predicate-v1.md`
+//! for how to recompute it.
 
 use crate::tools::Tools;
 use crate::{Error, Result};
@@ -36,33 +33,71 @@ use oss_verdict_schema::jcs;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 
-/// The `-c` settings every git call uses, so no cache can hide a change and
-/// a line-ending check never stops the hashing. Line endings themselves
-/// follow the repository's own settings (`core.autocrlf`, `.gitattributes`),
-/// so the tree is the one git would commit: a clean checkout hashes to its
-/// commit's tree on every machine, CRLF Windows checkouts included.
-pub const GIT_SETTINGS: [&str; 3] = [
-    "core.safecrlf=false",
+/// The manifest's version: 2 hashes the bytes on disk, with empty folders.
+const DIGEST_VERSION: u32 = 2;
+
+/// The `-c` settings every git call uses: no file-system monitor, no fetching
+/// (`protocol.allow=never`, so no transport program runs), and nothing the
+/// repository's own config could change about which files git lists.
+pub const GIT_SETTINGS: &[&str] = &[
     "core.fsmonitor=false",
     "core.untrackedCache=false",
+    "core.useReplaceRefs=false",
+    "core.sparseCheckout=false",
+    "core.sparseCheckoutCone=false",
+    "index.sparse=false",
+    "protocol.allow=never",
 ];
 
-/// How many ignored paths a report names before summarizing the rest.
-const IGNORED_SHOWN: usize = 10;
+/// The environment of every git call: no replaced objects, and no fetching
+/// of objects a partial clone lacks.
+const GIT_ENV: [(&str, &str); 3] = [
+    ("LC_ALL", "C"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
+
+/// The variables (`git rev-parse --local-env-vars`, less config) that would
+/// point a nested repository's git at the outer repository.
+const OUTER_REPO_VARS: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// How many paths a report names before summarizing the rest.
+const SHOWN: usize = 10;
+
+/// Git LFS pointer files are smaller than this.
+const LFS_POINTER_MAX: u64 = 1024;
+
+/// The mode of an empty folder's entry.
+const FOLDER: &str = "040000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// The git tree in a work tree, otherwise a manifest.
+    /// Ignored files left out in a work tree, as git says; otherwise plain.
     Auto,
-    /// Always a manifest of the files under the directory.
+    /// Never asks git: nothing is ignored.
     Manifest,
 }
 
@@ -71,31 +106,42 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
     digest: String,
-    kind: Kind,
-    ignored: Vec<String>,
+    entries: Vec<Entry>,
+    seen: Seen,
+    /// What the entries were read from, to compare after the checks.
+    binding: Binding,
+    /// The commit checked out (or exported), if any: informational.
+    commit: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Kind {
-    GitTree {
-        /// `sha1` or `sha256`.
-        object_format: String,
-        /// The tree object id, lowercase hex.
-        tree: String,
-        /// A directory git runs in for this tree (the work tree, or the
-        /// repository for a commit); not part of the identity.
-        top: PathBuf,
-    },
-    Manifest {
-        files: Vec<Entry>,
-    },
-}
-
+/// One file, symlink or empty folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
+    /// From the judged root, `/`-separated.
     pub path: String,
+    /// `100644`, `100755` (owner may execute), `120000` (symlink) or
+    /// `040000` (empty folder).
     pub mode: &'static str,
-    pub sha256: String,
+    /// Of the bytes (a symlink's target); none for a folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// What the checks can see but the digest does not hold, by path.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Seen {
+    ignored: Vec<String>,
+    pointers: Vec<String>,
+    /// Submodules with no checkout.
+    unchecked: Vec<String>,
+    /// Pipes, sockets and devices.
+    special: Vec<String>,
+    /// Folders and files that could not be read.
+    unreadable: Vec<String>,
+    /// Without git: nested repositories' `.git` folders.
+    skipped_git: Vec<String>,
+    /// Empty folders (hashed): git keeps none, so a checkout has none.
+    empty: Vec<String>,
 }
 
 impl Artifact {
@@ -104,118 +150,143 @@ impl Artifact {
         &self.digest
     }
 
-    pub fn kind(&self) -> &Kind {
-        &self.kind
+    /// The manifest, sorted by path.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
     }
 
-    /// `git_tree` or `manifest`.
-    pub fn kind_name(&self) -> &'static str {
-        match self.kind {
-            Kind::GitTree { .. } => "git_tree",
-            Kind::Manifest { .. } => "manifest",
-        }
+    /// The commit checked out where the files were read, or exported for
+    /// them; not part of the identity.
+    pub fn commit(&self) -> Option<&str> {
+        self.commit.as_deref()
     }
 
-    /// Ignored paths in the work tree (directories collapsed), which the
-    /// checks can see but the digest does not cover.
+    /// Ignored paths (folders collapsed), which the checks can see but the
+    /// digest does not cover.
     pub fn ignored(&self) -> &[String] {
-        &self.ignored
+        &self.seen.ignored
     }
 
-    /// The verdict limitation for what the digest does not cover, if any.
-    pub fn limitation(&self) -> Option<String> {
-        if self.ignored.is_empty() {
-            return None;
-        }
-        let shown: Vec<&str> = self
-            .ignored
-            .iter()
-            .take(IGNORED_SHOWN)
-            .map(String::as_str)
-            .collect();
-        let more = self.ignored.len() - shown.len();
-        Some(format!(
-            "judged in a work tree with ignored files present, which the checks could read \
-             but the artifact digest does not cover: {}{}",
-            shown.join(", "),
-            if more > 0 {
-                format!(" and {more} more")
-            } else {
-                String::new()
-            }
-        ))
-    }
-}
-
-pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
-    if source == Source::Auto && in_work_tree(dir) {
-        return git_artifact(dir);
-    }
-    let mut files = Vec::new();
-    walk(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let body = json!({"digest_version": 1, "kind": "manifest", "files": files});
-    Ok(Artifact {
-        digest: wrap(&body),
-        kind: Kind::Manifest { files },
-        ignored: Vec::new(),
-    })
-}
-
-/// The paths that differ between two digests of the same directory.
-pub fn changed(before: &Artifact, after: &Artifact) -> Vec<Change> {
-    let unknown = |what: String| {
-        vec![Change {
-            path: what,
-            how: How::Changed,
-        }]
-    };
-    match (&before.kind, &after.kind) {
-        (Kind::GitTree { tree: a, top, .. }, Kind::GitTree { tree: b, .. }) => git_out(
-            top,
-            &["diff-tree", "-r", "--name-status", "--no-renames", a, b],
-            None,
-        )
-        .map(|s| {
-            s.lines()
-                .filter_map(|l| l.split_once('\t'))
-                .map(|(status, path)| Change {
-                    path: path.to_owned(),
-                    how: match status {
-                        "A" => How::Created,
-                        "D" => How::Deleted,
-                        _ => How::Changed,
-                    },
-                })
-                .collect()
+    /// The verdict's limitations for what the checks could see but the
+    /// digest does not hold.
+    pub fn limitations(&self) -> Vec<String> {
+        let s = &self.seen;
+        [
+            (
+                &s.empty,
+                "empty folders git doesn't track were present, so a checkout of these files has \
+                 none",
+            ),
+            (
+                &s.ignored,
+                "judged in a work tree with ignored files present, which the checks could read \
+                 but the artifact digest does not cover",
+            ),
+            (
+                &s.special,
+                "pipes, sockets or devices were present, which the artifact digest does not \
+                 cover",
+            ),
+            (
+                &s.unreadable,
+                "folders or files could not be read, so the artifact digest does not cover them",
+            ),
+            (
+                &s.unchecked,
+                "submodules were not checked out, so the checks did not see their files",
+            ),
+            (
+                &s.pointers,
+                "Git LFS pointer files were present, so the checks saw the pointers, not the \
+                 content they stand for",
+            ),
+            (
+                &s.skipped_git,
+                "nested repositories' .git folders were not hashed",
+            ),
+        ]
+        .into_iter()
+        .filter(|(paths, _)| !paths.is_empty())
+        .map(|(paths, what)| {
+            let mut paths = paths.clone();
+            paths.sort();
+            paths.dedup();
+            format!("{what}: {}", listed(&paths))
         })
-        .unwrap_or_else(|e| unknown(format!("(could not list them: {e})"))),
-        (Kind::Manifest { files: a }, Kind::Manifest { files: b }) => {
-            let index = |fs: &[Entry]| -> BTreeMap<String, (&'static str, String)> {
-                fs.iter()
-                    .map(|e| (e.path.clone(), (e.mode, e.sha256.clone())))
-                    .collect()
-            };
-            let (a, b) = (index(a), index(b));
-            let paths: BTreeSet<&String> = a
-                .keys()
-                .chain(b.keys())
-                .filter(|p| a.get(*p) != b.get(*p))
-                .collect();
-            paths
-                .into_iter()
-                .map(|p| Change {
-                    path: p.clone(),
-                    how: match (a.contains_key(p), b.contains_key(p)) {
-                        (false, _) => How::Created,
-                        (_, false) => How::Deleted,
-                        _ => How::Changed,
-                    },
-                })
-                .collect()
-        }
-        _ => unknown("(the artifact kind changed)".into()),
+        .collect()
     }
+}
+
+/// `paths`, the first few named and the rest counted.
+fn listed(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(SHOWN).map(String::as_str).collect();
+    let more = paths.len() - shown.len();
+    if more > 0 {
+        format!("{} and {more} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// The digest of the files at `dir`: of its git work tree's top, leaving out
+/// what git ignores, or (outside one, or with [`Source::Manifest`]) of `dir`
+/// itself.
+pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
+    if source == Source::Manifest || !in_work_tree(dir) {
+        return Walk::new(dir, None)?.artifact(None);
+    }
+    let tools = Tools::for_files(dir)?;
+    let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"])?);
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    if !(real(dir).starts_with(real(&top)) && top.join(".git").symlink_metadata().is_ok()) {
+        return Err(Error::Usage(format!(
+            "git takes the work tree of {} to be {}, which is not a folder holding it with its \
+             .git (core.worktree or GIT_WORK_TREE points elsewhere), so the digest would not \
+             describe these files. Judge a plain checkout.",
+            dir.display(),
+            top.display()
+        )));
+    }
+    // The programs were told apart by the same root git works in.
+    if real(&top) != real(tools.real_root()) {
+        return Err(Error::Usage(format!(
+            "git takes the work tree of {} to be {}, but its .git folders say {}, so the \
+             programs outside the files could not be told apart. Remove the .git that git does \
+             not use, then run again.",
+            dir.display(),
+            top.display(),
+            tools.real_root().display()
+        )));
+    }
+    let commit = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    // The project directory must be among the files: not ignored.
+    let artifact = Walk::new(&top, Some(&tools))?.artifact(commit)?;
+    if let Ok(rel) = real(dir).strip_prefix(real(&top)) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let b = &artifact.binding;
+        // The folder itself, or one it is in.
+        let ignored = rel
+            .match_indices('/')
+            .map(|(i, _)| &rel[..i])
+            .chain([rel.as_str()])
+            .any(|p| !p.is_empty() && b.skip.covers(&b.keys.key(p)));
+        if ignored {
+            return Err(Error::Usage(format!(
+                "{} is ignored by the git repository at {}, so no digest would cover it. Judge \
+                 it from outside that repository, or stop ignoring it.",
+                dir.display(),
+                top.display()
+            )));
+        }
+    }
+    Ok(artifact)
+}
+
+/// The files under `dir` that differ on disk from when `before` was
+/// digested: read from the disk alone, with git asked only whether new
+/// paths are ignored, since the checks may have changed `.git`.
+pub fn changed_since(before: &Artifact) -> Result<Vec<Change>> {
+    before.binding.changes()
 }
 
 /// One file that differs between two digests of the same project.
@@ -230,6 +301,8 @@ pub enum How {
     Created,
     Changed,
     Deleted,
+    /// An empty folder a check made: output, like an ignored file.
+    EmptyFolder,
 }
 
 impl std::fmt::Display for Change {
@@ -238,6 +311,7 @@ impl std::fmt::Display for Change {
             How::Created => "created",
             How::Changed => "changed",
             How::Deleted => "deleted",
+            How::EmptyFolder => "an empty folder, created",
         };
         write!(f, "{} ({how})", self.path)
     }
@@ -252,12 +326,165 @@ fn wrap(body: &Value) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
+/// The files of commit `rev` (whose tree is `tree`, from [`commit_tree`]) as
+/// a fresh clone on this machine writes them, digested. The commit is
+/// checked out in a repository of its own in a private folder, as a clone
+/// makes one: `git init` gives it this machine's probes (case, links, modes)
+/// and only the global and system config, so nothing of the repository's own
+/// config, attributes outside its files or hooks plays a part. Its objects
+/// are the repository's (alternates; for Git LFS, `lfs.storage`). Works in a
+/// bare repository. A commit whose paths are the same file on this file
+/// system (they differ only in case or normalization) is refused: no
+/// checkout here holds all of its files.
+pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
+    let path_of = |what: &str| {
+        git_out(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", what],
+        )
+    };
+    let (objects, lfs) = (path_of("objects")?, path_of("lfs")?);
+    // The export reads REPO's objects, so it has their format, whatever
+    // this machine gives new repositories.
+    let format = format!(
+        "--object-format={}",
+        git_out(dir, &["rev-parse", "--show-object-format"])?
+    );
+    let common = git_out(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let commit = git_out(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .ok();
+    // On the repository's own volume, so case and the like are the same as
+    // for a clone beside it.
+    const EXPORT: &str = "oss-verdict-export-";
+    clear_stale(Path::new(&common), EXPORT);
+    clear_stale(&std::env::temp_dir(), EXPORT);
+    let tmp = crate::private_dir_in(Path::new(&common), EXPORT)
+        .or_else(|_| crate::private_temp_dir(EXPORT))?;
+    let _kept = Kept::new(tmp.path());
+    let files = tmp.path().join("files");
+    std::fs::create_dir(&files).map_err(|e| io_error(&files, &e))?;
+    // git and the filters it runs come from outside the repository's work
+    // tree (and so outside the export, which is in it or freshly made).
+    let tools = Tools::for_files(dir)?;
+    let failed = |e: Error| Error::Local(format!("exporting {rev} failed: {e}"));
+    fresh_git(&tools, &files, &["init", "-q", "--template=", &format, "."]).map_err(failed)?;
+    let alternates = files.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().unwrap_or(&files))
+        .and_then(|()| std::fs::write(&alternates, format!("{objects}\n")))
+        .map_err(|e| failed(io_error(&alternates, &e)))?;
+    fresh_git(&tools, &files, &["config", "lfs.storage", &lfs]).map_err(failed)?;
+    if let Err(e) = fresh_git(&tools, &files, &["read-tree", "--reset", "-u", tree]) {
+        return Err(partial_clone(dir, rev).unwrap_or_else(|| failed(e)));
+    }
+    // The walk comes first: it names a path that is not UTF-8, which the
+    // listing below can't print.
+    let artifact = Walk::new(&files, None)?
+        .artifact(commit)
+        .map_err(|e| match e {
+            Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
+            e => e,
+        })?;
+    let listed = fresh_git(&tools, &files, &["ls-tree", "-r", "-z", tree])
+        .map_err(failed)?
+        .split('\0')
+        .filter(|r| !r.is_empty() && !r.starts_with("160000 "))
+        .count();
+    let written = artifact.entries.iter().filter(|e| e.mode != FOLDER).count();
+    if written < listed {
+        return Err(Error::Usage(format!(
+            "commit {rev} has paths that are the same file on this file system (they differ \
+             only in case or Unicode normalization), so no checkout here holds all of its \
+             files. Find its verdict on a file system that keeps them apart."
+        )));
+    }
+    Ok(artifact)
+}
+
+/// The refusal for `path` (shown lossily), whose name is not UTF-8 and is
+/// not ignored: no manifest entry can name it, and leaving it out would let
+/// files that differ in it share a digest.
+fn not_utf8(path: &str) -> Error {
+    Error::Usage(format!(
+        "{path} (shown with U+FFFD) has a name that is not UTF-8, which the artifact digest \
+         cannot name, so these files cannot be judged. Rename it, or git-ignore it."
+    ))
+}
+
+/// For a partial clone (which lacks the blobs; nothing here fetches them),
+/// the error that says so.
+fn partial_clone(dir: &Path, rev: &str) -> Option<Error> {
+    // Older git names the remote in `extensions.partialClone`; newer git
+    // marks it `remote.<name>.promisor`.
+    let old = git_out(dir, &["config", "--get", "extensions.partialClone"]);
+    let promisor = || {
+        let args = [
+            "config",
+            "--type=bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ];
+        git_out(dir, &args).is_ok_and(|l| l.lines().any(|l| l.ends_with(" true")))
+    };
+    (old.is_ok_and(|f| !f.is_empty()) || promisor()).then(|| {
+        Error::Usage(format!(
+            "{} is a partial clone without the files of {rev}; fetch them (git -C {} fetch \
+             origin {rev}) or use a full clone. Nothing was recorded.",
+            dir.display(),
+            dir.display()
+        ))
+    })
+}
+
+/// Remove the folders named `prefix…` in `parent` that are over an hour old:
+/// exports a killed run could not clean up.
+fn clear_stale(parent: &Path, prefix: &str) {
+    let Ok(listing) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    for entry in listing.flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(prefix)
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > hour);
+        if ours && old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// git in `at`, a repository of this module's own, with `tools`: none of
+/// the variables that would point it at the user's repository.
+fn fresh_git(tools: &Tools, at: &Path, args: &[&str]) -> Result<String> {
+    let mut c = git_in(tools, at, args)?;
+    for var in OUTER_REPO_VARS {
+        c.env_remove(var);
+    }
+    let out = run(c, None).map_err(|e| spawn_error(at, args, e))?;
+    finish(out, args).map(|s| s.trim().to_owned())
+}
+
 /// The tree of commit `rev` in the repository at `dir`, a work tree or a bare
 /// repository. Git's own errors (no git, not a repository, an untrusted
 /// owner) are reported as they are; only a name that is not a commit is
 /// this error.
 pub fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
-    git_out(dir, &["rev-parse", "--git-dir"], None)?;
+    git_out(dir, &["rev-parse", "--git-dir"])?;
     let spec = format!("{rev}^{{tree}}");
     git_out(
         dir,
@@ -268,7 +495,6 @@ pub fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
             "--end-of-options",
             &spec,
         ],
-        None,
     )
     .map_err(|_| {
         Error::Usage(format!(
@@ -276,18 +502,6 @@ pub fn commit_tree(dir: &Path, rev: &str) -> Result<String> {
             dir.display()
         ))
     })
-}
-
-/// The files of a commit's `tree` (from [`commit_tree`]), without checking
-/// anything out: the digest a clean checkout of that commit gets.
-pub fn at_tree(dir: &Path, tree: &str) -> Result<Artifact> {
-    let object_format = git_out(dir, &["rev-parse", "--show-object-format"], None)?;
-    Ok(git_tree_artifact(
-        object_format,
-        tree.to_owned(),
-        dir.to_owned(),
-        Vec::new(),
-    ))
 }
 
 /// The text of `path` in a commit's `tree`. `path` is relative to `dir`
@@ -305,7 +519,7 @@ pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<St
             path.display()
         )));
     }
-    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"])?;
     let path = path
         .to_str()
         .ok_or_else(|| Error::Usage(format!("{} is not a UTF-8 path", path.display())))?;
@@ -313,14 +527,16 @@ pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<St
     if git_out(
         dir,
         &["ls-tree", "--full-tree", "--name-only", tree, "--", &full],
-        None,
     )?
     .is_empty()
     {
         return Err(Error::Usage(format!("commit {rev} has no {full}")));
     }
-    let bytes = run_git(dir, &["cat-file", "blob", &format!("{tree}:{full}")], None)?;
+    let bytes = run_git(dir, &["cat-file", "blob", &format!("{tree}:{full}")])?;
     if !bytes.status.success() {
+        if let Some(e) = partial_clone(dir, rev) {
+            return Err(e);
+        }
         return Err(Error::Local(format!(
             "git cat-file failed: {}",
             String::from_utf8_lossy(&bytes.stderr).trim()
@@ -330,140 +546,191 @@ pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<St
         .map_err(|_| Error::Usage(format!("{full} in commit {rev} is not UTF-8")))
 }
 
-/// A git-tree artifact. Every git-tree digest is built here, so a work
-/// tree's and a commit's agree whenever their trees do.
-fn git_tree_artifact(
-    object_format: String,
-    tree: String,
-    top: PathBuf,
-    ignored: Vec<String>,
-) -> Artifact {
-    let body = json!({
-        "digest_version": 1, "kind": "git_tree",
-        "object_format": object_format, "tree": tree,
-    });
-    Artifact {
-        digest: wrap(&body),
-        kind: Kind::GitTree {
-            object_format,
-            tree,
-            top,
-        },
-        ignored,
-    }
-}
-
 /// The folder whose files make up the artifact: the top of the git work tree
 /// holding `dir`, or `dir` itself.
-pub fn root(dir: &Path) -> PathBuf {
+pub fn root(dir: &Path) -> Result<PathBuf> {
     if in_work_tree(dir) {
-        if let Ok(top) = git_out(dir, &["rev-parse", "--show-toplevel"], None) {
-            return PathBuf::from(top);
-        }
+        let top = git_out(dir, &["rev-parse", "--show-toplevel"])?;
+        return Ok(PathBuf::from(top));
     }
-    dir.to_owned()
+    Ok(dir.to_owned())
 }
 
-/// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has `.git`.
+/// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has a `.git`
+/// that is a repository (see [`crate::tools::repository_top`]).
 fn in_work_tree(dir: &Path) -> bool {
     std::env::var_os("GIT_DIR").is_some()
-        || dir
-            .canonicalize()
-            .unwrap_or_else(|_| dir.to_owned())
-            .ancestors()
-            .any(|d| d.join(".git").symlink_metadata().is_ok())
+        || crate::tools::repository_top(&dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
+            .is_some()
 }
 
-/// git in `dir` with [`GIT_SETTINGS`], optionally on another index file. It
-/// and the programs it runs (a filter driver, say) come from outside the
-/// files at `dir` (see [`Tools`]).
-fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
-    git_in(&Tools::for_files(dir), dir, args, index)
+/// The oldest git this module works with.
+const GIT_FLOOR: (u32, u32) = (2, 31);
+
+/// Whether the git at `exe` is [`GIT_FLOOR`] or later. A git found new
+/// enough is not asked again.
+fn check_version(exe: &Path) -> Result<()> {
+    static NEW_ENOUGH: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let known = || NEW_ENOUGH.lock().unwrap_or_else(|e| e.into_inner());
+    if known().contains(exe) {
+        return Ok(());
+    }
+    let out = Command::new(exe)
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| Error::Local(format!("running {} --version: {e}", exe.display())))?;
+    if !out.status.success() {
+        return Err(Error::Local(format!(
+            "git --version failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text.trim().strip_prefix("git version ").unwrap_or("");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) if (major, minor) >= GIT_FLOOR => {
+            known().insert(exe.to_owned());
+            Ok(())
+        }
+        _ => Err(Error::Local(format!(
+            "this needs git {}.{} or later, but {} says {:?}; install a newer git",
+            GIT_FLOOR.0,
+            GIT_FLOOR.1,
+            exe.display(),
+            text.trim()
+        ))),
+    }
 }
 
-/// [`git`], with programs from outside the files `tools` was made for.
-fn git_in(tools: &Tools, dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
+/// git in `dir` with [`GIT_SETTINGS`]. It and the programs it runs come
+/// from outside the files at `dir` (see [`Tools`]).
+fn git(dir: &Path, args: &[&str]) -> Result<Command> {
+    git_in(&Tools::for_files(dir)?, dir, args)
+}
+
+/// git in `dir`, found and run with a PATH outside the files `tools` was made
+/// for, with [`GIT_SETTINGS`] and [`GIT_ENV`], and no hooks: `core.hooksPath`
+/// names a path under this program's own file, where no hook can exist.
+fn git_in(tools: &Tools, dir: &Path, args: &[&str]) -> Result<Command> {
     let exe = if cfg!(windows) { "git.exe" } else { "git" };
     let Some(exe) = tools.find(exe).next() else {
-        return Err(Error::Local(
-            "this is a git work tree, but git is not installed; install git, or pass a \
-             directory outside the work tree"
+        return Err(Error::Local(match tools.find_inside(exe).next() {
+            Some(inside) => format!(
+                "the only git on PATH is {}, among the files being judged, which may not supply \
+                 it; put a git outside them on PATH",
+                inside.display()
+            ),
+            None => "this is a git work tree, but git is not installed; install git, or pass a \
+                     directory outside the work tree"
                 .into(),
-        ));
+        }));
     };
+    check_version(&exe)?;
+    let no_hooks = std::env::current_exe()
+        .map_err(|e| Error::Local(format!("finding this program, to keep git hooks off: {e}")))?;
     let mut c = Command::new(exe);
-    c.current_dir(dir)
-        .env("LC_ALL", "C")
-        .env("PATH", tools.path());
+    c.current_dir(dir).env("PATH", tools.path()).envs(GIT_ENV);
     for s in GIT_SETTINGS {
         c.args(["-c", s]);
     }
-    if let Some(i) = index {
-        c.env("GIT_INDEX_FILE", i);
-    }
+    c.arg("-c")
+        .arg(format!("core.hooksPath={}", no_hooks.display()));
     c.args(args);
     Ok(c)
 }
 
 /// Run [`git`] to the end.
-fn run_git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
-    git(dir, args, index)?
-        .output()
-        .map_err(|e| spawn_error(dir, args, e))
+fn run_git(dir: &Path, args: &[&str]) -> Result<Output> {
+    run(git(dir, args)?, None).map_err(|e| spawn_error(dir, args, e))
 }
 
-/// The filter drivers git knows of, with the config each comes from.
-const FILTERS: [&str; 4] = [
-    "config",
-    "--show-scope",
-    "--get-regexp",
-    r"^filter\..*\.(clean|process)$",
-];
+fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
+    finish(run_git(dir, args)?, args).map(|s| s.trim().to_owned())
+}
 
-/// Refuse a repository whose own config defines a filter driver: git runs
-/// its program on the files as it hashes them, so they would hash as that
-/// program says. Drivers from the user's global or the system config stay
-/// allowed (and run with a PATH outside the files). `config` is git running
-/// [`FILTERS`] in the repository at `dir`.
-fn refuse_own_filters(mut config: Command, dir: &Path) -> Result<()> {
-    let out = config.output().map_err(|e| spawn_error(dir, &FILTERS, e))?;
-    if out.status.code() == Some(1) && out.stdout.is_empty() {
-        return Ok(()); // none at all
+/// git processes running now, and the private export folders in use, so a
+/// stop signal can end them and leave nothing behind.
+static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static EXPORTS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Kill every git this module is running and remove its private export
+/// folders. For signal handlers and the panic hook.
+pub fn stop_all() {
+    let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for pid in running {
+        kill(pid);
     }
-    for line in finish(out, &FILTERS)?.lines() {
-        let Some((scope, entry)) = line.split_once('\t') else {
-            continue;
-        };
-        if !matches!(scope, "system" | "global" | "command") {
-            let key = entry.split(' ').next().unwrap_or(entry);
-            return Err(Error::Usage(format!(
-                "the git repository at {} sets {key} in its own config, a filter git would run \
-                 on the files as it hashes them, so they could hash as anything. Move it to your \
-                 global git config, or remove it.",
-                dir.display()
-            )));
+    let exports = std::mem::take(&mut *EXPORTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for dir in exports {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A process git started, killed by [`stop_all`] until it is dropped.
+struct Tracked<'a>(&'a Mutex<BTreeSet<u32>>, u32);
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+/// Run `c` to the end, with `input` (if any) on its stdin. git runs in a
+/// process group of its own on Unix, so stopping it stops what it started.
+fn run(mut c: Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+    c.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = c.spawn()?;
+    RUNNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(child.id());
+    let _tracked = Tracked(&RUNNING, child.id());
+    let stdin = child.stdin.take();
+    // Written alongside the read, so a long output cannot block a long input.
+    std::thread::scope(|s| {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            s.spawn(move || stdin.write_all(input));
+        }
+        child.wait_with_output()
+    })
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    // SAFETY: killpg only sends a signal; a group already gone is ignored.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn kill(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: a handle this opens, used once and closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !process.is_null() {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
         }
     }
-    Ok(())
-}
-
-fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    finish(run_git(dir, args, index)?, args).map(|s| s.trim().to_owned())
-}
-
-/// Run git with `input` on stdin.
-fn git_with_input(dir: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
-    let mut child = git(dir, args, index)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| spawn_error(dir, args, e))?;
-    let failed = |e: std::io::Error| Error::Local(format!("git {}: {e}", args[0]));
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(failed)?;
-    }
-    finish(child.wait_with_output().map_err(failed)?, args)
 }
 
 /// git, found up front, could not start in `dir`: when the system says
@@ -493,186 +760,781 @@ fn finish(out: Output, args: &[&str]) -> Result<String> {
     })
 }
 
-fn git_artifact(dir: &Path) -> Result<Artifact> {
-    let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"], None)?);
-    // The project directory relative to the top, with a trailing slash.
-    let prefix = git_out(dir, &["rev-parse", "--show-prefix"], None)?;
-    let real = PathBuf::from(git_out(
-        &top,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        None,
-    )?);
-    refuse_own_filters(git(&top, &FILTERS, None)?, &top)?;
-    let tmp = crate::private_temp_dir("oss-verdict-index-")?;
-    let index = tmp.path().join("index");
-    // Start from the real index, so unchanged files are not hashed again.
-    if real.exists() {
-        std::fs::copy(&real, &index)
-            .map_err(|e| Error::Local(format!("copying the git index: {e}")))?;
-    }
-    let idx = Some(index.as_path());
-    // Look at every file, including ones flagged assume-unchanged or
-    // skip-worktree in the copy. One flag per call: given both, git applies
-    // only the first.
-    let paths = finish(run_git(&top, &["ls-files", "-z"], idx)?, &["ls-files"])?;
-    for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
-        git_with_input(
-            &top,
-            &["update-index", flag, "-z", "--stdin"],
-            idx,
-            paths.as_bytes(),
-        )?;
-    }
-    git_out(&top, &["add", "--all"], idx)?;
-    let tree = git_out(&top, &["write-tree"], idx)?;
-    let object_format = git_out(&top, &["rev-parse", "--show-object-format"], None)?;
-
-    if !prefix.is_empty() {
-        let entry = git_out(
-            &top,
-            &["ls-tree", "--name-only", &tree, "--", &prefix],
-            None,
-        )?;
-        if entry.is_empty() {
-            return Err(Error::Usage(format!(
-                "{} is not part of the files git sees in {} (is it ignored?), so no digest \
-                 would cover it. Judge it from outside that repository, or stop ignoring it.",
-                dir.display(),
-                top.display()
-            )));
-        }
-    }
-    refuse_dirty_nested(&top, idx)?;
-    let ignored = finish(
-        run_git(
-            &top,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-            ],
-            idx,
-        )?,
-        &["ls-files"],
-    )?
-    .split('\0')
-    .filter(|p| !p.is_empty())
-    .map(str::to_owned)
-    .collect();
-
-    Ok(git_tree_artifact(object_format, tree, top, ignored))
+/// How a repository's git spells a path, so its output can be matched to
+/// the names on disk: case-folded where the file system ignores case, and
+/// composed where git composes names (`core.precomposeUnicode`, on macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Keys {
+    fold: bool,
+    precompose: bool,
 }
 
-/// A nested repository or submodule counts at its checked-out commit, so
-/// uncommitted changes inside one would be invisible to the digest.
-fn refuse_dirty_nested(top: &Path, idx: Option<&Path>) -> Result<()> {
-    let tools = Tools::for_files(top);
-    let staged = finish(run_git(top, &["ls-files", "-s", "-z"], idx)?, &["ls-files"])?;
-    for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
-        let Some((_, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let nested = top.join(path);
-        if nested.join(".git").symlink_metadata().is_err() {
-            continue; // not checked out: there are no files to see
-        }
-        // Its own git, run like any other here: with programs from outside
-        // the outer files and GIT_SETTINGS, so its config cannot hide a change.
-        let nested_git = |args: &[&str]| -> Result<Command> {
-            let mut c = git_in(&tools, &nested, args, None)?;
-            c.env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE");
-            Ok(c)
-        };
-        refuse_own_filters(nested_git(&FILTERS)?, &nested)?;
-        let args = [
-            "status",
-            "--porcelain",
-            "--ignore-submodules=none",
-            "--untracked-files=all",
-        ];
-        let status = nested_git(&args)?
-            .output()
-            .map_err(|e| spawn_error(&nested, &args, e))?;
-        let out = finish(status, &args)?;
-        if !out.trim().is_empty() {
-            return Err(Error::Usage(format!(
-                "{path} is a nested repository with uncommitted changes, which the digest \
-                 cannot see (it records only the nested commit). Commit them there, or \
-                 remove them, then run again."
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<()> {
-    let io = |p: &Path, e: std::io::Error| Error::Local(format!("{}: {e}", p.display()));
-    for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
-        let entry = entry.map_err(|e| io(dir, e))?;
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let rel = path.strip_prefix(root).map_err(|_| {
-            Error::Local(format!("{} is outside {}", path.display(), root.display()))
-        })?;
-        let rel = rel
-            .to_str()
-            .ok_or_else(|| {
-                Error::Local(format!(
-                    "{}: file names must be UTF-8 to be part of a manifest",
-                    path.display()
-                ))
-            })?
-            .replace('\\', "/");
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
-        let ft = meta.file_type();
-        let (mode, bytes) = if ft.is_dir() {
-            walk(root, &path, out)?;
-            continue;
-        } else if ft.is_symlink() {
-            let target = std::fs::read_link(&path).map_err(|e| io(&path, e))?;
-            let target = target.to_str().ok_or_else(|| {
-                Error::Local(format!("{}: symlink targets must be UTF-8", path.display()))
-            })?;
-            ("120000", target.as_bytes().to_vec())
-        } else if ft.is_file() {
-            let bytes = std::fs::read(&path).map_err(|e| io(&path, e))?;
-            (
-                if executable(&meta) {
-                    "100755"
-                } else {
-                    "100644"
-                },
-                bytes,
-            )
+impl Keys {
+    fn key(&self, path: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let path: String = if self.precompose {
+            path.nfc().collect()
         } else {
-            return Err(Error::Local(format!(
-                "{}: only files, directories and symlinks can be part of a manifest",
-                path.display()
-            )));
+            path.to_owned()
         };
-        out.push(Entry {
-            path: rel,
-            mode,
-            sha256: hex::encode(Sha256::digest(&bytes)),
-        });
+        if self.fold {
+            path.to_lowercase()
+        } else {
+            path
+        }
     }
-    Ok(())
 }
 
+/// Paths git ignores, each with everything under it, by [`Keys::key`]. A
+/// walk meets a folder before what is in it, so each path is one lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Skip(HashSet<String>);
+
+impl Skip {
+    fn covers(&self, key: &str) -> bool {
+        self.0.contains(key)
+    }
+}
+
+/// The files to hash, and what is left out, found by walking the judged
+/// root. With `tools`, each repository's git says what it ignores.
+struct Walk<'t> {
+    root: PathBuf,
+    tools: Option<&'t Tools>,
+    keys: Keys,
+    skip: Skip,
+    /// Left out by path: the repositories' `.git` folders.
+    gits: BTreeSet<String>,
+    /// Nested repositories, by path.
+    nested: BTreeSet<String>,
+    files: Vec<String>,
+    empty: Vec<String>,
+    seen: Seen,
+}
+
+impl<'t> Walk<'t> {
+    fn new(root: &Path, tools: Option<&'t Tools>) -> Result<Self> {
+        let mut walk = Self {
+            root: root.to_owned(),
+            tools,
+            keys: Keys::default(),
+            skip: Skip::default(),
+            gits: BTreeSet::new(),
+            nested: BTreeSet::new(),
+            files: Vec::new(),
+            empty: Vec::new(),
+            seen: Seen::default(),
+        };
+        if tools.is_some() {
+            walk.keys.fold = case_insensitive(root);
+            if cfg!(target_os = "macos") {
+                let set = walk.git_in_repo(
+                    "",
+                    &["config", "--type=bool", "--get", "core.precomposeUnicode"],
+                    &[0, 1],
+                )?;
+                walk.keys.precompose = set.trim() == "true";
+            }
+            walk.enter_repo("")?;
+        }
+        Ok(walk)
+    }
+
+    /// git in the repository at `rel` (from the root), as [`git_in`] runs
+    /// it, with case as the file system has it; a nested one's git does not
+    /// keep the variables naming the outer repository. An exit in `ok`
+    /// counts as success.
+    fn git_in_repo(&self, rel: &str, args: &[&str], ok: &[i32]) -> Result<String> {
+        repo_git(
+            self.tools.expect("git is used with tools"),
+            &self.root,
+            rel,
+            self.keys,
+            args,
+            None,
+            ok,
+        )
+    }
+
+    /// Note what the repository at `rel` ignores, and its submodules that
+    /// are not checked out.
+    fn enter_repo(&mut self, rel: &str) -> Result<()> {
+        let prefix = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        let args = [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ];
+        for path in self
+            .git_in_repo(rel, &args, &[0])?
+            .split('\0')
+            .filter(|p| !p.is_empty())
+        {
+            let full = format!("{prefix}{path}");
+            self.skip
+                .0
+                .insert(self.keys.key(full.trim_end_matches('/')));
+            self.seen.ignored.push(full);
+        }
+        let top = self.root.join(rel);
+        if top.join(".gitmodules").is_file() {
+            let args = [
+                "config",
+                "-z",
+                "--file",
+                ".gitmodules",
+                "--get-regexp",
+                r"^submodule\..*\.path$",
+            ];
+            let listed = self.git_in_repo(rel, &args, &[0, 1])?;
+            let paths: Vec<&str> = listed
+                .split('\0')
+                .filter_map(|e| e.split_once('\n').map(|(_, p)| p))
+                .filter(|p| {
+                    let folder = top.join(p);
+                    Path::new(p)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && folder.is_dir()
+                        && folder.join(".git").symlink_metadata().is_err()
+                })
+                .collect();
+            if !paths.is_empty() {
+                // A submodule only where the index has one, or the folder
+                // is empty (not a stale entry over tracked files). `./`, so
+                // a path is that path, not pathspec magic.
+                let literal: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
+                let mut args = vec!["ls-files", "-s", "-z", "--"];
+                args.extend(literal.iter().map(String::as_str));
+                let staged = self.git_in_repo(rel, &args, &[0])?;
+                for path in paths {
+                    let gitlink = staged
+                        .split('\0')
+                        .any(|r| r.starts_with("160000 ") && r.ends_with(&format!("\t{path}")));
+                    let empty = std::fs::read_dir(top.join(path))
+                        .map(|mut l| l.next().is_none())
+                        .unwrap_or(false);
+                    if gitlink || empty {
+                        self.seen.unchecked.push(format!("{prefix}{path}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk the folder at `rel` (from the root).
+    fn dir(&mut self, rel: &str) -> Result<()> {
+        let dir = self.root.join(rel);
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if !rel.is_empty() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.seen.unreadable.push(rel.to_owned());
+                return Ok(());
+            }
+            Err(e) => return Err(io_error(&dir, &e)),
+        };
+        let repo_top = (rel.is_empty() && self.tools.is_some()) || self.nested.contains(rel);
+        let mut any = false;
+        for entry in listing {
+            any = true;
+            let entry = entry.map_err(|e| io_error(&dir, &e))?;
+            let path = entry.path();
+            let os_name = entry.file_name();
+            // Shown with U+FFFD where it is not UTF-8, as git's output is read.
+            let name = os_name.to_string_lossy();
+            let child = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if name == ".git" && (repo_top || crate::tools::is_repository(&path)) {
+                if self.tools.is_none() && !rel.is_empty() {
+                    self.seen.skipped_git.push(child.clone());
+                }
+                self.gits.insert(child);
+                continue;
+            }
+            if self.skip.covers(&self.keys.key(&child)) {
+                continue;
+            }
+            if os_name.to_str().is_none() {
+                // No manifest path can hold it, and leaving it out would let
+                // files that differ in it share a digest.
+                return Err(not_utf8(&child));
+            }
+            let ft = entry.file_type().map_err(|e| io_error(&path, &e))?;
+            if ft.is_dir() {
+                if self.tools.is_some() && crate::tools::is_repository(&path.join(".git")) {
+                    self.nested.insert(child.clone());
+                    self.enter_repo(&child)?;
+                }
+                self.dir(&child)?;
+            } else if ft.is_file() || ft.is_symlink() {
+                self.files.push(child);
+            } else {
+                self.seen.special.push(child);
+            }
+        }
+        if !any && !rel.is_empty() {
+            self.empty.push(rel.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Walk, hash every file on the machine's threads, and make the digest.
+    fn artifact(mut self, commit: Option<String>) -> Result<Artifact> {
+        self.dir("")?;
+        let root = self.root.clone();
+        let found = in_parallel(&self.files, |rel| read_entry(&root.join(rel), rel));
+        let mut entries = Vec::with_capacity(self.files.len() + self.empty.len());
+        let mut left = self.gits;
+        for (rel, found) in self.files.into_iter().zip(found) {
+            match found? {
+                Found::Entry(e, pointer) => {
+                    if pointer {
+                        self.seen.pointers.push(rel);
+                    }
+                    entries.push(e);
+                }
+                Found::Special => {
+                    self.seen.special.push(rel.clone());
+                    left.insert(rel);
+                }
+                Found::Unreadable => {
+                    self.seen.unreadable.push(rel.clone());
+                    left.insert(rel);
+                }
+            }
+        }
+        left.extend(self.seen.special.iter().cloned());
+        left.extend(self.seen.unreadable.iter().cloned());
+        // Each ignored folder once, not what it holds as well (a venv's own
+        // .gitignore ignores it all, so git lists both).
+        let ignored = std::mem::take(&mut self.seen.ignored);
+        let folders: BTreeSet<&str> = ignored
+            .iter()
+            .filter(|p| p.ends_with('/'))
+            .map(String::as_str)
+            .collect();
+        let inside = |p: &str| {
+            p.match_indices('/')
+                .any(|(i, _)| i + 1 < p.len() && folders.contains(&p[..=i]))
+        };
+        self.seen.ignored = ignored.iter().filter(|p| !inside(p)).cloned().collect();
+        // Named, but for a submodule's folder, which a checkout has too.
+        let unchecked = &self.seen.unchecked;
+        self.seen.empty = self
+            .empty
+            .iter()
+            .filter(|p| !unchecked.contains(p))
+            .cloned()
+            .collect();
+        entries.extend(self.empty.into_iter().map(|path| Entry {
+            path,
+            mode: FOLDER,
+            sha256: None,
+        }));
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let body =
+            json!({"digest_version": DIGEST_VERSION, "kind": "manifest", "entries": entries});
+        let binding = Binding {
+            root: self.root,
+            entries: entries
+                .iter()
+                .map(|e| (e.path.clone(), e.clone()))
+                .collect(),
+            skip: self.skip,
+            left,
+            nested: self.nested,
+            git: self.tools.is_some(),
+            keys: self.keys,
+        };
+        Ok(Artifact {
+            digest: wrap(&body),
+            entries,
+            seen: self.seen,
+            binding,
+            commit,
+        })
+    }
+}
+
+/// git in the repository at `rel` under `root`, with case as the file
+/// system has it, from `input` if given; an exit in `ok` counts as success.
+fn repo_git(
+    tools: &Tools,
+    root: &Path,
+    rel: &str,
+    keys: Keys,
+    args: &[&str],
+    input: Option<&[u8]>,
+    ok: &[i32],
+) -> Result<String> {
+    let top = root.join(rel);
+    let case = format!("core.ignoreCase={}", keys.fold);
+    let all: Vec<&str> = ["-c", case.as_str()]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    let mut c = git_in(tools, &top, &all)?;
+    if !rel.is_empty() {
+        for var in OUTER_REPO_VARS {
+            c.env_remove(var);
+        }
+    }
+    let out = run(c, input).map_err(|e| spawn_error(&top, args, e))?;
+    match out.status.code() {
+        Some(code) if code != 0 && ok.contains(&code) => Ok(String::new()),
+        // Paths that are not UTF-8 read as the walk reads them.
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        _ => finish(out, args),
+    }
+}
+
+/// A walked path, read.
+enum Found {
+    /// With whether it is a Git LFS pointer file.
+    Entry(Entry, bool),
+    /// Not a file or link any more.
+    Special,
+    Unreadable,
+}
+
+/// The file or link at `path` (named `rel`), read once.
+fn read_entry(path: &Path, rel: &str) -> Result<Found> {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if denied(&e) => return Ok(Found::Unreadable),
+        Err(e) => return Err(io_error(path, &e)),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(path).map_err(|e| io_error(path, &e))?;
+        #[cfg(unix)]
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().replace('\\', "/").into_bytes();
+        let e = Entry {
+            path: rel.to_owned(),
+            mode: "120000",
+            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+        };
+        return Ok(Found::Entry(e, false));
+    }
+    if !ft.is_file() {
+        return Ok(Found::Special);
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if denied(&e) => return Ok(Found::Unreadable),
+        Err(e) => return Err(io_error(path, &e)),
+    };
+    let (mut h, mut head) = (Sha256::new(), Vec::new());
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_error(path, &e)),
+        };
+        h.update(&buf[..n]);
+        total += n as u64;
+        if total < LFS_POINTER_MAX {
+            head.extend_from_slice(&buf[..n]);
+        }
+    }
+    let pointer = total < LFS_POINTER_MAX && is_lfs_pointer(&head);
+    let e = Entry {
+        path: rel.to_owned(),
+        mode: file_mode(&meta),
+        sha256: Some(hex::encode(h.finalize())),
+    };
+    Ok(Found::Entry(e, pointer))
+}
+
+/// Whether `bytes` are a Git LFS pointer, whole, as git-lfs writes one.
+fn is_lfs_pointer(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let fields = text
+        .strip_prefix("version https://git-lfs.github.com/spec/v1\noid sha256:")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|rest| rest.split_once("\nsize "));
+    let Some((oid, size)) = fields else {
+        return false;
+    };
+    oid.len() == 64
+        && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !size.is_empty()
+        && size.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What the files were when digested, to compare the disk with after the
+/// checks without asking git about them again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Binding {
+    root: PathBuf,
+    entries: BTreeMap<String, Entry>,
+    skip: Skip,
+    /// Left out by path: `.git` folders, and what could not be hashed.
+    left: BTreeSet<String>,
+    nested: BTreeSet<String>,
+    /// Whether git said what is ignored, and so may say it of new paths.
+    git: bool,
+    keys: Keys,
+}
+
+impl Binding {
+    /// What differs on disk from this record: entries changed or deleted,
+    /// and new paths git does not ignore.
+    fn changes(&self) -> Result<Vec<Change>> {
+        // Folders that held recorded entries: walked, not new.
+        let held: BTreeSet<&str> = self
+            .entries
+            .keys()
+            .flat_map(|p| {
+                p.match_indices('/')
+                    .map(move |(i, _)| &p[..i])
+                    .chain([p.as_str()])
+            })
+            .chain(self.nested.iter().map(String::as_str))
+            .collect();
+        let mut again = Rewalk {
+            b: self,
+            held: &held,
+            found: BTreeSet::new(),
+            reads: Vec::new(),
+            changes: Vec::new(),
+            new: Vec::new(),
+            raw: BTreeMap::new(),
+            new_folders: BTreeSet::new(),
+        };
+        let mut dirs = vec![String::new()];
+        // New folders are looked into only when git does not ignore them.
+        while !dirs.is_empty() {
+            for dir in std::mem::take(&mut dirs) {
+                again.dir(&dir)?;
+            }
+            let new = std::mem::take(&mut again.new);
+            for (path, folder) in self.not_ignored(new, &again.raw)? {
+                if again.raw.contains_key(&path) {
+                    return Err(not_utf8(&path));
+                }
+                if folder {
+                    again.new_folders.insert(path.clone());
+                    dirs.push(path);
+                } else {
+                    again.changes.push(Change {
+                        path,
+                        how: How::Created,
+                    });
+                }
+            }
+        }
+        let Rewalk {
+            found,
+            reads,
+            mut changes,
+            ..
+        } = again;
+        let now = in_parallel(&reads, |rel| read_entry(&self.root.join(rel), rel));
+        for (rel, now) in reads.into_iter().zip(now) {
+            let same = matches!(now?, Found::Entry(e, _) if Some(&e) == self.entries.get(&rel));
+            if !same {
+                changes.push(Change {
+                    path: rel,
+                    how: How::Changed,
+                });
+            }
+        }
+        changes.extend(
+            self.entries
+                .keys()
+                .filter(|p| !found.contains(*p))
+                .map(|p| Change {
+                    path: p.clone(),
+                    how: How::Deleted,
+                }),
+        );
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(changes)
+    }
+
+    /// Of `paths` (each marked if a folder), the ones git does not ignore,
+    /// asked of the repository each is in. Which files git tracks does not
+    /// matter: these were not on disk before.
+    fn not_ignored(
+        &self,
+        paths: Vec<(String, bool)>,
+        raw: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Vec<(String, bool)>> {
+        if paths.is_empty() || !self.git {
+            return Ok(paths);
+        }
+        let tools = Tools::for_files(&self.root)?;
+        // From the repository holding it: its bytes, which git echoes (and
+        // which read back as the shown path).
+        let mut by_repo: BTreeMap<&str, Vec<&[u8]>> = BTreeMap::new();
+        for (path, _) in &paths {
+            let repo = self
+                .nested
+                .iter()
+                .filter(|n| {
+                    path.strip_prefix(n.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+                })
+                .max_by_key(|n| n.len())
+                .map_or("", String::as_str);
+            // The repository's part is UTF-8, so the same bytes in both.
+            let bytes = raw.get(path).map_or(path.as_bytes(), Vec::as_slice);
+            let inside = &bytes[repo.len()..];
+            by_repo
+                .entry(repo)
+                .or_default()
+                .push(inside.strip_prefix(b"/").unwrap_or(inside));
+        }
+        let mut ignored = BTreeSet::new();
+        for (repo, inside) in by_repo {
+            // `./`, so a name like `:(glob)x` is that file, not pathspec magic.
+            let input: Vec<u8> = inside
+                .iter()
+                .flat_map(|p| [b"./", *p, b"\0"].concat())
+                .collect();
+            let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+            // 1: none of them is ignored.
+            let text = repo_git(
+                &tools,
+                &self.root,
+                repo,
+                self.keys,
+                &args,
+                Some(&input),
+                &[1],
+            )?;
+            let prefix = if repo.is_empty() {
+                String::new()
+            } else {
+                format!("{repo}/")
+            };
+            ignored.extend(
+                text.split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!("{prefix}{}", p.strip_prefix("./").unwrap_or(p))),
+            );
+        }
+        Ok(paths
+            .into_iter()
+            .filter(|(p, _)| !ignored.contains(p))
+            .collect())
+    }
+}
+
+/// The disk side of [`Binding::changes`].
+struct Rewalk<'r> {
+    b: &'r Binding,
+    held: &'r BTreeSet<&'r str>,
+    /// Recorded entries still on disk.
+    found: BTreeSet<String>,
+    /// Recorded files and links to read again.
+    reads: Vec<String>,
+    changes: Vec<Change>,
+    /// Paths not in the record, each marked if a folder.
+    new: Vec<(String, bool)>,
+    /// The bytes of new paths whose names are not UTF-8, by shown path.
+    raw: BTreeMap<String, Vec<u8>>,
+    /// New folders git does not ignore: one left empty is new too.
+    new_folders: BTreeSet<String>,
+}
+
+impl Rewalk<'_> {
+    fn dir(&mut self, rel: &str) -> Result<()> {
+        let dir = self.b.root.join(rel);
+        let listing = std::fs::read_dir(&dir).map_err(|e| io_error(&dir, &e))?;
+        let mut any = false;
+        for entry in listing {
+            any = true;
+            let entry = entry.map_err(|e| io_error(&dir, &e))?;
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            let child = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if self.b.left.contains(&child) || self.b.skip.covers(&self.b.keys.key(&child)) {
+                continue;
+            }
+            if os_name.to_str().is_none() {
+                // New, whatever its shown name looks like: refused unless git
+                // ignores it, asked by its own bytes (`rel` is UTF-8, as only
+                // such folders are walked).
+                let mut raw = rel.as_bytes().to_vec();
+                if !rel.is_empty() {
+                    raw.push(b'/');
+                }
+                raw.extend_from_slice(os_name.as_encoded_bytes());
+                self.raw.insert(child.clone(), raw);
+                self.new.push((child, false));
+                continue;
+            }
+            let ft = entry.file_type().map_err(|e| io_error(&entry.path(), &e))?;
+            let was = self.b.entries.get(&child);
+            if ft.is_dir() && was.is_some_and(|e| e.mode != FOLDER) {
+                // A file or link that is now a folder.
+                self.found.insert(child.clone());
+                self.changes.push(Change {
+                    path: child,
+                    how: How::Changed,
+                });
+            } else if ft.is_dir() {
+                if self.held.contains(child.as_str()) {
+                    self.dir(&child)?;
+                } else {
+                    // A new repository's .git is named, not looked into.
+                    let folder = name != ".git";
+                    self.new.push((child, folder));
+                }
+            } else if self.b.entries.contains_key(&child) {
+                self.found.insert(child.clone());
+                self.reads.push(child);
+            } else if ft.is_file() || ft.is_symlink() {
+                self.new.push((child, false));
+            }
+        }
+        // A recorded empty folder is still there, but anything in it, even
+        // an ignored name, changes it, as in the digest.
+        if self.b.entries.get(rel).is_some_and(|e| e.mode == FOLDER) {
+            self.found.insert(rel.to_owned());
+            if any {
+                self.changes.push(Change {
+                    path: rel.to_owned(),
+                    how: How::Changed,
+                });
+            }
+        }
+        if !any && self.new_folders.contains(rel) {
+            self.changes.push(Change {
+                path: format!("{rel}/"),
+                how: How::EmptyFolder,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A private folder in use, removed by [`stop_all`] until dropped.
+struct Kept(PathBuf);
+
+impl Kept {
+    fn new(dir: &Path) -> Self {
+        EXPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_owned());
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        EXPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Whether the file system holding the repository at `top` ignores case:
+/// `.GIT` is its `.git` (on Unix, the same file, so a `.GIT` folder planted
+/// beside it on a file system that keeps case does not count).
+fn case_insensitive(top: &Path) -> bool {
+    let (Ok(lower), Ok(upper)) = (
+        std::fs::symlink_metadata(top.join(".git")),
+        std::fs::symlink_metadata(top.join(".GIT")),
+    ) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        lower.dev() == upper.dev() && lower.ino() == upper.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (lower, upper);
+        true
+    }
+}
+
+/// `f` of each of `items`, in order, on up to 4 threads (more only contend
+/// for the file system).
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    if threads < 2 || items.len() < 64 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else {
+                            return done;
+                        };
+                        done.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    for (i, r) in parts.into_iter().flatten() {
+        out[i] = Some(r);
+    }
+    out.into_iter()
+        .map(|r| r.expect("every item was done"))
+        .collect()
+}
+
+/// `e`, met reading `path`, in plain words (without the system's code).
+fn io_error(path: &Path, e: &std::io::Error) -> Error {
+    let text = e.to_string();
+    let words = text.split(" (os error").next().unwrap_or(&text);
+    Error::Local(format!("{}: {}", path.display(), words.to_lowercase()))
+}
+
+/// A file's mode as git records it: executable when its owner may run it.
 #[cfg(unix)]
-fn executable(meta: &std::fs::Metadata) -> bool {
+fn file_mode(meta: &std::fs::Metadata) -> &'static str {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
+    if meta.permissions().mode() & 0o100 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
 }
 
 #[cfg(not(unix))]
-fn executable(_: &std::fs::Metadata) -> bool {
-    false
+fn file_mode(_: &std::fs::Metadata) -> &'static str {
+    "100644"
 }
