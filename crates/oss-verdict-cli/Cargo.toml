@@ -23,7 +23,8 @@ oss-verdict-server.workspace = true
 axum.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
-tokio = { workspace = true, features = ["process", "time", "fs", "io-util", "io-std"] }
+tokio = { workspace = true, features = ["process", "time", "fs", "io-util", "io-std", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 reqwest.workspace = true
 url.workspace = true
 percent-encoding.workspace = true

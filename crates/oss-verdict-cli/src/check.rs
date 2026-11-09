@@ -32,7 +32,9 @@
 //! keys from it waits until the check's timeout), and when sh exits the rest
 //! of the job is killed.
 //!
-//! Output is scanned for `expect` as it arrives and is never kept.
+//! Output is scanned for `expect` as it arrives and is never kept. When it is
+//! shown, it goes to stderr a whole line at a time, each line tagged with the
+//! check's id, so the lines of checks running together never mix.
 
 use crate::contract::Check;
 use crate::tools::Tools;
@@ -51,6 +53,10 @@ pub const PROCEDURE_VERSION: &str = "sh-check/1";
 
 /// How long output may stay open after sh exits and its group is killed.
 const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+/// The longest line shown whole. A longer one is shown in pieces of this
+/// size, so a line without an end never fills memory.
+const LINE_MAX: usize = 64 * 1024;
 
 /// An observation of the files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,8 +164,8 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
 
 /// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
 /// checks (see [`Tools::check_path`]) and without the service token
-/// ([`crate::api::TOKEN_VAR`]). With `echo`, its output is copied to stderr as
-/// it arrives.
+/// ([`crate::api::TOKEN_VAR`]). With `echo`, each line of its output is shown
+/// on stderr as it ends, tagged with the check's id.
 pub async fn run(
     tools: &Tools,
     sh: &Path,
@@ -237,6 +243,7 @@ pub async fn run(
         return could_not_run("its output could not be captured".into());
     };
     let needle = check.expect.as_deref().map(str::as_bytes);
+    let echo = echo.then_some(check.id.as_str());
     let mut reading = std::pin::pin!(async {
         let (out, err) = tokio::join!(scan(stdout, needle, echo), scan(stderr, needle, echo));
         Ok::<bool, std::io::Error>(out? || err?)
@@ -401,24 +408,27 @@ fn stopped_from_outside(signal: i32) -> Option<&'static str> {
 }
 
 /// Read to the end, reporting whether `needle` appeared. Keeps at most
-/// `needle.len() - 1` bytes, so output size never matters.
+/// `needle.len() - 1` bytes, plus the line being shown when `echo` names
+/// the check, so output size never matters.
 async fn scan(
     mut r: impl AsyncRead + Unpin,
     needle: Option<&[u8]>,
-    echo: bool,
+    echo: Option<&str>,
 ) -> std::io::Result<bool> {
     let mut found = needle.is_none();
     let mut window: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
-    let mut stderr = tokio::io::stderr();
+    let mut lines = echo.map(Lines::new);
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
+            if let Some(lines) = &mut lines {
+                show(&lines.end()).await;
+            }
             return Ok(found);
         }
-        if echo {
-            // Best effort: a closed stderr must not stop the check.
-            let _ = stderr.write_all(&buf[..n]).await;
+        if let Some(lines) = &mut lines {
+            show(&lines.add(&buf[..n])).await;
         }
         if let (false, Some(needle)) = (found, needle) {
             window.extend_from_slice(&buf[..n]);
@@ -431,6 +441,84 @@ async fn scan(
             }
         }
     }
+}
+
+/// One stream of a check's output, cut into lines that are shown each on a
+/// line of its own, after the check's id in brackets.
+struct Lines<'a> {
+    id: &'a str,
+    /// The line so far: at most [`LINE_MAX`] bytes.
+    part: Vec<u8>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(id: &'a str) -> Self {
+        Self {
+            id,
+            part: Vec::new(),
+        }
+    }
+
+    /// Take the next `bytes` of output; returns the lines they end, ready
+    /// to show.
+    fn add(&mut self, mut bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let room = LINE_MAX - self.part.len();
+            // A newline right after `room` bytes ends a line of LINE_MAX.
+            match memchr::memchr(b'\n', &bytes[..bytes.len().min(room + 1)]) {
+                Some(end) => {
+                    self.part.extend_from_slice(&bytes[..end]);
+                    self.line(&mut out);
+                    bytes = &bytes[end + 1..];
+                }
+                None if bytes.len() <= room => {
+                    self.part.extend_from_slice(bytes);
+                    break;
+                }
+                None => {
+                    self.part.extend_from_slice(&bytes[..room]);
+                    self.line(&mut out);
+                    bytes = &bytes[room..];
+                }
+            }
+        }
+        out
+    }
+
+    /// At the end of the output: a last line without a newline, if any.
+    fn end(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.part.is_empty() {
+            self.line(&mut out);
+        }
+        out
+    }
+
+    /// Move the line so far to `out`, tagged.
+    fn line(&mut self, out: &mut Vec<u8>) {
+        out.push(b'[');
+        out.extend_from_slice(self.id.as_bytes());
+        out.extend_from_slice(b"] ");
+        out.append(&mut self.part);
+        out.push(b'\n');
+    }
+}
+
+/// Held while lines are written to stderr, so that the lines of checks
+/// running together never mix.
+static SHOWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Write whole lines to stderr, and wait until they are written.
+async fn show(lines: &[u8]) {
+    if lines.is_empty() {
+        return;
+    }
+    let _alone = SHOWING.lock().await;
+    let mut stderr = tokio::io::stderr();
+    // Best effort: a closed stderr must not stop the check.
+    let _ = stderr.write_all(lines).await;
+    let _ = stderr.flush().await;
 }
 
 /// Groups of the checks running now, so a signal or a panic can stop them
@@ -716,15 +804,42 @@ mod tests {
     async fn output_is_scanned_not_kept() {
         // A needle split across reads is found.
         let split = Chunks(vec![b"1 pa".to_vec(), b"ssed\n".to_vec()]);
-        assert!(scan(split, Some(b"1 passed"), false).await.unwrap());
+        assert!(scan(split, Some(b"1 passed"), None).await.unwrap());
         // Gigabytes of output finish without being kept.
         let huge = Endless {
             left: 512 << 20,
             tail: Some(b"the-end".to_vec()),
         };
-        assert!(scan(huge, Some(b"the-end"), false).await.unwrap());
+        assert!(scan(huge, Some(b"the-end"), None).await.unwrap());
         let none = Chunks(vec![b"nothing here".to_vec()]);
-        assert!(!scan(none, Some(b"the-end"), false).await.unwrap());
+        assert!(!scan(none, Some(b"the-end"), None).await.unwrap());
+    }
+
+    #[test]
+    fn output_is_shown_a_whole_line_at_a_time() {
+        // A line that arrives in pieces is shown once it ends, an empty one
+        // too, and a last one without a newline at the end.
+        let mut l = Lines::new("c");
+        assert_eq!(l.add(b"one\ntw"), b"[c] one\n");
+        assert_eq!(l.add(b""), b"");
+        assert_eq!(l.add(b"o\n\nthr"), b"[c] two\n[c] \n");
+        assert_eq!(l.end(), b"[c] thr\n");
+        assert_eq!(l.end(), b"");
+        // A line of LINE_MAX bytes is whole; a longer one is shown in pieces
+        // of that size, so no more than that is kept.
+        let x = vec![b'x'; LINE_MAX];
+        assert_eq!(l.add(&x), b"");
+        assert_eq!(l.add(b"\n"), [&b"[c] "[..], &x, b"\n"].concat());
+        let y = vec![b'y'; LINE_MAX];
+        assert_eq!(l.add(&y), b"");
+        assert_eq!(l.add(b"yy"), [&b"[c] "[..], &y, b"\n"].concat());
+        assert!(l.part.len() <= LINE_MAX);
+        assert_eq!(l.add(b"\nz"), b"[c] yy\n");
+        assert_eq!(l.end(), b"[c] z\n");
+        let long = vec![b'w'; 2 * LINE_MAX + 1];
+        let shown = l.add(&long);
+        assert_eq!(shown.len(), 2 * (LINE_MAX + 5), "two whole pieces");
+        assert_eq!(l.end(), b"[c] w\n");
     }
 
     #[tokio::test]

@@ -104,6 +104,22 @@ mandatory = false
     )
 }
 
+/// A contract with one check per `(id, run)`, in that order, each proving a
+/// mandatory obligation of the same id.
+pub fn checks_text(checks: &[(&str, &str)]) -> String {
+    let mut text = String::from("project = \"p\"\nthread = \"t\"\nversion = 1\n");
+    for (id, run) in checks {
+        text += &format!("\n[[check]]\nid = \"{id}\"\nrun = \"{run}\"\n");
+    }
+    for (id, _) in checks {
+        text += &format!(
+            "\n[[obligation]]\nid = \"{id}\"\nclaim = \"{id} passes.\"\n\
+             falsifier = \"{id} fails\"\ncheck = \"{id}\"\n"
+        );
+    }
+    text
+}
+
 /// `path` as a check's `run` can name it on every platform: with `/`, which
 /// TOML and Git for Windows' sh both read as is.
 pub fn sh_path(path: &Path) -> String {
@@ -121,6 +137,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         env: env.into(),
         source,
         echo: false,
+        jobs: oss_verdict_cli::flow::default_jobs(),
         freeze: true,
         trace_thread: None,
     }

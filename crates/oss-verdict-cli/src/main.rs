@@ -70,8 +70,10 @@ enum Command {
     /// Run the frozen checks on these files and get a verdict
     ///
     /// If these files already have a verdict in this environment, it is shown
-    /// and nothing runs. If a check cannot run, nothing is recorded: fix the
-    /// cause and run again.
+    /// and nothing runs. Checks run at the same time, so they must not share
+    /// ports, temporary files or other state; otherwise pass --jobs 1. If a
+    /// check cannot run, the others are stopped and nothing is recorded: fix
+    /// the cause and run again.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
@@ -79,6 +81,10 @@ enum Command {
         /// Do not show check output
         #[arg(long, short)]
         quiet: bool,
+        /// How many checks to run at once. Default: $OSS_VERDICT_JOBS, else
+        /// the number of CPUs
+        #[arg(long, short, value_name = "N")]
+        jobs: Option<String>,
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
@@ -434,10 +440,12 @@ async fn run(command: Command) -> Result<i32> {
         Command::Run {
             at,
             quiet,
+            jobs,
             format,
             env,
             trace_thread,
         } => {
+            let jobs = flow::jobs_or_default(jobs)?;
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
             let api = at.connect(&p).await?;
@@ -445,6 +453,7 @@ async fn run(command: Command) -> Result<i32> {
                 env,
                 source: Source::Auto,
                 echo: !quiet,
+                jobs,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
                 trace_thread: trace_thread_of(trace_thread)?,
