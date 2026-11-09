@@ -68,6 +68,24 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - Run scripts as commands (`./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127; dash reports a missing script given to `sh` as 2, which is a fail.
 - When a check's shell exits, its process group is killed. [On Windows](#on-windows) it is a job object. Ctrl-C (or SIGTERM or SIGHUP) kills every running check's process group, and the run exits 3.
 - Without `-q`, each line a check prints, on its stdout or its stderr, is shown on stderr once it ends, after the check's id in brackets (`[tests] test result: ok`), so the lines of checks running together never mix. A last line without a newline is shown when the check ends, and a line longer than 64 KiB is shown in pieces of that size. stdout carries only the verdict, and `expect` is matched against the output as the check printed it.
+- Without `-q`, `run` also shows on stderr what is running, what is waiting and for how long. These lines are plain and whole, written like check output, so the two never mix:
+  - Before any check starts: how many checks will run, how many at once (`--jobs`, or fewer when there are fewer checks), and the CPUs and memory the run sees. The CPUs are what the default `--jobs` counts, which follows a container's CPU limit. The memory is the lowest cgroup v2 limit (`memory.max`) on the run's cgroup or a parent, when one is below physical memory, else physical memory.
+  - When a check starts or ends: the time since the run began, the checks running then and how many are waiting for a free slot. An end line gives the check's result and its own time, and a check that waited says for how long as it starts. While nothing changes, the same line comes again after 30 s.
+  - When the checks end: the wall time and the total time checks waited for a free slot. When they waited, it says more CPUs would run more of them at once, or a higher `--jobs` when it is below the number of CPUs. When fail-fast or a check that could not run stops the run, it says it stopped; on Ctrl-C there is none.
+  - When the files already have a verdict, no check runs and none of this is shown. None of it is recorded.
+
+  ```text
+  oss-verdict: 3 checks, 2 at a time (2 CPUs, 4.0 GiB)
+  oss-verdict: [0.0s] build started; running: build; 2 waiting
+  oss-verdict: [0.0s] tests started; running: build, tests; 1 waiting
+  oss-verdict: [4.1s] build passed in 4.1s; running: tests; 1 waiting
+  oss-verdict: [4.1s] lint started (waited 4.1s); running: tests, lint; 0 waiting
+  oss-verdict: [6.2s] lint passed in 2.1s; running: tests; 0 waiting
+  oss-verdict: [36.2s] still running: tests; 0 waiting
+  oss-verdict: [41.3s] tests failed in 41.3s; nothing running; 0 waiting
+  oss-verdict: done in 41.3s; checks waited 4.1s in all for a free slot; more CPUs would run more of them at once
+  ```
+
 - Checks must not write into the files they judge. After the checks, the files are read from disk again and compared with what was hashed before them, without asking git about them, since a check may have changed `.git`; git is asked only which new files it ignores. A file changed (or replaced by a folder) or deleted, a file put in a folder that was empty, or a new file git does not ignore, stops the run with exit 3, naming them: commit lock files and git-ignore build output. An empty folder a check creates is its output, like an ignored file: it is allowed, and the verdict names it. A file a check changes and puts back before it ends is not seen; that is out of scope.
 - A check that reads git's own state (tags, `git describe`, a link into `.git`) depends on something the digest does not cover, so its result may differ in another clone of the same files.
 

@@ -41,11 +41,12 @@ use crate::tools::Tools;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// The runner semantics recorded as each piece of evidence's
 /// `procedure_version`. Bump it when the classification above changes.
@@ -423,12 +424,12 @@ async fn scan(
         let n = r.read(&mut buf).await?;
         if n == 0 {
             if let Some(lines) = &mut lines {
-                show(&lines.end()).await;
+                show(lines.end()).await;
             }
             return Ok(found);
         }
         if let Some(lines) = &mut lines {
-            show(&lines.add(&buf[..n])).await;
+            show(lines.add(&buf[..n])).await;
         }
         if let (false, Some(needle)) = (found, needle) {
             window.extend_from_slice(&buf[..n]);
@@ -505,20 +506,20 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// Held while lines are written to stderr, so that the lines of checks
-/// running together never mix.
-static SHOWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Write whole lines to stderr, and wait until they are written.
-async fn show(lines: &[u8]) {
+/// Write whole lines to stderr, and wait until they are written. They are
+/// written off the async runtime while holding stderr's lock, so the lines of
+/// checks running together, and the run's progress, never mix, and a writer
+/// waiting for the lock never waits on a task that is not being polled.
+pub(crate) async fn show(lines: Vec<u8>) {
     if lines.is_empty() {
         return;
     }
-    let _alone = SHOWING.lock().await;
-    let mut stderr = tokio::io::stderr();
     // Best effort: a closed stderr must not stop the check.
-    let _ = stderr.write_all(lines).await;
-    let _ = stderr.flush().await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&lines).and_then(|()| stderr.flush());
+    })
+    .await;
 }
 
 /// Groups of the checks running now, so a signal or a panic can stop them

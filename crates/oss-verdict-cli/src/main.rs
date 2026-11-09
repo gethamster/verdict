@@ -82,7 +82,7 @@ enum Command {
     Run {
         #[command(flatten)]
         at: At,
-        /// Do not show check output
+        /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
         /// How many checks to run at once. Default: $OSS_VERDICT_JOBS, else

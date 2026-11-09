@@ -1413,6 +1413,93 @@ async fn check_output_is_shown_a_line_at_a_time_after_its_checks_id() {
 }
 
 #[tokio::test]
+async fn progress_shows_what_runs_what_waits_and_for_how_long() {
+    // Without -q, stderr shows a header (how many checks, how many at once,
+    // the CPUs), a line when each check starts or ends with the checks
+    // running and how many wait, and a summary with the time checks waited
+    // for a free slot. With one job the second check waits, and the summary
+    // says what would run more at once; with two nothing waits, and nothing
+    // after the checks mentions CPUs. -q shows none of it, and files that
+    // already have a verdict run nothing and show no progress.
+    let dir = temp("progress");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[("first", "sleep 0.3"), ("second", "true")]),
+    )
+    .unwrap();
+    let records = temp("progress-store");
+    let store = format!("sqlite://{}", records.join("v.db").display());
+    let run = |args: &[&str]| {
+        let mut c = bin();
+        c.arg("run").args(args).arg(&*dir);
+        ran(c)
+    };
+
+    let one = run(&["--store", "memory", "--jobs", "1"]).await;
+    assert_eq!(one.code, 0, "{}", one.stderr);
+    assert!(!one.stderr.contains(['\r', '\x1b']), "{:?}", one.stderr);
+    let lines: Vec<&str> = one.stderr.lines().collect();
+    assert!(
+        lines[0].starts_with("oss-verdict: 2 checks, 1 at a time (") && lines[0].contains(" CPU"),
+        "{}",
+        one.stderr
+    );
+    let at = |part: &str| {
+        let at: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].contains(part))
+            .collect();
+        assert_eq!(at.len(), 1, "{part:?} in {}", one.stderr);
+        at[0]
+    };
+    let order = [
+        "] first started; running: first; 1 waiting",
+        "] first passed in ",
+        "] second started (waited ",
+        "] second passed in ",
+        "oss-verdict: done in ",
+    ];
+    for pair in order.windows(2) {
+        assert!(at(pair[0]) < at(pair[1]), "{pair:?} in {}", one.stderr);
+    }
+    let summary = lines.last().unwrap();
+    assert!(
+        summary.contains("in all for a free slot; a higher --jobs (or more CPUs)"),
+        "{summary}"
+    );
+
+    let two = run(&["--store", "memory", "--jobs", "2"]).await;
+    assert_eq!(two.code, 0, "{}", two.stderr);
+    let summary = two.stderr.lines().last().unwrap();
+    assert!(
+        summary.ends_with("; checks waited 0s for a free slot"),
+        "{}",
+        two.stderr
+    );
+    assert!(
+        !two.stderr.lines().skip(1).any(|l| l.contains("CPU")),
+        "{}",
+        two.stderr
+    );
+
+    let quiet = run(&["--store", "memory", "--jobs", "1", "-q"]).await;
+    assert_eq!(quiet.code, 0, "{}", quiet.stderr);
+    assert!(quiet.stderr.is_empty(), "{}", quiet.stderr);
+
+    let mut freeze = bin();
+    freeze.args(["freeze", "--store", &store]).arg(&*dir);
+    assert_eq!(ran(freeze).await.code, 0);
+    let first = run(&["--store", &store]).await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let again = run(&["--store", &store]).await;
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(
+        again.stderr.contains("nothing was rerun") && !again.stderr.contains("CPU"),
+        "{}",
+        again.stderr
+    );
+}
+
+#[tokio::test]
 async fn through_a_service() {
     let dir = project_dir("service", "true");
     // Through a running service: freeze, run, show.
