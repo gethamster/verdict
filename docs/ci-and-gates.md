@@ -155,16 +155,16 @@ dagger call test-postgres   # or one check on its own
 |---|---|
 | `fmt` | `cargo fmt --check` |
 | `clippy` | `cargo clippy --all-targets -- -D warnings` |
-| `test` | `cargo test --workspace` |
-| `test-postgres` | the Postgres-backed tests (`-- --ignored`) against Postgres 17 |
+| `test` | the workspace tests, with `cargo nextest run --workspace`, then the doc tests with `cargo test --doc` |
+| `test-postgres` | the Postgres-backed tests (the ignored ones, with `cargo nextest run --run-ignored only`) against Postgres 17 |
 | `test-clickhouse` | the round trip through the OTel Collector into ClickHouse, with `REQUIRE_CLICKHOUSE=1`. A skipped or ignored test fails it, and so does a run with no tests |
 | `contract` | `scripts/verify-contract.sh` |
 | `windows` | `cargo clippy` of every target for `x86_64-pc-windows-gnu`, with mingw-w64. It links nothing, so a link error shows up only in `dagger call build --platform windows/amd64`. The tests are not run: there is no Windows to run them on |
 
 - **From any CI:** give the job a container runtime, install the Dagger CLI and run `dagger call check`. Its exit code is the result.
 - The checks get only the files they read: the Cargo manifests, `rust-toolchain.toml`, `crates/`, `contract/`, `fixtures/`, `skills/`, the documents the tests check (`README.md`, `docs/coding-agents.md`, `docs/verdict-predicate-v1.md`), `scripts/verify-contract.sh` and the Collector's config. An edit to any other file, such as the rest of the docs, is answered from Dagger's cache. A test that reads a file outside that list fails until the list in `.dagger/` names it.
-- The cargo checks run one after another in one cache volume, which holds cargo's home, its target directory and a copy of the checkout, and they build without debug info or incremental data. A run after an edit rebuilds only what the edit changed.
-- A cold `dagger call check` leaves about 10 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
+- The cargo checks run one after another in one cache volume, which holds cargo's home, its target directory and a copy of the checkout. They build without debug info or incremental data, and the Linux ones link with the `lld` that ships with the toolchain. A run after an edit rebuilds only what the edit changed.
+- A cold `dagger call check` leaves about 9.3 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
 - To cap the cache, put `{"gc": {"maxUsedSpace": "15GB"}}` in `engine.json` in Dagger's config folder (`~/.config/dagger/` on Linux, `~/Library/Application Support/dagger/` on macOS) before the CLI creates its engine container.
 - To empty it, run `dagger core engine local-cache prune`.
 - `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. An optional obligation reports the cache budget.
