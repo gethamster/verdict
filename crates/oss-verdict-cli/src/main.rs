@@ -73,7 +73,11 @@ enum Command {
     /// and nothing runs. Checks run at the same time, so they must not share
     /// ports, temporary files or other state; otherwise pass --jobs 1. If a
     /// check cannot run, the others are stopped and nothing is recorded: fix
-    /// the cause and run again.
+    /// the cause and run again. With --fail-fast, the first fail of a check
+    /// behind a mandatory obligation stops the others too, and the run
+    /// rejects. Like any verdict, that reject is final for these files,
+    /// contract and environment, so the stopped checks never run on them: to
+    /// see every failure, run without --fail-fast first, or change the files.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
@@ -85,6 +89,18 @@ enum Command {
         /// the number of CPUs
         #[arg(long, short, value_name = "N")]
         jobs: Option<String>,
+        /// Stop at the first fail of a check behind a mandatory obligation:
+        /// kill the checks still running, start no more, and reject. The
+        /// verdict names the checks that did not run. Default:
+        /// $OSS_VERDICT_FAIL_FAST (1 or true; 0 or false), else off
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        fail_fast: Option<String>,
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
@@ -441,11 +457,13 @@ async fn run(command: Command) -> Result<i32> {
             at,
             quiet,
             jobs,
+            fail_fast,
             format,
             env,
             trace_thread,
         } => {
             let jobs = flow::jobs_or_default(jobs)?;
+            let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
             let api = at.connect(&p).await?;
@@ -454,6 +472,7 @@ async fn run(command: Command) -> Result<i32> {
                 source: Source::Auto,
                 echo: !quiet,
                 jobs,
+                fail_fast,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
                 trace_thread: trace_thread_of(trace_thread)?,

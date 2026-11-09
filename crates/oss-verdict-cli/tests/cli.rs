@@ -1300,6 +1300,75 @@ async fn errors_name_the_fix() {
     )
     .await;
     assert_eq!(r.code, 0, "the flag did not win: {}", r.stderr);
+
+    // Fail-fast takes --fail-fast, =true or =false, else $OSS_VERDICT_FAIL_FAST
+    // as 1, true, 0 or false. With the flag the variable is not read, and
+    // the flag's value comes only after `=`, so DIR can follow it.
+    for (args, env) in [
+        (&["--fail-fast=maybe"][..], &[][..]),
+        (&["--fail-fast=1"], &[]),
+        (&["--fail-fast="], &[]),
+        (&[], &[("OSS_VERDICT_FAIL_FAST", "maybe")]),
+        (&[], &[("OSS_VERDICT_FAIL_FAST", "2")]),
+        (&[], &[("OSS_VERDICT_FAIL_FAST", "")]),
+    ] {
+        let r = run(&[&["--store", "memory"][..], args].concat(), env).await;
+        let from = if args.is_empty() {
+            "$OSS_VERDICT_FAIL_FAST"
+        } else {
+            "--fail-fast"
+        };
+        one_line_fix(&r, 3, &[from], &format!("{args:?} {env:?}"));
+    }
+    for flag in ["--fail-fast", "--fail-fast=false"] {
+        let r = run(
+            &["--store", "memory", flag],
+            &[("OSS_VERDICT_FAIL_FAST", "maybe")],
+        )
+        .await;
+        assert_eq!(r.code, 0, "{flag}: {}", r.stderr);
+    }
+}
+
+#[tokio::test]
+async fn fail_fast_follows_the_flag_else_the_variable() {
+    // `slow` would pass after 1 s; `bad` fails at once. On, the run rejects
+    // without `slow`'s evidence and says it stopped early; off, it weighs
+    // `slow`'s pass.
+    let dir = temp("fail-fast");
+    std::fs::write(
+        dir.join(FILE),
+        checks_text(&[("slow", "sleep 1"), ("bad", "exit 1")]),
+    )
+    .unwrap();
+    for (args, env, on) in [
+        (&["--fail-fast"][..], None, true),
+        (&["--fail-fast=true"], None, true),
+        (&["--fail-fast=false"], None, false),
+        (&[], Some("1"), true),
+        (&[], Some("true"), true),
+        (&[], Some("0"), false),
+        (&[], Some("false"), false),
+        (&[], None, false),
+        (&["--fail-fast"], Some("0"), true),
+        (&["--fail-fast=false"], Some("1"), false),
+    ] {
+        let mut c = bin();
+        c.args(["run", "--store", "memory", "--quiet", "--jobs", "2"])
+            .args(["--format", "json"])
+            .args(args)
+            .arg(&*dir);
+        if let Some(v) = env {
+            c.env("OSS_VERDICT_FAIL_FAST", v);
+        }
+        let r = ran(c).await;
+        let what = format!("{args:?} {env:?}");
+        assert_eq!(r.code, 1, "{what}: {}", r.stderr);
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        let slow = if on { "unknown" } else { "supported" };
+        assert_eq!(v["obligations"][0]["state"], slow, "{what}");
+        assert_eq!(r.stdout.contains("stopped early"), on, "{what}");
+    }
 }
 
 #[tokio::test]

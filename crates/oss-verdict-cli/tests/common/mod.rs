@@ -138,6 +138,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         source,
         echo: false,
         jobs: oss_verdict_cli::flow::default_jobs(),
+        fail_fast: false,
         freeze: true,
         trace_thread: None,
     }
@@ -212,6 +213,7 @@ pub fn bin() -> tokio::process::Command {
     for var in [
         "DATABASE_URL",
         "OSS_VERDICT_ENV",
+        "OSS_VERDICT_FAIL_FAST",
         "OSS_VERDICT_SERVER",
         "OSS_VERDICT_STORE",
         "OSS_VERDICT_TENANT",
