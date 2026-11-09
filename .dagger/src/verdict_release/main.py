@@ -25,6 +25,12 @@ USER = "verdict"
 WINDOWS_TARGET = "x86_64-pc-windows-gnu"
 MINGW = "gcc-mingw-w64-x86-64"
 
+# Cargo's home, its target directory and the copy of the checkout it builds
+# share one cache volume per toolchain, kept lean: no debug info and no
+# incremental build data, which only a debugger or an editing session uses.
+CACHE = "/cache"
+LEAN = {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
+
 # The images deploy/local/docker-compose.yml runs.
 POSTGRES_IMAGE = "postgres:17"
 CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:25.8.33.6"
@@ -36,7 +42,7 @@ class CheckFailed(Exception):
 
 
 def _synced(command: list[str]) -> list[str]:
-    """Run `command` in /build/src, after bringing that copy up to date with the checkout.
+    """Run `command` in the cache volume's copy of the checkout, after bringing it up to date.
 
     Cargo rebuilds a crate when its sources are newer than its last build. A
     checkout served from Dagger's cache can carry older file times than a build
@@ -44,7 +50,7 @@ def _synced(command: list[str]) -> list[str]:
     --checksum, without copying times, rewrites only the files whose contents
     changed, so cargo rebuilds exactly what changed, as in a local checkout.
     """
-    sync = 'mkdir -p /build/src && rsync -rlpc --delete /checkout/ /build/src/ && cd /build/src && exec "$@"'
+    sync = f'mkdir -p {CACHE}/src && rsync -rlpc --delete /checkout/ {CACHE}/src/ && cd {CACHE}/src && exec "$@"'
     return ["sh", "-ec", sync, "synced", *command]
 
 
@@ -87,21 +93,18 @@ def _test_totals(stdout: str) -> tuple[int, int, int]:
 
 @object_type
 class VerdictRelease:
-    async def _rust(
-        self,
-        source: dagger.Directory,
-        build: str | None = None,
-        windows: bool = False,
-    ) -> dagger.Container:
+    async def _rust(self, source: dagger.Directory, cargo: bool = False) -> dagger.Container:
         """A container with the toolchain rust-toolchain.toml pins and the checkout at /src.
 
         Everything runs as an ordinary user, as it would in CI: some tests
-        expect a write to fail where root could write. The cargo home lives in
-        a cache volume. With `build`, the checkout is at /checkout instead, and
-        cargo runs through `_synced` in the build volume of that name, which
-        holds a copy of the checkout and the target directory, so a rerun builds
-        only what changed. A build volume is locked to one cargo at a time:
-        cargo's own lock does not cover a test run, and another build could
+        expect a write to fail where root could write.
+
+        With `cargo`, the checkout is at /checkout instead, mingw-w64 and the
+        Windows target are installed, and the one cache volume is mounted at
+        /cache; run cargo there through `_synced`. Every cargo check uses this
+        same container and volume, and the volume is locked, so the checks
+        build one after another into one target directory. Cargo's own lock
+        would not do: it does not cover a test run, and another check could
         relink a test binary while it runs.
         """
         pin = tomllib.loads(await source.file("rust-toolchain.toml").contents())["toolchain"]
@@ -109,31 +112,23 @@ class VerdictRelease:
         ctr = dag.container().from_(f"rust:{channel}-bookworm")
         if components := pin.get("components"):
             ctr = ctr.with_exec(["rustup", "component", "add", *components])
-        if packages := (["rsync"] if build else []) + ([MINGW] if windows else []):
-            ctr = ctr.with_exec(
-                ["sh", "-ec", "apt-get update -qq && apt-get install -y -qq --no-install-recommends " + " ".join(packages)]
+        if cargo:
+            install = f"apt-get update -qq && apt-get install -y -qq --no-install-recommends rsync {MINGW}"
+            ctr = ctr.with_exec(["sh", "-ec", install + " && rm -rf /var/lib/apt/lists/*"]).with_exec(
+                ["rustup", "target", "add", WINDOWS_TARGET]
             )
-        if windows:
-            ctr = ctr.with_exec(["rustup", "target", "add", WINDOWS_TARGET])
-        ctr = (
-            ctr.with_exec(["useradd", "--create-home", "--uid", "1000", USER])
-            .with_mounted_cache("/cargo", dag.cache_volume("oss-verdict-cargo-home"), owner=USER)
-            .with_env_variable("CARGO_HOME", "/cargo")
-        )
-        if not build:
+        ctr = ctr.with_exec(["useradd", "--create-home", "--uid", "1000", USER])
+        if not cargo:
             return ctr.with_directory("/src", source, owner=USER).with_workdir("/src").with_user(USER)
-        return (
-            ctr.with_mounted_cache(
-                "/build",
-                dag.cache_volume(f"oss-verdict-build-{build}-{channel}"),
-                sharing=dagger.CacheSharingMode.LOCKED,
-                owner=USER,
-            )
-            .with_env_variable("CARGO_TARGET_DIR", "/build/target")
-            .with_directory("/checkout", source, owner=USER)
-            .with_workdir("/checkout")
-            .with_user(USER)
+        ctr = ctr.with_mounted_cache(
+            CACHE,
+            dag.cache_volume(f"oss-verdict-cargo-{channel}"),
+            sharing=dagger.CacheSharingMode.LOCKED,
+            owner=USER,
         )
+        for name, value in {"CARGO_HOME": f"{CACHE}/home", "CARGO_TARGET_DIR": f"{CACHE}/target", **LEAN}.items():
+            ctr = ctr.with_env_variable(name, value)
+        return ctr.with_directory("/checkout", source, owner=USER).with_workdir("/checkout").with_user(USER)
 
     @function
     async def fmt(self, source: Source) -> str:
@@ -145,7 +140,7 @@ class VerdictRelease:
     @function
     async def clippy(self, source: Source) -> str:
         """Lint every target with clippy; any warning fails."""
-        ctr = await self._rust(source, "clippy")
+        ctr = await self._rust(source, cargo=True)
         await ctr.with_exec(
             _synced(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])
         ).sync()
@@ -154,7 +149,7 @@ class VerdictRelease:
     @function
     async def test(self, source: Source) -> str:
         """Run the workspace tests. Postgres and ClickHouse tests are left to their own checks."""
-        ctr = await self._rust(source, "test")
+        ctr = await self._rust(source, cargo=True)
         out = await ctr.with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--no-fail-fast"])).stdout()
         passed, ignored, _ = _test_totals(out)
         return f"test: ok, {passed} passed, {ignored} ignored"
@@ -172,7 +167,7 @@ class VerdictRelease:
             .as_service(use_entrypoint=True)
         )
         args = ["--ignored", "--skip", "fixture_round_trip_through_collector"]
-        ctr = await self._rust(source, "test")
+        ctr = await self._rust(source, cargo=True)
         out = await (
             ctr.with_service_binding("postgres", postgres)
             .with_env_variable("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/oss_verdict")
@@ -210,8 +205,9 @@ class VerdictRelease:
             .with_exposed_port(4318)
             .as_service(args=["--config=/etc/otelcol/config.yaml"], use_entrypoint=True)
         )
-        test = ["cargo", "test", "--locked", "-p", "oss-verdict-store", "--test", "roundtrip_clickhouse"]
-        ctr = await self._rust(source, "test")
+        # --workspace builds what `test` builds, so this test reuses its build.
+        test = ["cargo", "test", "--locked", "--workspace", "--test", "roundtrip_clickhouse"]
+        ctr = await self._rust(source, cargo=True)
         out = await (
             ctr.with_service_binding("clickhouse", clickhouse)
             .with_service_binding("otel-collector", collector)
@@ -250,7 +246,7 @@ class VerdictRelease:
         Windows-only code is compiled and linted, but tests cannot run here:
         the container has no Windows to run them on.
         """
-        ctr = await self._rust(source, "windows", windows=True)
+        ctr = await self._rust(source, cargo=True)
         target = ["--locked", "--workspace", "--all-targets", "--target", WINDOWS_TARGET]
         await (
             ctr.with_exec(_synced(["cargo", "clippy", *target, "--", "-D", "warnings"]))
@@ -261,17 +257,37 @@ class VerdictRelease:
 
     @function
     async def check(self, source: Source) -> str:
-        """Run every check at once; fail if any fails."""
+        """Run every check; fail if any fails.
+
+        fmt and contract run beside the cargo checks, which run one after
+        another in the shared cache volume.
+        """
         checks = {
             "fmt": self.fmt,
-            "clippy": self.clippy,
+            "contract": self.contract,
             "test": self.test,
             "test-postgres": self.test_postgres,
             "test-clickhouse": self.test_clickhouse,
-            "contract": self.contract,
+            "clippy": self.clippy,
             "windows": self.windows,
         }
-        results = await asyncio.gather(*(run(source) for run in checks.values()), return_exceptions=True)
+        cargo = ["test", "test-postgres", "test-clickhouse", "clippy", "windows"]
+
+        async def in_turn() -> list:
+            results = []
+            for name in cargo:
+                try:
+                    results.append(await checks[name](source))
+                except Exception as e:
+                    results.append(e)
+            return results
+
+        fmt, contract, in_order = await asyncio.gather(
+            self.fmt(source), self.contract(source), in_turn(), return_exceptions=True
+        )
+        if isinstance(in_order, BaseException):
+            raise in_order
+        results = [fmt, contract, *in_order]
         lines, failures = [], []
         for name, result in zip(checks, results):
             if isinstance(result, BaseException):
