@@ -52,6 +52,14 @@ MINGW = "gcc-mingw-w64-x86-64"
 CACHE = "/cache"
 LEAN = {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
 
+# cargo-nextest runs the test binaries in parallel; the published SHA-256 of
+# each pinned release archive.
+NEXTEST = "0.9.150"
+NEXTEST_SHA256 = {
+    "x86_64": "b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f",
+    "aarch64": "9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8",
+}
+
 # The images deploy/local/docker-compose.yml runs.
 POSTGRES_IMAGE = "postgres:17"
 CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:25.8.33.6"
@@ -61,6 +69,10 @@ COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.164.0"
 class CheckFailed(Exception):
     pass
 
+
+# Run every test even after a failure, and print the failures' output last,
+# where a failed check shows it.
+NEXTEST_ARGS = ["--locked", "--workspace", "--no-fail-fast", "--failure-output", "final"]
 
 # Brings DST up to date with SRC. Only files whose bytes differ are written,
 # so only they get a new time, and files SRC no longer has are removed.
@@ -132,6 +144,14 @@ def _explain(err: dagger.ExecError) -> str:
     return f"{_shown(err.command)} exited {err.exit_code}\n{said}"
 
 
+def _nextest_totals(output: str) -> tuple[int, int]:
+    """Passed and skipped tests from cargo-nextest's summary line."""
+    summary = [line for line in output.splitlines() if "Summary [" in line and " run: " in line][-1]
+    passed = re.search(r"run: (\d+) passed", summary)
+    skipped = re.search(r"(\d+) skipped", summary)
+    return int(passed[1]) if passed else 0, int(skipped[1]) if skipped else 0
+
+
 def _test_totals(stdout: str) -> tuple[int, int, int]:
     """Sum passed, ignored and filtered-out tests over cargo's `test result:` lines."""
     passed = ignored = filtered = 0
@@ -180,6 +200,16 @@ class VerdictRelease:
         channel, ctr = await self._toolchain(source, windows)
         if not cargo:
             return ctr.with_directory("/src", source, owner=USER).with_workdir("/src").with_user(USER)
+        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(str(await dag.default_platform()).split("/")[1])
+        if arch and not windows:
+            archive = f"cargo-nextest-{NEXTEST}-{arch}-unknown-linux-gnu.tar.gz"
+            url = f"https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{NEXTEST}/{archive}"
+            ctr = ctr.with_exec(["sh", "-ec", f"""
+curl -fsSL -o /tmp/{archive} {url}
+echo "{NEXTEST_SHA256[arch]}  /tmp/{archive}" | sha256sum -c --quiet -
+tar -xzf /tmp/{archive} -C /usr/local/cargo/bin
+rm /tmp/{archive}
+"""])
         ctr = ctr.with_new_file("/usr/local/lib/sync-checkout.py", SYNC).with_mounted_cache(
             CACHE,
             dag.cache_volume(f"oss-verdict-cargo-{channel}"),
@@ -187,7 +217,6 @@ class VerdictRelease:
             owner=USER,
         )
         env = {"CARGO_HOME": f"{CACHE}/home", "CARGO_TARGET_DIR": f"{CACHE}/target", **LEAN}
-        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(str(await dag.default_platform()).split("/")[1])
         if arch and not windows:
             # Link the many test binaries with the lld that ships with the
             # toolchain, through gcc as usual.
@@ -219,9 +248,13 @@ class VerdictRelease:
     async def test(self, source: Source) -> str:
         """Run the workspace tests. Postgres and ClickHouse tests are left to their own checks."""
         ctr = await self._rust(source, cargo=True)
-        out = await ctr.with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--no-fail-fast"])).stdout()
-        passed, ignored, _ = _test_totals(out)
-        return f"test: ok, {passed} passed, {ignored} ignored"
+        # cargo-nextest runs every test cargo test runs except the doc tests,
+        # which cargo test --doc then runs; nextest counts ignored tests as skipped.
+        ran = ctr.with_exec(_synced(["cargo", "nextest", "run", *NEXTEST_ARGS]))
+        doc = ran.with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--doc"]))
+        passed, skipped = _nextest_totals(await ran.combined_output())
+        doc_passed, doc_ignored, _ = _test_totals(await doc.stdout())
+        return f"test: ok, {passed + doc_passed} passed, {skipped + doc_ignored} ignored"
 
     @function
     async def test_postgres(self, source: Source) -> str:
@@ -235,15 +268,21 @@ class VerdictRelease:
             .with_exposed_port(5432)
             .as_service(use_entrypoint=True)
         )
-        args = ["--ignored", "--skip", "fixture_round_trip_through_collector"]
+        skip = "fixture_round_trip_through_collector"
         ctr = await self._rust(source, cargo=True)
-        out = await (
-            ctr.with_service_binding("postgres", postgres)
-            .with_env_variable("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/oss_verdict")
-            .with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--no-fail-fast", "--", *args]))
-            .stdout()
+        ctr = ctr.with_service_binding("postgres", postgres).with_env_variable(
+            "DATABASE_URL", "postgres://postgres:postgres@postgres:5432/oss_verdict"
         )
-        passed, _, _ = _test_totals(out)
+        # The ignored tests, less the one test that needs ClickHouse, as
+        # cargo test -- --ignored --skip runs them, doc tests included.
+        ran = ctr.with_exec(_synced([
+            "cargo", "nextest", "run", *NEXTEST_ARGS, "--run-ignored", "only", "-E", f"not test({skip})",
+        ]))
+        doc = ran.with_exec(_synced([
+            "cargo", "test", "--locked", "--workspace", "--doc", "--", "--ignored", "--skip", skip,
+        ]))
+        out = await doc.stdout()
+        passed = _nextest_totals(await ran.combined_output())[0] + _test_totals(out)[0]
         if passed == 0:
             raise CheckFailed("test-postgres: no Postgres-backed test ran\n" + _tail(out))
         return f"test-postgres: ok, {passed} passed against {POSTGRES_IMAGE}"
