@@ -186,7 +186,15 @@ class VerdictRelease:
             sharing=dagger.CacheSharingMode.LOCKED,
             owner=USER,
         )
-        for name, value in {"CARGO_HOME": f"{CACHE}/home", "CARGO_TARGET_DIR": f"{CACHE}/target", **LEAN}.items():
+        env = {"CARGO_HOME": f"{CACHE}/home", "CARGO_TARGET_DIR": f"{CACHE}/target", **LEAN}
+        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(str(await dag.default_platform()).split("/")[1])
+        if arch and not windows:
+            # Link the many test binaries with the lld that ships with the
+            # toolchain, through gcc as usual.
+            host = f"{arch}-unknown-linux-gnu"
+            gcc_ld = f"/usr/local/rustup/toolchains/{channel}-{host}/lib/rustlib/{host}/bin/gcc-ld"
+            env["RUSTFLAGS"] = f"-C link-arg=-fuse-ld=lld -C link-arg=-B{gcc_ld}"
+        for name, value in env.items():
             ctr = ctr.with_env_variable(name, value)
         checkout = source.filter(include=CARGO_INPUTS)
         return ctr.with_directory("/checkout", checkout, owner=USER).with_workdir("/checkout").with_user(USER)
