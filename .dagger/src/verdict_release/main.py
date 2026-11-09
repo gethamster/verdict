@@ -70,9 +70,9 @@ class CheckFailed(Exception):
     pass
 
 
-# Run every test even after a failure, and print the failures' output last,
-# where a failed check shows it.
-NEXTEST_ARGS = ["--locked", "--workspace", "--no-fail-fast", "--failure-output", "final"]
+# Run every test even after a failure, list only the failures, and print
+# their output last, where a failed check shows it.
+NEXTEST_ARGS = ["--locked", "--workspace", "--no-fail-fast", "--status-level", "fail", "--failure-output", "final"]
 
 # Brings DST up to date with SRC. Only files whose bytes differ are written,
 # so only they get a new time, and files SRC no longer has are removed.
