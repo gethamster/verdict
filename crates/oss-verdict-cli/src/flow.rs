@@ -26,6 +26,7 @@ use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Check, Project, FILE};
+use crate::progress::{Ending, Progress};
 use crate::tools::Tools;
 use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -112,8 +113,8 @@ pub struct Options {
     /// The environment id this run's evidence is collected in.
     pub env: String,
     pub source: Source,
-    /// Show check output on stderr as it runs, each line tagged with its
-    /// check's id.
+    /// Show the checks' progress on stderr (see [`crate::progress`]) and
+    /// their output as it comes, each line tagged with its check's id.
     pub echo: bool,
     /// The most checks to run at once. They start in the order the
     /// obligations name them; with 1, each ends before the next starts.
@@ -530,9 +531,10 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
 }
 
 /// Run `checks` in `dir`, at most `opts.jobs` at once, starting them in
-/// order. When one could not run, the ones still running are killed (with
-/// their process groups), no more start, and the error says so. With
-/// `opts.fail_fast` the same happens, without an error, when a check in
+/// order, with their progress on stderr when `opts.echo` (see
+/// [`crate::progress`]). When one could not run, the ones still running are
+/// killed (with their process groups), no more start, and the error says so.
+/// With `opts.fail_fast` the same happens, without an error, when a check in
 /// `decisive` fails while others are left: the outcomes are then only those
 /// of the checks that ended, and the one that failed is returned too.
 async fn run_checks<'a>(
@@ -543,26 +545,39 @@ async fn run_checks<'a>(
     dir: &Path,
     opts: &Options,
 ) -> Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>)> {
+    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
     let mut outcomes = BTreeMap::new();
     loop {
         while running.len() < opts.jobs.get() {
             let Some(&c) = waiting.next() else { break };
+            progress.started(&c.id).await;
             running.push(async move { (c, check::run(tools, sh, c, dir, opts.echo).await) });
         }
-        let Some((c, ran)) = running.next().await else {
+        let beat = tokio::time::sleep_until(progress.next_beat());
+        let next = tokio::select! {
+            next = running.next() => next,
+            () = beat, if progress.shown() => {
+                progress.beat().await;
+                continue;
+            }
+        };
+        let Some((c, ran)) = next else {
+            progress.summary(Ending::Done).await;
             return Ok((outcomes, None));
         };
         let others_left = !running.is_empty() || waiting.len() > 0;
         match ran {
             Ok(outcome) => {
+                progress.ended(&c.id, &outcome).await;
                 let failed = matches!(outcome, Outcome::Fail { .. });
                 outcomes.insert(c.id.as_str(), outcome);
                 if opts.fail_fast && failed && others_left && decisive.contains(c.id.as_str()) {
                     // Dropping a running check kills its process group, so
                     // it is never taken for one that could not run.
                     drop(running);
+                    progress.summary(Ending::FailFast).await;
                     return Ok((outcomes, Some(c.id.as_str())));
                 }
             }
@@ -574,6 +589,7 @@ async fn run_checks<'a>(
                 };
                 // Dropping a running check kills its process group.
                 drop(running);
+                progress.summary(Ending::CouldNotRun).await;
                 return Err(Error::Local(format!(
                     "could not run `{}` ({}){stopped}. The cause may be the files (a hang, a \
                      missing or broken script) or this machine; nothing about the files was \

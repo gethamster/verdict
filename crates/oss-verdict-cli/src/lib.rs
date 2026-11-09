@@ -15,6 +15,7 @@ pub mod flow;
 pub mod init;
 pub mod intoto;
 pub mod place;
+pub mod progress;
 pub mod render;
 pub mod tools;
 
