@@ -63,16 +63,16 @@ pub fn env_or_default(env: Option<String>) -> Result<String> {
     }
 }
 
-/// How many checks to run at once: `jobs` (from `--jobs`) if given, else
-/// `$OSS_VERDICT_JOBS` if set, else [`default_jobs`]. Either must be a whole
-/// number, 1 or more.
-pub fn jobs_or_default(jobs: Option<String>) -> Result<NonZeroUsize> {
+/// How many checks to run at once, when it is given: `jobs` (from `--jobs`)
+/// if given, else `$OSS_VERDICT_JOBS` if set. Either must be a whole number,
+/// 1 or more. `None` when neither is, for [`default_jobs`].
+pub fn jobs_given(jobs: Option<String>) -> Result<Option<NonZeroUsize>> {
     let (from, value) = match (jobs, std::env::var_os("OSS_VERDICT_JOBS")) {
         (Some(j), _) => ("--jobs", j),
         (None, Some(j)) => ("$OSS_VERDICT_JOBS", j.to_string_lossy().into_owned()),
-        (None, None) => return Ok(default_jobs()),
+        (None, None) => return Ok(None),
     };
-    value.parse().map_err(|_| {
+    value.parse().map(Some).map_err(|_| {
         Error::Usage(format!(
             "{from} takes how many checks to run at once, a whole number from 1 up (1 runs \
              them one at a time), not {value:?}"
@@ -140,6 +140,9 @@ pub struct Options {
     /// The most checks to run at once. They start in the order the
     /// obligations name them; with 1, each ends before the next starts.
     pub jobs: NonZeroUsize,
+    /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`; otherwise it is
+    /// [`default_jobs`], which only memory holds below the CPUs.
+    pub jobs_given: bool,
     /// Once a check behind a mandatory obligation fails, which rejects
     /// whatever the other checks find, stop the checks still running and
     /// start no more. The verdict names the checks that did not run.
@@ -622,7 +625,7 @@ async fn run_checks<'a>(
     dir: &Path,
     opts: &Options,
 ) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
-    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs).await;
+    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs, opts.jobs_given).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
     let mut outcomes = BTreeMap::new();

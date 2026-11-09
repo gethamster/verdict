@@ -54,6 +54,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         source: Source::Manifest,
         echo: false,
         jobs: flow::default_jobs(),
+        jobs_given: false,
         fail_fast: false,
         freeze: true,
         trace_thread: None,

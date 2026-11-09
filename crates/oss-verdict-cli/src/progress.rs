@@ -50,13 +50,16 @@ pub struct Progress<'a> {
     /// How long the checks that started so far waited for a free slot.
     waited: Duration,
     jobs: usize,
+    /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`, rather than the default.
+    jobs_given: bool,
     cpus: usize,
 }
 
 impl<'a> Progress<'a> {
-    /// Start counting for `checks` checks run at most `jobs` at once, and
-    /// show the header when `shown`.
-    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize) -> Self {
+    /// Start counting for `checks` checks run at most `jobs` at once (given
+    /// by `--jobs` or `$OSS_VERDICT_JOBS` when `jobs_given`, else the
+    /// default), and show the header when `shown`.
+    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize, jobs_given: bool) -> Self {
         let cpus = crate::flow::cpus().get();
         let mut p = Self {
             shown,
@@ -68,6 +71,7 @@ impl<'a> Progress<'a> {
             waiting: checks,
             waited: Duration::ZERO,
             jobs: jobs.get(),
+            jobs_given,
             cpus,
         };
         if shown {
@@ -136,7 +140,7 @@ impl<'a> Progress<'a> {
         let wall = self.start.elapsed();
         // Checks that never started waited until now.
         let waited = self.waited + wall * self.waiting as u32;
-        let line = summary_line(ending, wall, waited, self.jobs, self.cpus);
+        let line = summary_line(ending, wall, waited, self.jobs, self.jobs_given, self.cpus);
         self.line(line).await;
     }
 
@@ -167,13 +171,15 @@ impl<'a> Progress<'a> {
 
 /// The summary: how the checks ended after `wall`, and how long they
 /// `waited` for a free slot in all. When they waited, it says what would run
-/// more of them at once: a higher `jobs` when it is below the `cpus`, else
-/// more CPUs.
+/// more of them at once. With `jobs` below the `cpus`: a higher `--jobs`
+/// when it was given (`jobs_given`), else more memory, since only memory
+/// holds the default below the CPUs. Otherwise more CPUs.
 fn summary_line(
     ending: Ending,
     wall: Duration,
     waited: Duration,
     jobs: usize,
+    jobs_given: bool,
     cpus: usize,
 ) -> String {
     let wall = time(wall);
@@ -185,10 +191,13 @@ fn summary_line(
     if waited < NO_WAIT {
         return format!("{how}; checks waited 0s for a free slot");
     }
-    let hint = if jobs < cpus {
+    let hint = if jobs >= cpus {
+        "more CPUs would run more of them at once"
+    } else if jobs_given {
         "a higher --jobs (or more CPUs) would run more of them at once"
     } else {
-        "more CPUs would run more of them at once"
+        "a machine with more memory would run more of them at once (the default gives each \
+         check 2 GiB, so fewer run at once than there are CPUs)"
     };
     let waited = time(waited);
     format!("{how}; checks waited {waited} in all for a free slot; {hint}")
@@ -226,35 +235,58 @@ mod tests {
 
     #[test]
     fn the_summary_says_what_would_run_more_at_once_only_when_checks_waited() {
-        let s = |ending, waited_ms, jobs, cpus| {
+        let s = |ending, waited_ms, jobs, given, cpus| {
             let wall = Duration::from_secs(9);
-            summary_line(ending, wall, Duration::from_millis(waited_ms), jobs, cpus)
+            summary_line(
+                ending,
+                wall,
+                Duration::from_millis(waited_ms),
+                jobs,
+                given,
+                cpus,
+            )
         };
+        for given in [true, false] {
+            assert_eq!(
+                s(Ending::Done, 0, 4, given, 16),
+                "done in 9.0s; checks waited 0s for a free slot"
+            );
+            // A wait too short to show is none.
+            assert_eq!(
+                s(Ending::Done, 40, 1, given, 16),
+                "done in 9.0s; checks waited 0s for a free slot"
+            );
+        }
+        // A given --jobs below the CPUs: a higher --jobs would.
         assert_eq!(
-            s(Ending::Done, 0, 4, 16),
-            "done in 9.0s; checks waited 0s for a free slot"
-        );
-        // A wait too short to show is none.
-        assert_eq!(
-            s(Ending::Done, 40, 1, 16),
-            "done in 9.0s; checks waited 0s for a free slot"
-        );
-        // Fewer jobs than CPUs: a higher --jobs would. As many: more CPUs.
-        assert_eq!(
-            s(Ending::Done, 6_000, 2, 16),
+            s(Ending::Done, 6_000, 2, true, 16),
             "done in 9.0s; checks waited 6.0s in all for a free slot; a higher --jobs (or more \
              CPUs) would run more of them at once"
         );
+        // The default below the CPUs, which only memory makes it: more memory
+        // would, never a higher --jobs.
+        let memory = s(Ending::Done, 6_000, 1, false, 2);
+        assert_eq!(
+            memory,
+            "done in 9.0s; checks waited 6.0s in all for a free slot; a machine with more memory \
+             would run more of them at once (the default gives each check 2 GiB, so fewer run at \
+             once than there are CPUs)"
+        );
+        assert!(!memory.contains("--jobs"), "{memory}");
+        // As many jobs as CPUs, or more, given or not: more CPUs.
         for (jobs, cpus) in [(2, 2), (3, 2)] {
-            assert_eq!(
-                s(Ending::Done, 6_000, jobs, cpus),
-                "done in 9.0s; checks waited 6.0s in all for a free slot; more CPUs would run \
-                 more of them at once"
-            );
+            for given in [true, false] {
+                assert_eq!(
+                    s(Ending::Done, 6_000, jobs, given, cpus),
+                    "done in 9.0s; checks waited 6.0s in all for a free slot; more CPUs would run \
+                     more of them at once"
+                );
+            }
         }
         // A run that stopped says so, and gives no check a result.
-        assert!(s(Ending::FailFast, 0, 2, 2).starts_with("stopped early (fail-fast) after 9.0s;"));
-        assert!(s(Ending::CouldNotRun, 0, 2, 2).starts_with("stopped after 9.0s;"));
+        let stopped = s(Ending::FailFast, 0, 2, true, 2);
+        assert!(stopped.starts_with("stopped early (fail-fast) after 9.0s;"));
+        assert!(s(Ending::CouldNotRun, 0, 2, true, 2).starts_with("stopped after 9.0s;"));
     }
 
     #[test]

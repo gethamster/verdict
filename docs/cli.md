@@ -72,7 +72,7 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - Without `-q`, `run` also shows on stderr what is running, what is waiting and for how long. These lines are plain and whole, written like check output, so the two never mix:
   - Before any check starts: how many checks will run, how many at once (`--jobs`, or fewer when there are fewer checks), and the CPUs and memory the run sees, which the default `--jobs` counts (above).
   - When a check starts or ends: the time since the run began, the checks running then and how many are waiting for a free slot. An end line gives the check's result and its own time, and a check that waited says for how long as it starts. While nothing changes, the same line comes again after 30 s.
-  - When the checks end: the wall time and the total time checks waited for a free slot. When they waited, it says more CPUs would run more of them at once, or a higher `--jobs` when it is below the number of CPUs. When fail-fast or a check that could not run stops the run, it says it stopped; on Ctrl-C there is none.
+  - When the checks end: the wall time and the total time checks waited for a free slot. When they waited, it says what would run more of them at once: a higher `--jobs` when `--jobs` or `$OSS_VERDICT_JOBS` gave fewer than the number of CPUs, a machine with more memory when memory held the default below it, else more CPUs. When fail-fast or a check that could not run stops the run, it says it stopped; on Ctrl-C there is none.
   - When the files already have a verdict, no check runs and none of this is shown. None of it is recorded.
 
   ```text

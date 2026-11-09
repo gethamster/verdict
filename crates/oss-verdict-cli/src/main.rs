@@ -465,7 +465,7 @@ async fn run(command: Command) -> Result<i32> {
             env,
             trace_thread,
         } => {
-            let jobs = flow::jobs_or_default(jobs)?;
+            let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let p = at.project()?;
             let env = flow::env_or_default(env)?;
@@ -474,7 +474,8 @@ async fn run(command: Command) -> Result<i32> {
                 env,
                 source: Source::Auto,
                 echo: !quiet,
-                jobs,
+                jobs: jobs.unwrap_or_else(flow::default_jobs),
+                jobs_given: jobs.is_some(),
                 fail_fast,
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
