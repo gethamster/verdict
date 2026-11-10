@@ -52,6 +52,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let opts = Options {
         env: flow::env_or_default(None)?,
         source: Source::Manifest,
+        cache: None,
         echo: false,
         jobs: flow::default_jobs(),
         jobs_given: false,

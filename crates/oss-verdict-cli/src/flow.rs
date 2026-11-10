@@ -45,7 +45,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Who the CLI says produced its evidence and asked for its verdicts.
 const RUNNER: &str = "oss-verdict-cli";
@@ -137,6 +137,10 @@ pub struct Options {
     /// The environment id this run's evidence is collected in.
     pub env: String,
     pub source: Source,
+    /// The folder that keeps file hashes between runs
+    /// ([`crate::cache::default_dir`]), or none to read every file and keep
+    /// nothing: as `--no-cache` and a run recorded with `--server` do.
+    pub cache: Option<PathBuf>,
     /// Show the checks' progress on stderr (see [`crate::progress`]) and
     /// their output as it comes, each line tagged with its check's id.
     pub echo: bool,
@@ -319,9 +323,9 @@ async fn frozen(api: &Api, p: &Project, opts: &Options) -> Result<(StoredContrac
 
 /// The artifact, digested off the async runtime so a long walk cannot block
 /// signal handling.
-async fn digest(p: &Project, source: Source) -> Result<Artifact> {
-    let dir = p.dir.clone();
-    tokio::task::spawn_blocking(move || artifact::digest(&dir, source))
+async fn digest(p: &Project, source: Source, cache: Option<&Path>) -> Result<Artifact> {
+    let (dir, cache) = (p.dir.clone(), cache.map(Path::to_owned));
+    tokio::task::spawn_blocking(move || artifact::digest_with(&dir, source, cache.as_deref()))
         .await
         .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
 }
@@ -357,7 +361,7 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?;
     let (contract, contract_raw) = frozen(api, p, opts).await?;
-    let artifact = digest(p, opts.source)
+    let artifact = digest(p, opts.source, opts.cache.as_deref())
         .await
         .map_err(|e| nothing_recorded(e, false))?;
     if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {
@@ -730,9 +734,15 @@ fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
 }
 
 /// The stored verdict for the project's current files in `env`, if there is
-/// one.
-pub async fn show(api: &Api, p: &Project, source: Source, env: &str) -> Result<Option<Report>> {
-    let artifact = digest(p, source).await?;
+/// one. `cache` is as in [`Options`].
+pub async fn show(
+    api: &Api,
+    p: &Project,
+    source: Source,
+    cache: Option<&Path>,
+    env: &str,
+) -> Result<Option<Report>> {
+    let artifact = digest(p, source, cache).await?;
     show_artifact(api, p, artifact, env).await
 }
 

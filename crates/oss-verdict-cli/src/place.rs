@@ -234,7 +234,7 @@ fn in_words(e: &std::io::Error) -> String {
 /// the user (mode 0700). On Windows they inherit the access of the folder
 /// they are in: private under the default `%LOCALAPPDATA%`, not necessarily
 /// elsewhere.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

@@ -31,6 +31,9 @@ percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# The SHA-256 of the files: it uses the CPU's SHA instructions on x86-64 and
+# aarch64, and is already linked for TLS.
+ring = "0.17"
 hex.workspace = true
 thiserror.workspace = true
 clap.workspace = true
