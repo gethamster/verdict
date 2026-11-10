@@ -81,8 +81,15 @@ pub struct CouldNotRun {
 }
 
 impl Outcome {
-    /// The observation recorded as evidence.
-    pub fn observation(&self) -> Value {
+    /// The observation recorded as evidence. `jobs` is how many checks the
+    /// run allowed at once.
+    pub fn observation(&self, jobs: usize) -> Value {
+        let mut v = self.observed();
+        v["jobs"] = jobs.into();
+        v
+    }
+
+    fn observed(&self) -> Value {
         match self {
             Self::Pass { duration_ms } => json!({
                 "result": Observation::Pass, "exit_code": 0, "duration_ms": duration_ms,
@@ -163,10 +170,26 @@ fn git_for_windows_sh(git: &Path) -> Option<PathBuf> {
     (sh.is_file() && install.join(r"usr\bin\sh.exe").is_file()).then_some(sh)
 }
 
+/// The prefix of the variables oss-verdict reads its own settings from: the
+/// store's URL, the service's token and the rest. A check runs the files'
+/// code, so it gets none of them, whatever the name after the prefix.
+pub const OWN_VARS: &str = "OSS_VERDICT_";
+
+/// Whether `name` is one of [`OWN_VARS`]. Windows reads a variable's name in
+/// any case.
+fn is_own_var(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    match name.get(..OWN_VARS.len()) {
+        Some(start) if cfg!(windows) => start.eq_ignore_ascii_case(OWN_VARS),
+        Some(start) => start == OWN_VARS,
+        None => false,
+    }
+}
+
 /// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
-/// checks (see [`Tools::check_path`]) and without the service token
-/// ([`crate::api::TOKEN_VAR`]). With `echo`, each line of its output is shown
-/// on stderr as it ends, tagged with the check's id.
+/// checks (see [`Tools::check_path`]) and without oss-verdict's own
+/// variables ([`OWN_VARS`]). With `echo`, each line of its output is shown on
+/// stderr as it ends, tagged with the check's id.
 pub async fn run(
     tools: &Tools,
     sh: &Path,
@@ -194,8 +217,12 @@ pub async fn run(
             cmd.env("MSYS", kept.join(" "));
         }
     }
-    cmd.env("PATH", tools.check_path())
-        .env_remove(crate::api::TOKEN_VAR);
+    cmd.env("PATH", tools.check_path());
+    for (name, _) in std::env::vars_os() {
+        if is_own_var(&name) {
+            cmd.env_remove(name);
+        }
+    }
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

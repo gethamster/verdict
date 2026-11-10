@@ -116,12 +116,15 @@ async fn every_store_keeps_the_same_records() {
             let f = ov(&[&["freeze"][..], &at].concat(), &dir, &home).await;
             assert_eq!(f.code, 0, "{store}: {}", f.stderr);
         }
-        let run = ov(
-            &[&["run", "--quiet", "--format", "json"][..], &at].concat(),
-            &dir,
-            &home,
-        )
-        .await;
+        // run refuses a password in --store, so it reads the store from
+        // $OSS_VERDICT_STORE, as anyone with a password in the URL must.
+        let mut c = bin();
+        c.args(["run", "--quiet", "--format", "json", "--tenant", &tenant])
+            .arg(&*dir)
+            .env("HOME", &*home)
+            .env("LOCALAPPDATA", &*home)
+            .env("OSS_VERDICT_STORE", store);
+        let run = ran(c).await;
         assert_eq!(run.code, 0, "{store}: {}", run.stderr);
         let record: Value = serde_json::from_str(&run.stdout).unwrap();
         if store != "memory" {

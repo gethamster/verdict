@@ -70,7 +70,7 @@ Accepted work can come back later as a revert, a reopened ticket or a follow-up 
 - A trace records one by itself, when the service [reads traces](#traces) on Postgres:
   - The event is a `verdict.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`verdict.thread.id`, else `gen_ai.conversation.id`).
   - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
-  - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres with `--store`). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
+  - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres, with its URL in `$OSS_VERDICT_STORE` so that its password is not on a command line). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
   - Without `--trace-thread`, the attempt records the contract's `thread`, which never matches a trace thread.
   - A thread that matches accepted work in more than one organization links nothing, and neither does a correction with no match. Each is logged with the reason once per service run, and not retried until the service restarts.
   - Each event records at most once across all organizations.

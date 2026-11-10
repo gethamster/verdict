@@ -453,6 +453,46 @@ async fn fail_fast_stops_at_a_mandatory_fail_and_rejects() {
 }
 
 #[tokio::test]
+async fn how_many_checks_ran_at_once_is_recorded() {
+    // The jobs, but no more than the checks: on the evidence and, above one,
+    // as one limitation of the verdict.
+    let three = temp("jobs-recorded");
+    std::fs::write(
+        three.join(FILE),
+        checks_text(&[("a", "true"), ("b", "true"), ("c", "true")]),
+    )
+    .unwrap();
+    let three = Project::load(&three, "local").unwrap();
+    let one = temp("jobs-recorded-one");
+    let one = project(&one, 1, "It works.", "true");
+    for (p, jobs, want) in [(&three, 1, 1), (&three, 2, 2), (&three, 8, 3), (&one, 8, 1)] {
+        let o = flow::Options {
+            jobs: jobs.try_into().unwrap(),
+            ..opts("env-a", Source::Manifest)
+        };
+        let r = flow::run(&Api::memory(), p, &o).await.unwrap();
+        assert_eq!(r.decision, Decision::Accept, "--jobs {jobs}");
+        assert!(!r.evidence.is_empty());
+        for e in &r.evidence {
+            assert_eq!(e.evidence.observation["jobs"], want, "--jobs {jobs}");
+        }
+        let limits = &r.verdict.verdict.limitations;
+        if want == 1 {
+            assert!(limits.is_empty(), "--jobs {jobs}: {limits:?}");
+        } else {
+            assert_eq!(
+                limits,
+                &[format!(
+                    "the checks ran up to {want} at a time, so one that shares files or other \
+                     state with another could decide differently when run alone"
+                )],
+                "--jobs {jobs}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn checks_run_together_up_to_jobs_and_are_recorded_in_order() {
     // Each check counts the checks running as it starts, in a folder outside
     // the files. `a`, named first, ends last.

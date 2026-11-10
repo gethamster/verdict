@@ -46,6 +46,29 @@ impl Place {
         }
     }
 
+    /// Refuse a password in the `--store` URL, before anything runs: a
+    /// command line is visible to other processes, the checks among them.
+    /// `$OSS_VERDICT_STORE` may hold one, since checks never get it.
+    pub fn no_password_in_flag(store: Option<&str>) -> Result<()> {
+        let postgres = |s: &&str| matches!(StoreUrl::parse(s), Ok(StoreUrl::Postgres(_)));
+        let Some(url) = store.filter(postgres) else {
+            return Ok(());
+        };
+        let has_password = match url::Url::parse(url) {
+            Ok(u) => u.password().is_some() || u.query_pairs().any(|(name, _)| name == "password"),
+            // A URL that cannot be read may still hold one.
+            Err(_) => url.contains('@') || url.contains("password="),
+        };
+        if has_password {
+            return Err(Error::Usage(format!(
+                "--store takes the database's URL without a password, not {}; give the URL \
+                 with its password in $OSS_VERDICT_STORE instead",
+                redact_url(url)
+            )));
+        }
+        Ok(())
+    }
+
     fn store(url: &str, from: &str) -> Result<Self> {
         match StoreUrl::parse(&expand_home(url, from)?) {
             Ok(url) => Ok(Self::Local(url)),

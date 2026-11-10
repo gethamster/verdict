@@ -22,7 +22,7 @@ Withholding `contract:freeze` alone is not enough. A token that can run `oss-ver
 ## Where the token lives
 
 - Put each token in the CI system's secret store, and set `OSS_VERDICT_TOKEN` only on the step that runs `oss-verdict`. Never pass it on a command line or in the `--server` URL, where other processes and logs can read it; the CLI refuses a URL with a user or password.
-- **Removing the token from the checks' environment is not a boundary.** oss-verdict takes `OSS_VERDICT_TOKEN` out of the environment of every check it runs, but on a shared runner a process can read its parent's environment. When the token and the checks share a job, write each check's `run` to start a container that does not get the token (with [Dagger](https://dagger.io), say, or `docker run --rm -v "$PWD":/src -w /src IMAGE COMMAND`, without `-e OSS_VERDICT_TOKEN`), so the change's code never runs beside it. A check that runs a script from the checkout on the runner itself hands the change the token.
+- **Removing the token from the checks' environment is not a boundary.** oss-verdict takes every `OSS_VERDICT_*` variable, the token among them, out of the environment of every check it runs, but on a shared runner a process can read its parent's environment. When the token and the checks share a job, write each check's `run` to start a container that does not get the token (with [Dagger](https://dagger.io), say, or `docker run --rm -v "$PWD":/src -w /src IMAGE COMMAND`, without `-e OSS_VERDICT_TOKEN`), so the change's code never runs beside it. A check that runs a script from the checkout on the runner itself hands the change the token.
 - The container sees the checkout, so check out without leaving credentials in `.git/config` (`persist-credentials: false` on GitHub).
 - **Pull requests from forks get no secrets on GitHub**, so they have no token. They can only be judged report-only, with `--store memory`.
 
@@ -139,6 +139,7 @@ oss-verdict show --commit "$COMMIT" --env ci-gate --issued-by ci-gate REPO
 - With [credentials](server.md#authentication), every record names the caller whose token wrote it, and a credential writes only in its organization and, with `environments`, only for its environments. Keep `contract:freeze` to the people or job you trust; [Coding agents](coding-agents.md) shows how to deny `freeze` to Claude Code.
 - A gate trusts one caller bound to its environment, whose job a change cannot edit, and reads only its verdicts ([above](#how-a-gates-verdicts-are-made)). Withholding `contract:freeze` from everyone else is not enough.
 - A service started with `OSS_VERDICT_AUTH=none` lets anyone who can reach it freeze a contract or write a verdict, so it is never a gate. Records it wrote, like any written before credentials were turned on, carry unverified principals.
+- A direct Postgres store (`--store postgres://…`, or the same URL in `$OSS_VERDICT_STORE`) is never a gate: the writer holds the database's credentials, so it can write any contract, evidence or verdict there, with no caller, operation or environment checked. Keep the database's URL with the service, and give jobs a token.
 - With `--store memory`, a change can edit its own contract. Only a shared service makes the check a gate.
 - For a gate, freeze from people or a job the change cannot edit, and gate on the protected branch's contract as above.
 
