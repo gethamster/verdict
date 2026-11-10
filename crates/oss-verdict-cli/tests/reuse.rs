@@ -345,7 +345,9 @@ async fn when_every_check_is_reused_none_runs_and_a_verdict_is_recorded() {
 /// `id word, …`, or why it would refuse.
 async fn would(api: &Api, dir: &Path) -> Result<String, String> {
     let p = Project::load(dir, "local").unwrap();
-    let artifact = flow::digest(&p, Source::Manifest, None).await.unwrap();
+    let artifact = flow::digest(&p, Source::Manifest, None, None)
+        .await
+        .unwrap();
     let checks = flow::would_run(api, &p, &artifact, "env-a")
         .await
         .unwrap()?;
@@ -386,7 +388,9 @@ async fn would_run_says_what_a_run_would_do_and_records_nothing() {
         "alpha run, beta reuse, rest run"
     );
     // In another environment nothing is recorded to reuse.
-    let artifact = flow::digest(&p, Source::Manifest, None).await.unwrap();
+    let artifact = flow::digest(&p, Source::Manifest, None, None)
+        .await
+        .unwrap();
     let elsewhere = flow::would_run(&api, &p, &artifact, "env-b").await.unwrap();
     assert!(elsewhere.unwrap().iter().all(|(_, w)| *w == Would::Run));
     // Asking recorded nothing.

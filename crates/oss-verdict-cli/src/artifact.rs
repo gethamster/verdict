@@ -30,6 +30,11 @@
 //! Outside a work tree, or with [`Source::Manifest`], git is not used: nothing
 //! is ignored, and nested repositories' `.git` folders are left out and named.
 //!
+//! A work tree with no index, such as an unpacked `git archive` with a new
+//! `.git`, has no tracked files, so git calls every file its rules match
+//! ignored. A [`TrackedList`] names the files the commit tracks: a file it
+//! names is hashed even when git ignores it, as a file in the index is.
+//!
 //! The digest is `sha256:` of `oss-verdict.artifact`, a zero byte and the
 //! canonical JSON (RFC 8785) of the manifest. See `docs/verdict-predicate-v1.md`
 //! for how to recompute it.
@@ -168,6 +173,88 @@ struct Seen {
     skipped_git: Vec<String>,
     /// Empty folders (hashed): git keeps none, so a checkout has none.
     empty: Vec<String>,
+}
+
+/// The files a commit tracks, for a work tree whose git has no index to say
+/// so: paths from the judged root, written with `/`. A file or symlink of
+/// one of these names is judged even when git ignores it. A name nothing
+/// has, or that a folder has, changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackedList {
+    paths: Vec<String>,
+}
+
+impl TrackedList {
+    /// The list in `file`: one path per line. Empty lines are skipped, and a
+    /// `\r` that ends a line is not part of the name. Nothing else is read
+    /// into a line: no pattern, and no quoting, so a line that starts with
+    /// `"`, as git's quoted form of a name does, is refused.
+    pub fn read(file: &Path) -> Result<Self> {
+        let bytes = std::fs::read(file).map_err(|e| {
+            Error::Usage(format!(
+                "the tracked list {} cannot be read: {e}",
+                file.display()
+            ))
+        })?;
+        Self::parse(&bytes).map_err(|problem| {
+            Error::Usage(format!("the tracked list {}: {problem}", file.display()))
+        })
+    }
+
+    /// The list `bytes` hold, or what is wrong with its first bad line.
+    fn parse(bytes: &[u8]) -> std::result::Result<Self, String> {
+        let mut paths = Vec::new();
+        for (n, line) in bytes.split(|b| *b == b'\n').enumerate() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let n = n + 1;
+            let Ok(path) = std::str::from_utf8(line) else {
+                return Err(format!(
+                    "line {n} ({:?}) is not UTF-8, so it names no judged file",
+                    String::from_utf8_lossy(line)
+                ));
+            };
+            if path.starts_with('"') {
+                // Read as a name it would match no file, and the file it
+                // stands for would silently not be judged.
+                return Err(format!(
+                    "line {n} ({path}) starts with `\"`: git writes a name that way when it \
+                     holds a character it quotes, and a quoted name is not read. Make the list \
+                     with `git -c core.quotePath=false ls-tree -r --name-only HEAD`, which \
+                     writes names that are not ASCII as they are; a name that holds `\"`, \
+                     `\\` or a control character is quoted even then and cannot be listed"
+                ));
+            }
+            if let Some(problem) = tracked_path_problem(path) {
+                return Err(format!(
+                    "line {n} ({path:?}) {problem}; give each file's path from the top of the \
+                     judged files, as `git ls-tree -r --name-only` prints it"
+                ));
+            }
+            paths.push(path.to_owned());
+        }
+        Ok(Self { paths })
+    }
+}
+
+/// Why a tracked list may not hold `path`, if it may not: only a path that
+/// stays under the judged root, whatever is on disk.
+fn tracked_path_problem(path: &str) -> Option<&'static str> {
+    use std::path::Component;
+    let p = Path::new(path);
+    if p.is_absolute() || path.starts_with('/') {
+        Some("is absolute")
+    } else if cfg!(windows) && path.contains('\\') {
+        Some("holds a `\\`; write it with `/`")
+    } else if path.split('/').any(|c| c == "." || c == "..")
+        || p.components().any(|c| matches!(c, Component::Prefix(_)))
+    {
+        Some("holds `.`, `..` or a drive")
+    } else {
+        None
+    }
 }
 
 impl Artifact {
@@ -319,16 +406,25 @@ fn listed(paths: &[String]) -> String {
 /// what git ignores, or (outside one, or with [`Source::Manifest`]) of `dir`
 /// itself.
 pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
-    digest_with(dir, source, None)
+    digest_with(dir, source, None, None)
 }
 
 /// [`digest`], not reading the files whose hashes the folder `cache` keeps
 /// and whose status says they cannot have changed, and keeping there the
 /// hashes of the files it reads (see [`crate::cache`]). The digest is the
 /// same with any `cache`, or none.
-pub fn digest_with(dir: &Path, source: Source, cache: Option<&Path>) -> Result<Artifact> {
+///
+/// In a work tree, the files `tracked` names are judged even when git
+/// ignores them, as files in git's index are. Where git is not asked,
+/// nothing is ignored and `tracked` changes nothing.
+pub fn digest_with(
+    dir: &Path,
+    source: Source,
+    cache: Option<&Path>,
+    tracked: Option<&TrackedList>,
+) -> Result<Artifact> {
     if source == Source::Manifest || !in_work_tree(dir) {
-        return Walk::new(dir, None, cache)?.artifact(None);
+        return Walk::new(dir, None, cache, None)?.artifact(None);
     }
     let tools = Tools::for_files(dir)?;
     // What `root` just asked git for the same folder, if it did.
@@ -360,7 +456,7 @@ pub fn digest_with(dir: &Path, source: Source, cache: Option<&Path>) -> Result<A
         )));
     }
     // The project directory must be among the files: not ignored.
-    let artifact = Walk::new(&top, Some(&tools), cache)?.artifact(commit)?;
+    let artifact = Walk::new(&top, Some(&tools), cache, tracked)?.artifact(commit)?;
     if let Ok(rel) = real(dir).strip_prefix(real(&top)) {
         let rel = rel.to_string_lossy().replace('\\', "/");
         let b = &artifact.binding;
@@ -510,7 +606,7 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
     }
     // The walk comes first: it names a path that is not UTF-8, which the
     // listing below can't print.
-    let artifact = Walk::new(&files, None, None)?
+    let artifact = Walk::new(&files, None, None, None)?
         .artifact(commit)
         .map_err(|e| match e {
             Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
@@ -1010,6 +1106,14 @@ impl Skip {
     }
 }
 
+/// The files a [`TrackedList`] names, by [`Keys::key`], and the folders
+/// above them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Named {
+    files: HashSet<String>,
+    above: HashSet<String>,
+}
+
 /// The files to hash, and what is left out, found by walking the judged
 /// root. With `tools`, each repository's git says what it ignores.
 struct Walk<'t> {
@@ -1019,6 +1123,11 @@ struct Walk<'t> {
     cache: Option<&'t Path>,
     keys: Keys,
     skip: Skip,
+    /// The listed files, which are judged even when git ignores them.
+    named: Named,
+    /// What git ignores but is not left out, by key: the listed files, and
+    /// the folders looked into for them.
+    unignored: HashSet<String>,
     /// Left out by path: the repositories' `.git` folders.
     gits: BTreeSet<String>,
     /// Nested repositories, by path.
@@ -1029,13 +1138,20 @@ struct Walk<'t> {
 }
 
 impl<'t> Walk<'t> {
-    fn new(root: &Path, tools: Option<&'t Tools>, cache: Option<&'t Path>) -> Result<Self> {
+    fn new(
+        root: &Path,
+        tools: Option<&'t Tools>,
+        cache: Option<&'t Path>,
+        tracked: Option<&TrackedList>,
+    ) -> Result<Self> {
         let mut walk = Self {
             root: root.to_owned(),
             tools,
             cache,
             keys: Keys::default(),
             skip: Skip::default(),
+            named: Named::default(),
+            unignored: HashSet::new(),
             gits: BTreeSet::new(),
             nested: BTreeSet::new(),
             files: Vec::new(),
@@ -1045,6 +1161,12 @@ impl<'t> Walk<'t> {
         if tools.is_some() {
             walk.keys.fold = case_insensitive(root);
             walk.enter_repo("")?;
+            for path in tracked.iter().flat_map(|t| &t.paths) {
+                let key = walk.key(path)?;
+                let folders = key.match_indices('/').map(|(i, _)| key[..i].to_owned());
+                walk.named.above.extend(folders);
+                walk.named.files.insert(key);
+            }
         }
         Ok(walk)
     }
@@ -1176,8 +1298,23 @@ impl<'t> Walk<'t> {
                 self.gits.insert(child);
                 continue;
             }
-            if self.skip.covers(&self.key(&child)?) {
-                continue;
+            let key = self.key(&child)?;
+            if self.skip.covers(&key) {
+                if !self.named.files.contains(&key) && !self.named.above.contains(&key) {
+                    continue;
+                }
+                // Ignored, but a listed file is judged as a tracked one is,
+                // and a folder that may hold one is looked into for it.
+                let ft = entry.file_type().map_err(|e| io_error(&path, &e))?;
+                if ft.is_dir() && self.named.above.contains(&key) {
+                    self.unignore(&key);
+                    self.ignored_dir(&child)?;
+                    continue;
+                }
+                if !(self.named.files.contains(&key) && (ft.is_file() || ft.is_symlink())) {
+                    continue;
+                }
+                self.unignore(&key);
             }
             if os_name.to_str().is_none() {
                 // No manifest path can hold it, and leaving it out would let
@@ -1203,10 +1340,72 @@ impl<'t> Walk<'t> {
         Ok(())
     }
 
+    /// No longer leave out the path of `key`, which git ignores.
+    fn unignore(&mut self, key: &str) {
+        self.skip.0.remove(key);
+        self.unignored.insert(key.to_owned());
+    }
+
+    /// Walk the folder at `rel`, which git ignores and which may hold listed
+    /// files: those are judged, and everything else in it is ignored, as
+    /// git says of an ignored folder that holds tracked files. A repository
+    /// in it is not asked: nothing but the listed files is judged here.
+    fn ignored_dir(&mut self, rel: &str) -> Result<()> {
+        let dir = self.root.join(rel);
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.seen.unreadable.push(rel.to_owned());
+                return Ok(());
+            }
+            Err(e) => return Err(io_error(&dir, &e)),
+        };
+        for entry in listing {
+            let entry = entry.map_err(|e| io_error(&dir, &e))?;
+            let path = entry.path();
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            let child = format!("{rel}/{name}");
+            if name == ".git" && crate::tools::is_repository(&path) {
+                self.gits.insert(child);
+                continue;
+            }
+            let key = self.key(&child)?;
+            let ft = entry.file_type().map_err(|e| io_error(&path, &e))?;
+            // A listed name is UTF-8, and so is the file it names.
+            let utf8 = os_name.to_str().is_some();
+            if utf8 && ft.is_dir() && self.named.above.contains(&key) {
+                self.unignore(&key);
+                self.ignored_dir(&child)?;
+            } else if utf8 && (ft.is_file() || ft.is_symlink()) && self.named.files.contains(&key) {
+                self.unignore(&key);
+                self.files.push(child);
+            } else if self.skip.0.insert(key) {
+                // Not one git named itself, as it does in a folder whose
+                // every file it ignores.
+                let folder = if ft.is_dir() { "/" } else { "" };
+                self.seen.ignored.push(format!("{child}{folder}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Walk, hash every file on the machine's threads (but those whose kept
     /// hash still stands), and make the digest.
     fn artifact(mut self, commit: Option<String>) -> Result<Artifact> {
         self.dir("")?;
+        if !self.unignored.is_empty() {
+            // Not ignored after all: the listed files, and the folders
+            // looked into for them, whose other files are named instead.
+            let mut ignored = Vec::new();
+            for path in std::mem::take(&mut self.seen.ignored) {
+                let key = self.key(path.trim_end_matches('/'))?;
+                if !self.unignored.contains(&key) {
+                    ignored.push(path);
+                }
+            }
+            self.seen.ignored = ignored;
+        }
         let root = self.root.clone();
         // Before any file's status is read: a status vouches for bytes only
         // when its times are safely older than this.
@@ -1303,6 +1502,7 @@ impl<'t> Walk<'t> {
                 .map(|(path, (stamp, _))| (path, stamp))
                 .collect(),
             skip: self.skip,
+            named: self.named,
             left,
             nested: self.nested,
             git: self.tools.is_some(),
@@ -1480,6 +1680,9 @@ struct Binding {
     /// reading: while it is the same, the file has not changed.
     stamps: HashMap<String, Stamp>,
     skip: Skip,
+    /// The listed files: judged when they appear, even where git ignores
+    /// them.
+    named: Named,
     /// Left out by path: `.git` folders, and what could not be hashed.
     left: BTreeSet<String>,
     nested: BTreeSet<String>,
@@ -1532,7 +1735,11 @@ impl Binding {
                 again.dir(&dir)?;
             }
             let new = std::mem::take(&mut again.new);
-            for (path, folder) in self.not_ignored(new, &again.raw)? {
+            let (new, holding) = self.not_ignored(new, &again.raw)?;
+            // Ignored folders that may hold listed files are looked into
+            // for those alone.
+            dirs.extend(holding);
+            for (path, folder) in new {
                 if again.raw.contains_key(&path) {
                     return Err(not_utf8(&path));
                 }
@@ -1588,15 +1795,17 @@ impl Binding {
     }
 
     /// Of `paths` (each marked if a folder), the ones git does not ignore,
-    /// asked of the repository each is in. Which files git tracks does not
-    /// matter: these were not on disk before.
+    /// asked of the repository each is in, and the listed files among those
+    /// it does; then the folders it ignores that may hold listed files.
+    /// Which files git tracks does not matter: these were not on disk
+    /// before.
     fn not_ignored(
         &self,
         paths: Vec<(String, bool)>,
         raw: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<Vec<(String, bool)>> {
+    ) -> Result<Unignored> {
         if paths.is_empty() || !self.git {
-            return Ok(paths);
+            return Ok((paths, Vec::new()));
         }
         let tools = Tools::for_files(&self.root)?;
         // From the repository holding it: its bytes, which git echoes (and
@@ -1649,12 +1858,26 @@ impl Binding {
                     .map(|p| format!("{prefix}{}", p.strip_prefix("./").unwrap_or(p))),
             );
         }
-        Ok(paths
-            .into_iter()
-            .filter(|(p, _)| !ignored.contains(p))
-            .collect())
+        let (mut kept, mut holding) = (Vec::new(), Vec::new());
+        for (path, folder) in paths {
+            if !ignored.contains(&path) {
+                kept.push((path, folder));
+            } else if !raw.contains_key(&path) {
+                let key = self.key(&path)?;
+                if folder && self.named.above.contains(&key) {
+                    holding.push(path);
+                } else if !folder && self.named.files.contains(&key) {
+                    kept.push((path, false));
+                }
+            }
+        }
+        Ok((kept, holding))
     }
 }
+
+/// Of new paths: those git does not ignore or the list names (each marked
+/// if a folder), and the ignored folders that may hold listed files.
+type Unignored = (Vec<(String, bool)>, Vec<String>);
 
 /// The disk side of [`Binding::changes`].
 struct Rewalk<'r> {
@@ -2022,6 +2245,51 @@ mod tests {
     }
 
     #[test]
+    fn a_tracked_list_is_one_path_per_line() {
+        let list = TrackedList::parse(b"a\n\nsrc/b c.txt\r\n \n.gitignore\nlast").unwrap();
+        assert_eq!(list.paths, ["a", "src/b c.txt", " ", ".gitignore", "last"]);
+        assert_eq!(TrackedList::parse(b"").unwrap().paths, [""; 0]);
+        for (bad, says) in [
+            (
+                &b"a\n/etc/passwd\n"[..],
+                "line 2 (\"/etc/passwd\") is absolute",
+            ),
+            (b"../a", "line 1 (\"../a\") holds `.`, `..` or a drive"),
+            (b"a\r\n\r\na/../../x\r\n", "line 3 (\"a/../../x\") holds"),
+            (b"a/./b", "holds `.`"),
+            (b"./a", "holds `.`"),
+            (b"a/..", "holds `.`"),
+            (b"a\nb\xff\n", "line 2 (\"b\u{fffd}\") is not UTF-8"),
+        ] {
+            let e = TrackedList::parse(bad).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+        // Git's quoted form of a name, with or without `core.quotePath`.
+        for quoted in [
+            &b"a\n\"caf\\303\\251.txt\"\n"[..],
+            b"a\r\n\"a\\tb\"\r\n",
+            b"x\n\"y",
+        ] {
+            let e = TrackedList::parse(quoted).unwrap_err();
+            assert!(
+                e.contains("line 2 (\"") && e.contains("starts with `\"`"),
+                "{e}"
+            );
+            assert!(
+                e.contains("git -c core.quotePath=false ls-tree -r --name-only HEAD"),
+                "{e}"
+            );
+        }
+        // A `"` anywhere else is a byte of the name.
+        assert_eq!(TrackedList::parse(b"a\"b\"\n").unwrap().paths, ["a\"b\""]);
+        // Names that only look like those.
+        let odd = TrackedList::parse(b"..a/b..\n.../c\na/.b\n").unwrap();
+        assert_eq!(odd.paths.len(), 3);
+        let missing = TrackedList::read(Path::new("/nonexistent/tracked")).unwrap_err();
+        assert!(missing.to_string().contains("cannot be read"), "{missing}");
+    }
+
+    #[test]
     fn a_digest_is_the_same_whatever_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let (root, folder) = (tmp.path().join("root"), tmp.path().join("cache"));
@@ -2029,7 +2297,7 @@ mod tests {
         std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
         std::fs::write(root.join("b.txt"), "b\n").unwrap();
         let plain = || digest(&root, Source::Manifest).unwrap();
-        let cached = || digest_with(&root, Source::Manifest, Some(&folder)).unwrap();
+        let cached = || digest_with(&root, Source::Manifest, Some(&folder), None).unwrap();
         let kept = || -> Vec<PathBuf> {
             let listing = std::fs::read_dir(&folder).unwrap();
             listing.map(|e| e.unwrap().path()).collect()
