@@ -131,7 +131,10 @@ pub struct ObligationSpec {
     pub applicability: String,
     #[serde(default)]
     pub scope: String,
-    #[serde(default)]
+    /// What the obligation's evidence does not show. The file gives one
+    /// string, or a list of non-empty strings, which is frozen as those
+    /// strings joined with "; ": the same contract as that one string.
+    #[serde(default, deserialize_with = "limitations")]
     pub limitations: String,
     #[serde(default = "default_origin")]
     pub origin: ObligationOrigin,
@@ -142,6 +145,53 @@ pub struct ObligationSpec {
     /// an issue URL). The service can list the verdicts that weighed it
     /// (`GET /v1/verdicts?decision_ref=`).
     pub decision_ref: Option<String>,
+}
+
+/// An obligation's `limitations`: a string as it is, or a list of non-empty
+/// strings joined with "; ".
+fn limitations<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    const WHAT: &str = "`limitations` is a string or a list of non-empty strings";
+    struct Limitations;
+    impl<'de> serde::de::Visitor<'de> for Limitations {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or a list of non-empty strings for `limitations`")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<String, E> {
+            Ok(text.to_owned())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut list: A,
+        ) -> std::result::Result<String, A::Error> {
+            use serde::de::Error;
+            let mut all = Vec::new();
+            while let Some(item) = list.next_element::<toml::Value>()? {
+                match item {
+                    toml::Value::String(text) if !text.is_empty() => all.push(text),
+                    toml::Value::String(_) => {
+                        return Err(A::Error::custom(format!(
+                            "{WHAT}, and one in the list is empty"
+                        )))
+                    }
+                    other => {
+                        return Err(A::Error::custom(format!(
+                            "{WHAT}, and the list holds a value that is not a string ({})",
+                            other.type_str()
+                        )))
+                    }
+                }
+            }
+            if all.is_empty() {
+                return Err(A::Error::custom(format!("{WHAT}, and the list is empty")));
+            }
+            Ok(all.join("; "))
+        }
+    }
+    d.deserialize_any(Limitations)
 }
 
 fn default_author() -> String {
@@ -1003,6 +1053,44 @@ mod tests {
             );
             let c = ContractFile::parse(&text).unwrap();
             assert_eq!(c.obligations()[0].decision_ref.as_deref(), Some(decision));
+        }
+    }
+
+    #[test]
+    fn limitations_are_a_string_or_a_list_of_strings() {
+        let with = |limitations: &str| {
+            let text = format!(
+                "project = \"p\"\nthread = \"t\"\nversion = 1\n[[check]]\nid = \"c\"\n\
+                 run = \"true\"\n[[obligation]]\nid = \"o\"\nclaim = \"x\"\n\
+                 falsifier = \"y\"\ncheck = \"c\"\n{limitations}"
+            );
+            ContractFile::parse(&text).map(|contract| Project {
+                dir: PathBuf::from("."),
+                tenant: "local".into(),
+                contract,
+                file: FILE.into(),
+            })
+        };
+        let digest = |limitations: &str| with(limitations).unwrap().digest().unwrap();
+        // A list is its strings joined with "; ": the same contract.
+        let list = with("limitations = [\"x one\", \"y two\"]\n").unwrap();
+        assert_eq!(list.contract.obligations()[0].limitations, "x one; y two");
+        assert_eq!(
+            list.digest().unwrap(),
+            digest("limitations = \"x one; y two\"\n")
+        );
+        assert_eq!(
+            digest("limitations = [\"only\"]\n"),
+            digest("limitations = \"only\"\n")
+        );
+        // A string is taken as it is, an empty one too.
+        assert_eq!(digest("limitations = \"\"\n"), digest(""));
+        for bad in ["[]", "[1]", "[\"x\", \"\"]", "[[\"x\"]]", "1", "true"] {
+            let err = with(&format!("limitations = {bad}\n")).unwrap_err();
+            assert!(
+                err.contains("limitations") && err.contains("a string or a list of"),
+                "{bad}: {err}"
+            );
         }
     }
 
