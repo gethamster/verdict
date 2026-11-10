@@ -76,9 +76,12 @@ enum Command {
     /// check cannot run, the others are stopped and nothing is recorded: fix
     /// the cause and run again. With --fail-fast, the first fail of a check
     /// behind a mandatory obligation stops the others too, and the run
-    /// rejects. Like any verdict, that reject is final for these files,
+    /// rejects. Like any verdict, that reject stands for these files,
     /// contract and environment, so the stopped checks never run on them: to
     /// see every failure, run without --fail-fast first, or change the files.
+    /// With --redo REASON, files that already have a verdict are judged
+    /// again and the result recorded as a new revision of it, which then
+    /// counts; on a service that authenticates this needs `verdict:redo`.
     /// On Linux, if the kernel killed a process because memory ran out while
     /// the checks ran at the same time, they all run again, once, one at a
     /// time. If memory ran out with one check at a time, nothing is recorded
@@ -135,6 +138,20 @@ enum Command {
             help_heading = "Advanced"
         )]
         trace_thread: Option<String>,
+        /// Run every check again for files that already have a verdict in
+        /// this environment, and record the result as a new revision of it,
+        /// with REASON (say why, such as a flaky test or a missing tool).
+        /// The newest revision is the one that counts; the earlier ones
+        /// stay recorded. Exits 3, before any check runs, when the files
+        /// have no verdict there or the token's credential does not allow
+        /// `verdict:redo`; and 2 when another run redid the verdict first
+        #[arg(
+            long,
+            value_name = "REASON",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        redo: Option<String>,
     },
     /// Show the verdict for these files
     ///
@@ -495,8 +512,10 @@ async fn run(command: Command) -> Result<i32> {
             hashes,
             env,
             trace_thread,
+            redo,
         } => {
             Place::no_password_in_flag(at.store.as_deref())?;
+            let redo = flow::redo_reason(redo)?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let p = at.project()?;
@@ -513,6 +532,7 @@ async fn run(command: Command) -> Result<i32> {
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: at.place()?.keeps_nothing(),
                 trace_thread: trace_thread_of(trace_thread)?,
+                redo,
             };
             let report = flow::run(&api, &p, &opts).await;
             close(&api).await;

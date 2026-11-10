@@ -263,9 +263,11 @@ impl NewVerdict {
     }
 }
 
-/// Issue a Verdict. Unique per `(contract_id, contract_version,
-/// artifact_digest, evaluator_version, environment_id)`: a verdict judges one
-/// artifact in one environment.
+/// Issue a Verdict. A verdict judges one artifact in one environment: its
+/// key is `(contract_id, contract_version, artifact_digest,
+/// evaluator_version, environment_id)`. A key holds one verdict per
+/// revision (see [`StoredVerdict::revision`]), and its newest revision is
+/// the one that counts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewVerdict {
     pub contract_id: i64,
@@ -296,10 +298,65 @@ pub struct StoredVerdict {
     #[serde(flatten)]
     pub verdict: NewVerdict,
     pub issued_at: DateTime<Utc>,
+    /// Which verdict this is for its contract, artifact, environment and
+    /// evaluator: 1 for the first, and one more for each time it was redone.
+    /// The highest is the one that counts; the earlier ones stay stored.
+    #[serde(default = "first_revision")]
+    pub revision: i32,
+    /// The id of the verdict this one replaced; none for revision 1.
+    #[serde(default)]
+    pub revises: Option<i64>,
+    /// Why the verdict was redone; none for revision 1.
+    #[serde(default)]
+    pub redo_reason: Option<String>,
+}
+
+/// The revision of a verdict that was never redone, and of one read from a
+/// service that predates revisions.
+fn first_revision() -> i32 {
+    1
+}
+
+/// A request to redo a verdict: run the checks again for the same contract,
+/// artifact and environment, and store the result as the next revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redo {
+    /// The id of the verdict to replace. It must be the newest revision.
+    pub revises: i64,
+    /// Why the verdict is redone, kept with the new revision.
+    pub reason: String,
+}
+
+/// Why [`Store::record_run`] stored nothing for a redo whose verdict is not
+/// the newest revision any more.
+pub const REDO_STALE: &str =
+    "the verdict to redo is not the newest for this contract, artifact, environment and \
+     evaluator: it was already redone";
+/// Why [`Store::record_run`] stored nothing for a redo of files that have no
+/// verdict.
+pub const REDO_NOTHING: &str =
+    "there is no verdict to redo for this contract, artifact, environment and evaluator";
+
+/// The revision a run's verdict is stored as, given the newest verdict for
+/// its key (`(id, revision)`) and the redo it asks for; or the `Conflict`
+/// that refuses the run. Every backend decides by this, inside the
+/// transaction that stores the run.
+pub(crate) fn next_revision(
+    newest: Option<(i64, i32)>,
+    redo: Option<&Redo>,
+) -> Result<i32, StoreError> {
+    match (newest, redo) {
+        (None, None) => Ok(1),
+        (Some(_), None) => Err(StoreError::Conflict(VERDICT_EXISTS.into())),
+        (None, Some(_)) => Err(StoreError::Conflict(REDO_NOTHING.into())),
+        (Some((id, revision)), Some(redo)) if id == redo.revises => Ok(revision + 1),
+        (Some(_), Some(_)) => Err(StoreError::Conflict(REDO_STALE.into())),
+    }
 }
 
 /// Why [`Store::record_run`] stored nothing when the run's verdict was
-/// already issued.
+/// already issued and the run did not ask to redo it.
 pub const VERDICT_EXISTS: &str =
     "a verdict already exists for this contract, artifact, environment and evaluator";
 
@@ -318,6 +375,9 @@ pub struct NewRun {
     /// For each row of `verdict.obligations`, in order, the positions in
     /// `evidence` of the evidence it weighed.
     pub weighed: Vec<Vec<usize>>,
+    /// Store the verdict as the next revision, replacing the newest one,
+    /// instead of as the first. `None` for a run of files not judged yet.
+    pub redo: Option<Redo>,
 }
 
 impl NewRun {
@@ -437,6 +497,10 @@ pub struct StoredOutcome {
 /// fully observed once its first accept was issued at or before the start of
 /// the observation window, whatever was recorded about it before then, so
 /// work that came back early and work that held are counted alike.
+///
+/// Only verdicts that count are read: of the revisions for one set of files
+/// in one environment, the newest. A verdict that was redone, and the
+/// outcomes recorded on it, are left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedAccepts {
     pub accepts: Vec<ObservedAccept>,
@@ -455,7 +519,8 @@ pub struct ObservedAccept {
 }
 
 /// The newest accepted verdict, in one organization, for files that an
-/// attempt on a trace thread produced evidence for.
+/// attempt on a trace thread produced evidence for. A verdict that was
+/// redone does not count; its newest revision does, when it accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceAccept {
     pub tenant_id: String,
@@ -551,12 +616,21 @@ pub trait Store: Send + Sync + 'static {
     /// stored or none of it. A verdict that already exists for the same
     /// contract, artifact, environment and evaluator is a `Conflict`, as is
     /// anything the separate inserts would refuse.
+    ///
+    /// With [`NewRun::redo`], the verdict is stored as the next revision
+    /// instead: the newest verdict for that key must be the one the redo
+    /// names, else the run is a `Conflict` (there is none, or another run
+    /// redid it first). Of two runs redoing the same verdict at once, one is
+    /// stored.
     async fn record_run(&self, run: NewRun) -> Result<StoredRun, StoreError>;
 
-    /// Issue a Verdict with its per-obligation rows in one transaction.
-    /// Insert-only; a repeated `(contract_id, contract_version, artifact_digest,
-    /// evaluator_version, environment_id)` is a `Conflict`.
+    /// Issue a Verdict with its per-obligation rows in one transaction, as
+    /// revision 1. Insert-only; a repeated `(contract_id, contract_version,
+    /// artifact_digest, evaluator_version, environment_id)` is a `Conflict`,
+    /// whatever its revisions.
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError>;
+    /// The verdict that counts for this contract, artifact, environment and
+    /// evaluator: the newest revision.
     async fn get_verdict(
         &self,
         key: &ContractKey,
@@ -567,13 +641,15 @@ pub trait Store: Send + Sync + 'static {
     /// Verdicts matching `f`: in its organization, whose contract has an
     /// obligation citing its decision (see
     /// [`StoredContract::obligations_citing`]), with ids below `before` when
-    /// set, newest first, at most `limit`.
+    /// set, newest first, at most `limit`. Every revision is listed, each
+    /// with its `revision`.
     async fn verdicts_for_decision(
         &self,
         f: &DecisionFilter,
     ) -> Result<Vec<StoredVerdict>, StoreError>;
 
-    /// The verdict with this id in this organization.
+    /// The verdict with this id in this organization, whether or not it
+    /// was redone since.
     async fn get_verdict_by_id(
         &self,
         tenant_id: &str,

@@ -6,8 +6,12 @@
 //! in-memory store (`--store memory`, the demo) where nothing outlives the run.
 //!
 //! `run` digests the files first. Files that already have a verdict in this
-//! environment are not run again, because a verdict is final for its contract,
-//! files and environment.
+//! environment are not run again, because a verdict stands for its contract,
+//! files and environment until it is redone. With [`Options::redo`], the
+//! files must already have one: every check runs again, and the verdict is
+//! recorded as the next revision of it, which then counts instead (the
+//! earlier revisions stay stored). On a service that authenticates, that
+//! needs `verdict:redo`.
 //! Otherwise every check runs once: one at a time, or, when the contract
 //! froze `parallel = true`, several at once (see [`Options::jobs`]), the
 //! ones that took longest when last recorded for the contract first.
@@ -19,7 +23,7 @@
 //! records, in one request, a fresh attempt, one piece of evidence per
 //! obligation, in the contract's order, and the verdict, which weighs only
 //! that evidence. The service stores all of it or, when another run issued
-//! the verdict first, none of it. A service too old to record a run this way
+//! (or redid) the verdict first, none of it. A service too old to record a run this way
 //! is refused before any check runs. How many checks
 //! ran at once is recorded with the evidence and, above one, as a limitation
 //! of the verdict. With
@@ -45,7 +49,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
 use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunEvidence};
-use oss_verdict_store::{StoredContract, StoredEvidence, StoredRun, StoredVerdict};
+use oss_verdict_store::{Redo, StoredContract, StoredEvidence, StoredRun, StoredVerdict};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +174,23 @@ pub struct Options {
     /// attempt so a later correction in that thread finds this verdict.
     /// `None` records the contract's thread.
     pub trace_thread: Option<String>,
+    /// Redo the verdict these files already have in `env`, for this reason
+    /// (from `--redo`, see [`redo_reason`]): run every check again and
+    /// record the result as the next revision. `None` judges files that
+    /// have no verdict yet, and reruns nothing for files that have one.
+    pub redo: Option<String>,
+}
+
+/// The reason given with `--redo`, which must say something.
+pub fn redo_reason(reason: Option<String>) -> Result<Option<String>> {
+    match reason {
+        Some(r) if r.trim().is_empty() => Err(Error::Usage(
+            "--redo takes the reason the verdict is redone, which is recorded with it, such \
+             as --redo \"the test database was down\". No check ran and nothing was recorded."
+                .into(),
+        )),
+        reason => Ok(reason),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +245,15 @@ impl Report {
 /// What `run` needs its token's credential to allow, on a service that
 /// authenticates.
 pub const RUN_NEEDS: [&str; 4] = ["read", "attempt:write", "evidence:write", "verdict:issue"];
+/// What `run --redo` needs: what a run does, and the permission to replace a
+/// verdict.
+pub const REDO_NEEDS: [&str; 5] = [
+    "read",
+    "attempt:write",
+    "evidence:write",
+    "verdict:issue",
+    "verdict:redo",
+];
 /// What `freeze` needs.
 pub const FREEZE_NEEDS: [&str; 2] = ["read", "contract:freeze"];
 
@@ -366,12 +396,35 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     api.can_record_runs().await?;
-    preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?;
+    match &opts.redo {
+        None => preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?,
+        Some(_) => preflight(api, p, "redo a verdict", &REDO_NEEDS, Some(&opts.env)).await?,
+    }
     let (contract, contract_raw) = frozen(api, p, opts).await?;
     let artifact = digest(p, opts.source, opts.cache.as_deref())
         .await
         .map_err(|e| nothing_recorded(e, false))?;
-    if let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? {
+    let judged = get_verdict(api, p, artifact.digest(), &opts.env).await?;
+    // A redo replaces the verdict that counts now: the newest revision.
+    let redo = match (&opts.redo, &judged) {
+        (None, _) => None,
+        (Some(reason), Some(record)) => Some(Redo {
+            revises: record["id"].as_i64().ok_or_else(|| Error::Protocol {
+                what: "reading the verdict",
+                detail: "the verdict has no id".into(),
+            })?,
+            reason: reason.clone(),
+        }),
+        (Some(_), None) => {
+            return Err(Error::Usage(format!(
+                "nothing to redo: these files have no verdict in {} yet. Run without --redo \
+                 to judge them, or pass --env for the environment whose verdict to redo. No \
+                 check ran and nothing was recorded.",
+                opts.env
+            )))
+        }
+    };
+    if let (Some(record), None) = (judged, &redo) {
         let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
         r.notes.push(format!(
             "these files were already judged in {}; nothing was rerun",
@@ -555,11 +608,12 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             .chain(together)
             .chain(stopped_early)
             .collect(),
+        redo: redo.clone(),
     };
     let what = "recording the run";
     // A conflict (or a replay, which this run never sends) means another run
-    // issued the verdict for these files first, and nothing of this run was
-    // stored. `Err` then; otherwise the ids of the evidence stored.
+    // issued the verdict for these files first, or redid it first, and
+    // nothing of this run was stored. `Err` then; otherwise the ids of the evidence stored.
     let stored_ids: std::result::Result<BTreeSet<i64>, Error> =
         match api.post("/v1/runs", &request, what).await? {
             crate::api::Written::Done(reply) if reply["replayed"] != true => {
@@ -588,12 +642,22 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
     match stored_ids {
         Ok(ids) => settle(&mut r, &ids),
+        Err(_) if redo.is_some() => {
+            r.settled = false;
+            r.notes.push(format!(
+                "another run redid the verdict for these files in {} first, so nothing of this \
+                 run was recorded and it does not settle the verdict shown, which is the newest \
+                 revision: the run exits {EXIT_UNDECIDED}.",
+                opts.env
+            ));
+        }
         Err(_) => {
             r.settled = false;
             r.notes.push(format!(
                 "another run issued the verdict for these files in {} first, so nothing of this \
                  run was recorded and it does not settle the verdict shown: the run exits \
-                 {EXIT_UNDECIDED}. A verdict is final for its contract, files and environment.",
+                 {EXIT_UNDECIDED}. A verdict stands for its contract, files and environment \
+                 until it is redone.",
                 opts.env
             ));
         }
@@ -788,8 +852,8 @@ fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
     if !r.settled {
         r.notes.push(format!(
             "this run does not settle the verdict shown: it did not weigh this run's evidence \
-             {}, so the run exits {EXIT_UNDECIDED}. A verdict is final for its contract, files \
-             and environment.",
+             {}, so the run exits {EXIT_UNDECIDED}. A verdict stands for its contract, files \
+             and environment until it is redone.",
             unweighed.join(", ")
         ));
     }

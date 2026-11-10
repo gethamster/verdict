@@ -13,7 +13,7 @@ The person decides what "done" means; the agent proves it. The obligations are f
 | 5 | Agent | Does the work, then `oss-verdict run` before saying it is done. On a reject it fixes the work, never the contract. |
 | 6 | Anyone | When a review, a bug report or a signal finds something the obligations missed, the agent adds the obligation that would have caught it. |
 
-A verdict is final for its files in its environment: running again on unchanged files reprints it. The agent gets a new verdict by changing the files, not by retrying.
+A verdict stands for its files in its environment: running again on unchanged files reprints it. The agent gets a new verdict by changing the files, not by retrying. When a reject came from the machine and not the work (a flaky test, a missing tool), a person can [redo the verdict](cli.md#redoing-a-verdict) with `oss-verdict run --redo REASON`; the agent reports the problem instead of editing files only to be judged again.
 
 To keep freezing contracts and marking accepted work `clean` in your hands, deny both to Claude in `.claude/settings.json`:
 
@@ -101,7 +101,7 @@ How it behaves:
 
 - **Reject or undecided:** the hook exits 2, so Claude doesn't finish yet. Claude Code shows Claude the verdict, so it sees which obligation failed.
 - **Accept:** Claude finishes normally.
-- **Once per stop.** When Claude tries to stop again, Claude Code marks the input with `stop_hook_active` and the hook lets it stop. A reject on unchanged files would otherwise never clear, because the verdict is final for those files. Claude's fix is not re-checked by the hook; the skill tells Claude to run `oss-verdict run` itself.
+- **Once per stop.** When Claude tries to stop again, Claude Code marks the input with `stop_hook_active` and the hook lets it stop. A reject on unchanged files would otherwise never clear, because the verdict stands for those files. Claude's fix is not re-checked by the hook; the skill tells Claude to run `oss-verdict run` itself.
 - **While the verdict rejects, every reply gets one continuation,** even a question to you. Right after a freeze, the first stop runs the new checks and usually rejects.
 - **Errors never block.** A contract that isn't frozen yet, a check that could not run, an unreachable store or a missing `oss-verdict` on `PATH` show up as a hook notice with the reason, and Claude may stop.
 - **It runs the checks after every change.** On unchanged files it only reprints the verdict. Set `timeout` (in seconds; the default is 600) above the time your checks take.

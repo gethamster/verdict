@@ -31,9 +31,11 @@ States are never averaged, and optional obligations never block. These rules are
 
 **If your spans reach a service that reads traces**, record your runs to that service and pass your trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): your spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. A correction your traces later mark as after acceptance then counts against that verdict on its own.
 
-**A verdict is final for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
+**A verdict stands for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
-**In your own loop, `oss-verdict run --fail-fast`** (or `OSS_VERDICT_FAIL_FAST=1`) stops at the first fail of a check behind a mandatory obligation: it kills the checks still running, starts no more, and rejects. The verdict names the checks it stopped, and their obligations are unknown. That reject is final for those files, contract and environment, so the stopped checks never run on them: to see every failure, run without `--fail-fast` first, or change the files. A gate's run should not use it, so the gate keeps evidence from every check.
+**You cannot redo a verdict.** `oss-verdict run --redo REASON` judges the same files again and records a new revision that replaces the verdict, but it is for the people who operate the store or the gate: on a service it needs the operation `verdict:redo`, which an agent's token does not have (exit 3, nothing recorded). If a reject looks like the machine's fault, not the work's (a flaky test, a missing tool, a service that was down), stop and tell a person: which check failed, what it printed and why you think the files are not the cause. Do not edit files just to get a new verdict, and do not ask for `verdict:redo`.
+
+**In your own loop, `oss-verdict run --fail-fast`** (or `OSS_VERDICT_FAIL_FAST=1`) stops at the first fail of a check behind a mandatory obligation: it kills the checks still running, starts no more, and rejects. The verdict names the checks it stopped, and their obligations are unknown. That reject stands for those files, contract and environment, so the stopped checks never run on them: to see every failure, run without `--fail-fast` first, or change the files. A gate's run should not use it, so the gate keeps evidence from every check.
 
 On Windows, stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
 

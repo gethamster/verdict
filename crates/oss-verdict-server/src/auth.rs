@@ -59,18 +59,22 @@ pub enum Operation {
     EvidenceWrite,
     /// `POST /v1/verdicts`, and `POST /v1/runs` with the other two
     VerdictIssue,
+    /// `POST /v1/runs` with a `redo`, on top of what recording a run needs:
+    /// replacing a verdict with a new revision.
+    VerdictRedo,
     /// `POST /v1/outcomes`
     OutcomeWrite,
 }
 
 impl Operation {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Read,
         Self::TracesRead,
         Self::ContractFreeze,
         Self::AttemptWrite,
         Self::EvidenceWrite,
         Self::VerdictIssue,
+        Self::VerdictRedo,
         Self::OutcomeWrite,
     ];
 
@@ -83,6 +87,7 @@ impl Operation {
             Self::AttemptWrite => "attempt:write",
             Self::EvidenceWrite => "evidence:write",
             Self::VerdictIssue => "verdict:issue",
+            Self::VerdictRedo => "verdict:redo",
             Self::OutcomeWrite => "outcome:write",
         }
     }
@@ -90,7 +95,8 @@ impl Operation {
     /// The operations a request needs, all of them, by its method and the
     /// route it matched; `None` for one no operation allows. Recording a run
     /// writes an attempt, evidence and a verdict, so it needs what each of
-    /// their own routes does.
+    /// their own routes does; one that redoes a verdict also needs
+    /// [`Self::VerdictRedo`], which [`admit`] checks once it has the body.
     fn of(method: &Method, route: &str) -> Option<&'static [Self]> {
         if method == Method::GET || method == Method::HEAD {
             return Some(if route.starts_with("/v1/traces/") {
@@ -117,7 +123,7 @@ impl Operation {
     fn per_environment(self) -> bool {
         matches!(
             self,
-            Self::AttemptWrite | Self::EvidenceWrite | Self::VerdictIssue
+            Self::AttemptWrite | Self::EvidenceWrite | Self::VerdictIssue | Self::VerdictRedo
         )
     }
 }
@@ -403,7 +409,8 @@ pub async fn whoami(
 }
 
 /// The route layer: the caller's credential must allow every operation the
-/// route needs, and every organization the request names (in its path, query
+/// route needs (and `verdict:redo` when the run it records redoes a
+/// verdict), and every organization the request names (in its path, query
 /// or body) must be the credential's, as must the environment of a write it
 /// binds. A write's principal is set to the caller's, and its body is passed
 /// on as it was checked.
@@ -501,6 +508,14 @@ async fn admit(req: Request, rid: &str) -> Result<(Request, Option<Frozen>), Res
                 Some(Value::String(t)) => named.push(t.clone()),
                 Some(_) => return Err(bad(format!("`{k}` must be a string"))),
             }
+        }
+        // Redoing a verdict is its own permission, on top of recording a run.
+        let redoes = route == "/v1/runs" && json.get("redo").is_some_and(|r| !r.is_null());
+        if redoes && !caller.operations.contains(&Operation::VerdictRedo) {
+            return Err(forbid(format!(
+                "the token's credential does not allow `{}`, which redoing a verdict needs",
+                Operation::VerdictRedo.name()
+            )));
         }
         environment = Some(
             json.get("environment_id")
@@ -773,6 +788,10 @@ mod tests {
         assert_eq!(post("/v1/evidence"), one(&Operation::EvidenceWrite));
         assert_eq!(post("/v1/verdicts"), one(&Operation::VerdictIssue));
         assert_eq!(post("/v1/outcomes"), one(&Operation::OutcomeWrite));
+        // No route is for redoing alone: it is asked of a run with a redo.
+        assert_eq!(Operation::VerdictRedo.name(), "verdict:redo");
+        assert!(Operation::ALL.contains(&Operation::VerdictRedo));
+        assert!(Operation::VerdictRedo.per_environment());
         assert_eq!(post("/v1/elsewhere"), None);
         assert_eq!(Operation::of(&Method::PUT, "/v1/contracts"), None);
         // Recording a run writes all three records, so it needs all three.

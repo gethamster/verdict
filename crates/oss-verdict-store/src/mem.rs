@@ -1,9 +1,9 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
 use crate::{
-    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
-    OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
+    next_revision, ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt,
+    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts,
+    OutcomeLabel, OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
     StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
@@ -127,11 +127,7 @@ fn has_artifact(artifacts: &[StoredArtifact], tenant_id: &str, digest: &str) -> 
         .any(|s| s.artifact.artifact_digest == digest && s.artifact.tenant_id == tenant_id)
 }
 
-fn check_verdict(
-    contracts: &[StoredContract],
-    verdicts: &[StoredVerdict],
-    v: &NewVerdict,
-) -> Result<(), StoreError> {
+fn check_verdict(contracts: &[StoredContract], v: &NewVerdict) -> Result<(), StoreError> {
     if !contract_in_org(contracts, v.contract_id, &v.tenant_id) {
         return Err(conflict(
             "verdict references a contract outside its organization",
@@ -160,16 +156,34 @@ fn check_verdict(
             "a verdict needs a known decision and states, and a scope exactly on accept",
         ));
     }
-    if verdicts.iter().any(|s| {
-        s.verdict.contract_id == v.contract_id
-            && s.verdict.contract_version == v.contract_version
-            && s.verdict.artifact_digest == v.artifact_digest
-            && s.verdict.environment_id == v.environment_id
-            && s.verdict.evaluator_version == v.evaluator_version
-    }) {
-        return Err(conflict("verdict identity exists"));
-    }
     Ok(())
+}
+
+/// Whether two verdicts judge the same contract, artifact and environment
+/// with the same evaluator: revisions of one another.
+fn same_key(a: &NewVerdict, b: &NewVerdict) -> bool {
+    a.contract_id == b.contract_id
+        && a.contract_version == b.contract_version
+        && a.artifact_digest == b.artifact_digest
+        && a.environment_id == b.environment_id
+        && a.evaluator_version == b.evaluator_version
+}
+
+/// The newest verdict for `v`'s key, as `(id, revision)`.
+fn newest_revision(verdicts: &[StoredVerdict], v: &NewVerdict) -> Option<(i64, i32)> {
+    verdicts
+        .iter()
+        .filter(|s| same_key(&s.verdict, v))
+        .max_by_key(|s| s.revision)
+        .map(|s| (s.id, s.revision))
+}
+
+/// Whether `v` is the verdict that counts for its key: none of `verdicts`
+/// is a later revision of it.
+fn counts(verdicts: &[StoredVerdict], v: &StoredVerdict) -> bool {
+    !verdicts
+        .iter()
+        .any(|s| same_key(&s.verdict, &v.verdict) && s.revision > v.revision)
 }
 
 #[async_trait]
@@ -349,7 +363,8 @@ impl Store for MemStore {
         let first_id = evidence.len() as i64 + 1;
         let ids: Vec<i64> = (first_id..).take(run.evidence.len()).collect();
         let verdict = run.verdict_citing(&ids)?;
-        check_verdict(&contracts, &verdicts, &verdict)?;
+        check_verdict(&contracts, &verdict)?;
+        let revision = next_revision(newest_revision(&verdicts, &verdict), run.redo.as_ref())?;
         check_attempt(&contracts, &attempts, &run.attempt)?;
         let now = chrono::Utc::now();
         let (had_attempts, had_artifacts) = (attempts.len(), artifacts.len());
@@ -385,10 +400,17 @@ impl Store for MemStore {
             })
             .collect();
         evidence.extend(stored.iter().cloned());
+        let (revises, redo_reason) = match run.redo {
+            Some(redo) => (Some(redo.revises), Some(redo.reason)),
+            None => (None, None),
+        };
         let verdict = StoredVerdict {
             id: verdicts.len() as i64 + 1,
             verdict,
             issued_at: now,
+            revision,
+            revises,
+            redo_reason,
         };
         verdicts.push(verdict.clone());
         Ok(StoredRun {
@@ -402,11 +424,15 @@ impl Store for MemStore {
         self.up()?;
         let contracts = self.contracts.lock().expect("lock");
         let mut all = self.verdicts.lock().expect("lock");
-        check_verdict(&contracts, &all, &v)?;
+        check_verdict(&contracts, &v)?;
+        let revision = next_revision(newest_revision(&all, &v), None)?;
         let s = StoredVerdict {
             id: all.len() as i64 + 1,
             verdict: v,
             issued_at: chrono::Utc::now(),
+            revision,
+            revises: None,
+            redo_reason: None,
         };
         all.push(s.clone());
         Ok(s)
@@ -432,12 +458,13 @@ impl Store for MemStore {
         let all = self.verdicts.lock().expect("lock");
         Ok(all
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 s.verdict.contract_id == contract_id
                     && s.verdict.artifact_digest == artifact_digest
                     && s.verdict.environment_id == environment_id
                     && s.verdict.evaluator_version == evaluator_version
             })
+            .max_by_key(|s| s.revision)
             .cloned())
     }
 
@@ -553,11 +580,13 @@ impl Store for MemStore {
             .map(|o| o.outcome.verdict_id)
             .collect();
         // One piece of work per (contract, files): its first accept, and the
-        // first of its accepts that came back.
+        // first of its accepts that came back, among the verdicts that
+        // count.
         type Work = (chrono::DateTime<chrono::Utc>, i64, Option<i64>);
         let mut work: HashMap<(i64, String), Work> = HashMap::new();
-        for v in self.verdicts.lock().expect("lock").iter() {
-            if v.verdict.tenant_id != tenant_id || !v.verdict.accepted() {
+        let verdicts = self.verdicts.lock().expect("lock");
+        for v in verdicts.iter() {
+            if v.verdict.tenant_id != tenant_id || !v.verdict.accepted() || !counts(&verdicts, v) {
                 continue;
             }
             let back = boomerangs.contains(&v.id).then_some(v.id);
@@ -642,6 +671,7 @@ impl Store for MemStore {
         found.extend(verdicts.iter().filter(|v| {
             v.verdict.accepted()
                 && v.issued_at <= at
+                && counts(&verdicts, v)
                 && work.contains(&(
                     v.verdict.tenant_id.clone(),
                     v.verdict.contract_id,

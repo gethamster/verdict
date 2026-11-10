@@ -4,11 +4,11 @@
 //! the precision Postgres keeps.
 
 use crate::{
-    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
-    OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept, VerdictObligationRow,
-    ACCEPT, VERDICT_EXISTS,
+    next_revision, ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt,
+    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts,
+    OutcomeLabel, OutcomeSource, Redo, Store, StoreError, StoredArtifact, StoredAttempt,
+    StoredContract, StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept,
+    VerdictObligationRow, ACCEPT,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -334,18 +334,26 @@ async fn register_artifact<'c>(
     Ok(())
 }
 
-/// Insert a verdict and its per-obligation rows, in the caller's transaction.
+/// Insert a verdict and its per-obligation rows, in the caller's transaction,
+/// as `revision`: the first, or the one `redo` asks for.
 async fn insert_verdict_rows(
     tx: &mut sqlx::SqliteConnection,
     v: NewVerdict,
+    revision: i32,
+    redo: Option<Redo>,
 ) -> Result<StoredVerdict, StoreError> {
+    let (revises, redo_reason) = match redo {
+        Some(redo) => (Some(redo.revises), Some(redo.reason)),
+        None => (None, None),
+    };
     let issued_at = now();
     let id: i64 = sqlx::query(
         "INSERT INTO verdicts
              (contract_id, contract_version, artifact_digest, environment_id,
               evaluator_version, decision, accepted_scope, limitations, next_action,
-              runner_id, tenant_id, principal_issuer, principal_subject, issued_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              runner_id, tenant_id, principal_issuer, principal_subject, issued_at,
+              revision, revises, redo_reason)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          RETURNING id",
     )
     .bind(v.contract_id)
@@ -362,6 +370,9 @@ async fn insert_verdict_rows(
     .bind(&v.principal_issuer)
     .bind(&v.principal_subject)
     .bind(stamp(&issued_at))
+    .bind(revision)
+    .bind(revises)
+    .bind(&redo_reason)
     .fetch_one(&mut *tx)
     .await
     .map_err(write_err)?
@@ -387,11 +398,44 @@ async fn insert_verdict_rows(
         id,
         verdict: v,
         issued_at,
+        revision,
+        revises,
+        redo_reason,
     })
 }
 
-/// Insert a run's records, in the caller's transaction.
-async fn insert_run(tx: &mut sqlx::SqliteConnection, run: NewRun) -> Result<StoredRun, StoreError> {
+/// The newest verdict for `v`'s contract, artifact, environment and
+/// evaluator, as `(id, revision)`, read in the caller's transaction.
+async fn newest_revision(
+    tx: &mut sqlx::SqliteConnection,
+    v: &NewVerdict,
+) -> Result<Option<(i64, i32)>, sqlx::Error> {
+    let newest = sqlx::query(
+        "SELECT id, revision FROM verdicts
+         WHERE contract_id=? AND contract_version=? AND artifact_digest=?
+           AND evaluator_version=? AND environment_id=?
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(v.contract_id)
+    .bind(v.contract_version)
+    .bind(&v.artifact_digest)
+    .bind(&v.evaluator_version)
+    .bind(&v.environment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    newest
+        .map(|r| Ok((r.try_get("id")?, r.try_get("revision")?)))
+        .transpose()
+}
+
+/// Insert a run's records, in the caller's transaction, its verdict as
+/// `revision`.
+async fn insert_run(
+    tx: &mut sqlx::SqliteConnection,
+    mut run: NewRun,
+    revision: i32,
+) -> Result<StoredRun, StoreError> {
+    let redo = run.redo.take();
     let attempt = insert_attempt_row(&mut *tx, &run.attempt).await?;
     register_artifact(&mut *tx, &run.artifact).await?;
     let mut evidence = Vec::with_capacity(run.evidence.len());
@@ -399,7 +443,7 @@ async fn insert_run(tx: &mut sqlx::SqliteConnection, run: NewRun) -> Result<Stor
         evidence.push(insert_evidence_row(&mut *tx, e).await?);
     }
     let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
-    let verdict = insert_verdict_rows(tx, run.verdict_citing(&ids)?).await?;
+    let verdict = insert_verdict_rows(tx, run.verdict_citing(&ids)?, revision, redo).await?;
     Ok(StoredRun {
         attempt,
         evidence,
@@ -409,7 +453,19 @@ async fn insert_run(tx: &mut sqlx::SqliteConnection, run: NewRun) -> Result<Stor
 
 const VERDICT_COLUMNS: &str = "v.id, v.contract_id, v.contract_version, v.artifact_digest, \
      v.environment_id, v.evaluator_version, v.decision, v.accepted_scope, v.limitations, \
-     v.next_action, v.runner_id, v.tenant_id, v.principal_issuer, v.principal_subject, v.issued_at";
+     v.next_action, v.runner_id, v.tenant_id, v.principal_issuer, v.principal_subject, v.issued_at, \
+     v.revision, v.revises, v.redo_reason";
+
+/// Whether verdict `v` is the one that counts: no later revision exists for
+/// its contract, artifact, environment and evaluator.
+const NEWEST_REVISION: &str = "NOT EXISTS (
+         SELECT 1 FROM verdicts later
+         WHERE later.contract_id = v.contract_id
+           AND later.contract_version = v.contract_version
+           AND later.artifact_digest = v.artifact_digest
+           AND later.evaluator_version = v.evaluator_version
+           AND later.environment_id = v.environment_id
+           AND later.revision > v.revision)";
 
 impl SqliteStore {
     /// Verdicts from header rows selected with `VERDICT_COLUMNS`, in the same
@@ -469,6 +525,9 @@ impl SqliteStore {
                         obligations: by_verdict.remove(&id).unwrap_or_default(),
                     },
                     issued_at: time(h, "issued_at")?,
+                    revision: h.try_get("revision").map_err(decode)?,
+                    revises: h.try_get("revises").map_err(decode)?,
+                    redo_reason: h.try_get("redo_reason").map_err(decode)?,
                 })
             })
             .collect()
@@ -684,25 +743,13 @@ impl Store for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(write_err)?;
-        let v = &run.verdict;
-        let exists = sqlx::query(
-            "SELECT 1 FROM verdicts
-             WHERE contract_id=? AND contract_version=? AND artifact_digest=?
-               AND evaluator_version=? AND environment_id=?",
-        )
-        .bind(v.contract_id)
-        .bind(v.contract_version)
-        .bind(&v.artifact_digest)
-        .bind(&v.evaluator_version)
-        .bind(&v.environment_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(write_err)
-        .map(|found| found.is_some());
-        let stored = match exists {
-            Ok(false) => insert_run(&mut tx, run).await,
-            Ok(true) => Err(StoreError::Conflict(VERDICT_EXISTS.into())),
-            Err(e) => Err(e),
+        let revision = newest_revision(&mut tx, &run.verdict)
+            .await
+            .map_err(write_err)
+            .and_then(|newest| next_revision(newest, run.redo.as_ref()));
+        let stored = match revision {
+            Ok(revision) => insert_run(&mut tx, run, revision).await,
+            Err(refused) => Err(refused),
         };
         // A refused run is taken back now, not when the connection is next
         // used, so it holds nothing another writer waits for.
@@ -720,7 +767,7 @@ impl Store for SqliteStore {
 
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let stored = insert_verdict_rows(&mut tx, v).await?;
+        let stored = insert_verdict_rows(&mut tx, v, 1, None).await?;
         tx.commit().await.map_err(write_err)?;
         Ok(stored)
     }
@@ -736,7 +783,8 @@ impl Store for SqliteStore {
             "SELECT {VERDICT_COLUMNS}
              FROM verdicts v JOIN eval_contracts c ON c.id = v.contract_id
              WHERE c.tenant_id=? AND c.project_id=? AND c.thread_id=? AND c.version=?
-               AND v.artifact_digest=? AND v.environment_id=? AND v.evaluator_version=?"
+               AND v.artifact_digest=? AND v.environment_id=? AND v.evaluator_version=?
+             ORDER BY v.revision DESC LIMIT 1"
         ))
         .bind(&key.tenant)
         .bind(&key.project)
@@ -875,19 +923,22 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError> {
         // One piece of work per (contract, files): its first accept, and the
-        // first of its accepts that came back. Stamps compare as text.
-        const WORK: &str = "WITH back AS (
+        // first of its accepts that came back, among the verdicts that
+        // count. Stamps compare as text.
+        let work = format!(
+            "WITH back AS (
                  SELECT DISTINCT verdict_id FROM outcomes
                  WHERE tenant_id = ?1 AND label = 'boomerang'),
              work AS (
                  SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
                         min(back.verdict_id) AS boomerang_id
                  FROM verdicts v LEFT JOIN back ON back.verdict_id = v.id
-                 WHERE v.tenant_id = ?1 AND v.decision = ?2
-                 GROUP BY v.contract_id, v.artifact_digest)";
+                 WHERE v.tenant_id = ?1 AND v.decision = ?2 AND {NEWEST_REVISION}
+                 GROUP BY v.contract_id, v.artifact_digest)"
+        );
         let before = stamp(&observed_before);
         let accepts = sqlx::query(&format!(
-            "{WORK} SELECT first_id, boomerang_id FROM work WHERE first_at <= ?3
+            "{work} SELECT first_id, boomerang_id FROM work WHERE first_at <= ?3
              ORDER BY first_at DESC, first_id DESC LIMIT ?4"
         ))
         .bind(tenant_id)
@@ -906,7 +957,7 @@ impl Store for SqliteStore {
         })
         .collect::<Result<_, StoreError>>()?;
         let rest = sqlx::query(&format!(
-            "{WORK} SELECT count(*) AS pending, count(boomerang_id) AS came_back
+            "{work} SELECT count(*) AS pending, count(boomerang_id) AS came_back
              FROM work WHERE first_at > ?3"
         ))
         .bind(tenant_id)
@@ -928,15 +979,15 @@ impl Store for SqliteStore {
         at: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<TraceAccept>, StoreError> {
-        // The newest per organization; an attempt on its contract's own
-        // thread is not on a trace thread.
-        sqlx::query(
+        // The newest per organization, among the verdicts that count; an
+        // attempt on its contract's own thread is not on a trace thread.
+        sqlx::query(&format!(
             "SELECT tenant_id, id FROM (
                  SELECT v.tenant_id, v.id, v.issued_at,
                         row_number() OVER (PARTITION BY v.tenant_id
                                            ORDER BY v.issued_at DESC, v.id DESC) AS n
                  FROM verdicts v
-                 WHERE v.decision = ?3 AND v.issued_at <= ?2
+                 WHERE v.decision = ?3 AND v.issued_at <= ?2 AND {NEWEST_REVISION}
                    AND (v.tenant_id, v.contract_id, v.artifact_digest) IN (
                        SELECT e.tenant_id, e.contract_id, e.artifact_digest
                        FROM attempts a
@@ -945,8 +996,8 @@ impl Store for SqliteStore {
                                        AND e.contract_id = a.contract_id
                        WHERE a.thread_id = ?1 AND a.thread_id <> c.thread_id)
              ) newest WHERE n = 1
-             ORDER BY issued_at DESC, id DESC LIMIT ?4",
-        )
+             ORDER BY issued_at DESC, id DESC LIMIT ?4"
+        ))
         .bind(thread)
         .bind(stamp(&at))
         .bind(ACCEPT)

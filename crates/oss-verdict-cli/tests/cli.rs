@@ -1691,7 +1691,9 @@ const TOKEN_READ: &str = "ovt_cli-test-token-read-00000000000000000000001";
 const TOKEN_GATE: &str = "ovt_cli-test-token-gate-00000000000000000000001";
 const TOKEN_ELSEWHERE: &str = "ovt_cli-test-token-elsewhere-00000000000000001";
 const TOKEN_FREEZE_ONLY: &str = "ovt_cli-test-token-freeze-only-000000000000001";
-const TOKENS: [&str; 6] = [
+const TOKEN_OPERATOR: &str = "ovt_cli-test-token-operator-000000000000000001";
+const TOKENS: [&str; 7] = [
+    TOKEN_OPERATOR,
     TOKEN_FREEZE_ONLY,
     TOKEN_ALL,
     TOKEN_NO_VERDICT,
@@ -1701,9 +1703,9 @@ const TOKENS: [&str; 6] = [
 ];
 
 /// The service over an in-memory store, behind credentials for `local`: one
-/// that may do everything, one that may not issue verdicts, one that may only
-/// read, and one that writes only for the environment `ci-gate`; and one for
-/// another organization.
+/// that may do everything but redo a verdict, one that may do that too, one
+/// that may not issue verdicts, one that may only read, and one that writes
+/// only for the environment `ci-gate`; and one for another organization.
 fn with_credentials() -> axum::Router {
     use sha2::Digest;
     let all = [
@@ -1724,8 +1726,10 @@ fn with_credentials() -> axum::Router {
     };
     let mut gate = grant("gate", TOKEN_GATE, "local", &all);
     gate["environments"] = serde_json::json!(["ci-gate"]);
+    let with_redo: Vec<&str> = all.iter().copied().chain(["verdict:redo"]).collect();
     let creds = serde_json::json!([
         grant("cli-test", TOKEN_ALL, "local", &all),
+        grant("operator", TOKEN_OPERATOR, "local", &with_redo),
         grant("no-verdict", TOKEN_NO_VERDICT, "local", &all[..5]),
         grant("reader", TOKEN_READ, "local", &["read"]),
         grant("freezer", TOKEN_FREEZE_ONLY, "local", &["contract:freeze"]),
@@ -1764,6 +1768,141 @@ fn refused(r: &Ran, says: &[&str], what: &str) {
             r.stderr
         );
     }
+}
+
+/// `run --redo REASON` judges files that have a verdict again and records a
+/// new revision, which then counts. It needs a reason, a verdict to redo and,
+/// on a service with credentials, `verdict:redo`; each is checked before any
+/// check runs.
+#[tokio::test]
+async fn a_verdict_is_redone_with_a_reason_by_a_caller_allowed_to() {
+    let url = serve(with_credentials()).await;
+    let at = ["--server", url.as_str(), "--env", "e1"];
+    // The check passes only while a flag file exists, and counts its runs;
+    // both files are outside the judged ones.
+    let outside = tempfile::tempdir().unwrap();
+    let (flag, count) = (outside.path().join("ok"), outside.path().join("runs"));
+    std::fs::write(&count, "").unwrap();
+    let check = format!("echo x >> {}; test -e {}", sh_path(&count), sh_path(&flag));
+    let dir = project_dir("redo", &check);
+    let d = Some(&*dir);
+    let ran_checks = || std::fs::read_to_string(&count).unwrap().lines().count();
+    let run = [&["run", "--quiet", "--format", "json"][..], &at].concat();
+    let show = [&["show"][..], &at].concat();
+    let json = |r: &Ran| -> serde_json::Value { serde_json::from_str(&r.stdout).unwrap() };
+
+    let r = with_token(&[&["freeze"][..], &at[..2]].concat(), d, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let first = with_token(&run, d, Some(TOKEN_ALL)).await;
+    assert_eq!(first.code, 1, "{}", first.stderr);
+    let first = json(&first);
+    assert_eq!(first["revision"], 1, "{first}");
+    assert_eq!(first["revises"], serde_json::Value::Null, "{first}");
+    assert_eq!(ran_checks(), 1);
+
+    // No reason, no permission, or no verdict to redo: exit 3 in one line,
+    // and no check runs.
+    std::fs::write(&flag, "").unwrap();
+    for reason in ["", "  "] {
+        let r = with_token(
+            &[&run[..], &["--redo", reason]].concat(),
+            d,
+            Some(TOKEN_OPERATOR),
+        )
+        .await;
+        refused(
+            &r,
+            &["--redo takes the reason", "nothing was recorded"],
+            "an empty reason",
+        );
+    }
+    let r = with_token(
+        &[&run[..], &["--redo", "retry"]].concat(),
+        d,
+        Some(TOKEN_ALL),
+    )
+    .await;
+    refused(
+        &r,
+        &[
+            "cannot redo a verdict",
+            "caller `cli-test`",
+            "does not allow `verdict:redo`",
+            "Nothing was recorded.",
+        ],
+        "a redo without verdict:redo",
+    );
+    let elsewhere = [
+        "run",
+        "--quiet",
+        "--server",
+        url.as_str(),
+        "--env",
+        "e2",
+        "--redo",
+        "retry",
+    ];
+    let r = with_token(&elsewhere, d, Some(TOKEN_OPERATOR)).await;
+    refused(
+        &r,
+        &["nothing to redo", "no verdict in e2", "without --redo"],
+        "a redo where there is no verdict",
+    );
+    assert_eq!(ran_checks(), 1, "a refused redo ran the check");
+    let r = with_token(&show, d, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 1, "the first verdict still counts: {}", r.stderr);
+
+    // The redo runs the check again and records revision 2, which says
+    // which verdict it replaced and why.
+    let r = with_token(
+        &[&run[..], &["--redo", "the flag file was missing"]].concat(),
+        d,
+        Some(TOKEN_OPERATOR),
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(ran_checks(), 2);
+    let second = json(&r);
+    assert_eq!(second["revision"], 2, "{second}");
+    assert_eq!(second["revises"], first["id"], "{second}");
+    assert_eq!(
+        second["redo_reason"], "the flag file was missing",
+        "{second}"
+    );
+    assert_ne!(second["id"], first["id"]);
+
+    // From then on it is the verdict: a plain run reruns nothing and
+    // accepts, `show` prints the revision, and it is the operator's.
+    let r = with_token(&run, d, Some(TOKEN_ALL)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(json(&r), second);
+    assert_eq!(ran_checks(), 2, "a plain run ran the check again");
+    let r = with_token(&show, d, Some(TOKEN_READ)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let row = format!(
+        "| Revision | 2, redoing #{}: the flag file was missing |",
+        first["id"]
+    );
+    assert!(r.stdout.contains(&row), "{}", r.stdout);
+    let by = |caller: &'static str| [&show[..], &["--issued-by", caller]].concat();
+    let r = with_token(&by("operator"), d, Some(TOKEN_READ)).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = with_token(&by("cli-test"), d, Some(TOKEN_READ)).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+
+    // The newest counts whatever it says: redone again without the flag,
+    // the files are rejected.
+    std::fs::remove_file(&flag).unwrap();
+    let r = with_token(
+        &[&run[..], &["--redo", "check again"]].concat(),
+        d,
+        Some(TOKEN_OPERATOR),
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json(&r)["revision"], 3);
+    let r = with_token(&show, d, Some(TOKEN_READ)).await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
 }
 
 #[tokio::test]

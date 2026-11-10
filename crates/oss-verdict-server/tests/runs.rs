@@ -3,8 +3,10 @@
 //! request carries. It needs `attempt:write`, `evidence:write` and
 //! `verdict:issue` together, records the credential's caller on all three
 //! records, and leaves the separate write routes as they were. Also
-//! `GET /v1/evidence/latest` and what `/health` says the service can do. The
-//! same scenario runs on the in-memory store, SQLite and Postgres.
+//! `GET /v1/evidence/latest` and what `/health` says the service can do. A
+//! run with `redo` replaces the verdict there with a new revision, and needs
+//! `verdict:redo` as well. The same scenarios run on the in-memory store,
+//! SQLite and Postgres.
 
 use axum::body::Body;
 use axum::http::Request;
@@ -20,6 +22,11 @@ use tower::ServiceExt;
 const CI: &str = "ovt_ci-token-0000000000000000000000000000000001";
 /// Can do everything in the organization, but writes only for `gate-env`.
 const GATE: &str = "ovt_gate-token-00000000000000000000000000000001";
+
+/// Can do everything in the organization, and redo verdicts.
+const OPERATOR: &str = "ovt_operator-token-0000000000000000000000001";
+/// Like `OPERATOR`, but writes only for `gate-env`.
+const GATE_OPERATOR: &str = "ovt_gate-operator-token-00000000000000000001";
 
 /// What recording a run needs.
 const RUN_OPS: [&str; 3] = ["attempt:write", "evidence:write", "verdict:issue"];
@@ -44,7 +51,15 @@ fn credentials(org: &str) -> Credentials {
     };
     let mut gate = grant("gate", GATE, &all);
     gate["environments"] = json!(["gate-env"]);
-    let mut list = vec![grant("ci", CI, &all), gate];
+    let redo: Vec<&str> = all.iter().copied().chain(["verdict:redo"]).collect();
+    let mut gate_operator = grant("gate-operator", GATE_OPERATOR, &redo);
+    gate_operator["environments"] = json!(["gate-env"]);
+    let mut list = vec![
+        grant("ci", CI, &all),
+        gate,
+        grant("operator", OPERATOR, &redo),
+        gate_operator,
+    ];
     for op in RUN_OPS {
         let rest: Vec<&str> = all.iter().copied().filter(|o| *o != op).collect();
         list.push(grant(&format!("without-{op}"), &without(op), &rest));
@@ -408,6 +423,192 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
     assert_eq!(latest, [(g1, "ca"), (g2, "cb")], "{}", r.raw);
 }
 
+/// `run`, redoing verdict `revises` for `reason`.
+fn redo(mut run: Value, revises: impl Into<Value>, reason: &str) -> Value {
+    run["redo"] = json!({"revises": revises.into(), "reason": reason});
+    run
+}
+
+/// Redoing a verdict: a run with `redo` is stored as the next revision of
+/// the verdict it names, which must be the newest, and needs `verdict:redo`.
+async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
+    let api = Api(oss_verdict_server::app_with_credentials(
+        store,
+        None,
+        None,
+        credentials(org),
+    ));
+    let (ci, operator) = (Some(CI), Some(OPERATOR));
+    let verdict_in = |env: &str| format!("/v1/verdicts/{org}/p/x/1/sha256:art/{env}");
+    let attempt = |id: &str| format!("/v1/attempts/{org}/{id}");
+    let r = api.post("/v1/contracts", ci, &contract(org)).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let cid = r.body["contract"]["id"].as_i64().unwrap();
+    let revision = |v: &Value| {
+        (
+            v["revision"].clone(),
+            v["revises"].clone(),
+            v["redo_reason"].clone(),
+        )
+    };
+
+    // The first verdict is revision 1, and says so.
+    let r = api.post("/v1/runs", ci, &run(org, "at-1", "env")).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let first = r.body["verdict"].clone();
+    assert_eq!(
+        revision(&first),
+        (json!(1), Value::Null, Value::Null),
+        "{first}"
+    );
+    assert_eq!(first["decision"], "accept");
+    let v1 = first["id"].as_i64().unwrap();
+
+    // Redoing is its own permission: without it nothing is stored, and the
+    // refusal names it. `"redo": null` is no redo.
+    let r = api
+        .post("/v1/runs", ci, &redo(run(org, "at-ci", "env"), v1, "retry"))
+        .await;
+    refused(&r, 403, "forbidden", "a redo without verdict:redo");
+    assert!(r.raw.contains("`verdict:redo`"), "{}", r.raw);
+    assert_eq!(api.get(&attempt("at-ci"), ci).await.status, 404);
+    let mut plain = run(org, "at-null", "env-null");
+    plain["redo"] = Value::Null;
+    let r = api.post("/v1/runs", ci, &plain).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.body["verdict"]["revision"], 1, "{}", r.raw);
+    // The environments a credential is bound to hold for a redo too.
+    let r = api
+        .post(
+            "/v1/runs",
+            Some(GATE_OPERATOR),
+            &redo(run(org, "at-bound", "env"), v1, "retry"),
+        )
+        .await;
+    refused(&r, 403, "forbidden", "a redo for another environment");
+    assert!(r.raw.contains("`gate-env`"), "{}", r.raw);
+
+    // A redo says which verdict and why.
+    for (revises, reason, what) in [
+        (json!(v1), "", "an empty reason"),
+        (json!(v1), " \t", "a blank reason"),
+        (json!(0), "why", "no verdict id"),
+        (json!(-1), "why", "a negative verdict id"),
+        (json!("1"), "why", "a verdict id that is not a number"),
+    ] {
+        let r = api
+            .post(
+                "/v1/runs",
+                operator,
+                &redo(run(org, "at-bad", "env"), revises, reason),
+            )
+            .await;
+        refused(&r, 400, "bad_request", what);
+    }
+    let mut bad = run(org, "at-bad", "env");
+    bad["redo"] = json!({"revises": v1});
+    let r = api.post("/v1/runs", operator, &bad).await;
+    refused(&r, 400, "bad_request", "a redo without a reason");
+    assert_eq!(api.get(&attempt("at-bad"), ci).await.status, 404);
+
+    // The redo is stored whole as revision 2, by the caller that made it,
+    // and is the verdict that counts from then on, though it rejects.
+    let mut failing = run(org, "at-2", "env");
+    failing["evidence"][0] = piece("a", "ca", "fail");
+    let r = api
+        .post(
+            "/v1/runs",
+            operator,
+            &redo(failing, v1, "the first pass was a fluke"),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let second = r.body["verdict"].clone();
+    assert_eq!(
+        revision(&second),
+        (json!(2), json!(v1), json!("the first pass was a fluke")),
+        "{second}"
+    );
+    assert_eq!(second["decision"], "reject");
+    assert_eq!(principal(&second), ("oss-verdict", "operator"));
+    assert_eq!(
+        cited(&second),
+        format!(
+            "a:[{}];b:[{}]",
+            r.body["evidence"][0]["id"], r.body["evidence"][1]["id"]
+        ),
+        "the redo weighs its own evidence only"
+    );
+    let v2 = second["id"].as_i64().unwrap();
+    assert_ne!(v1, v2);
+    let r = api.get(&verdict_in("env"), ci).await;
+    assert_eq!((r.status, &r.body), (200, &second), "{}", r.raw);
+    assert_eq!(api.get(&attempt("at-2"), ci).await.status, 200);
+
+    // A redo of the verdict that was replaced, of another environment's
+    // verdict, or where there is none: a 409, and nothing stored. So is a
+    // run, or a verdict, without a redo for those files.
+    let v_null = api.get(&verdict_in("env-null"), ci).await.body["id"].clone();
+    for (body, what) in [
+        (
+            redo(run(org, "at-stale", "env"), v1, "again"),
+            "a stale redo",
+        ),
+        (
+            redo(run(org, "at-stale", "env"), v_null, "again"),
+            "a redo naming another environment's verdict",
+        ),
+        (
+            redo(run(org, "at-stale", "env-none"), v2, "again"),
+            "a redo where there is no verdict",
+        ),
+        (run(org, "at-stale", "env"), "a plain run of redone files"),
+    ] {
+        let r = api.post("/v1/runs", operator, &body).await;
+        refused(&r, 409, "conflict", what);
+    }
+    assert_eq!(api.get(&attempt("at-stale"), ci).await.status, 404);
+    let again = json!({
+        "tenant": org, "project": "p", "thread": "x", "version": 1,
+        "artifact_digest": "sha256:art", "environment_id": "env", "runner_id": "r",
+        "principal_issuer": "i", "principal_subject": "s"
+    });
+    let r = api.post("/v1/verdicts", ci, &again).await;
+    refused(&r, 409, "conflict", "a plain verdict for redone files");
+    let r = api.get(&verdict_in("env"), ci).await;
+    assert_eq!((r.status, &r.body), (200, &second), "{}", r.raw);
+    assert_eq!(api.get(&verdict_in("env-none"), ci).await.status, 404);
+    let r = api
+        .get(&format!("/v1/evidence?tenant={org}&contract={cid}"), ci)
+        .await;
+    assert_eq!(
+        r.body.as_array().unwrap().len(),
+        6,
+        "three runs' evidence, and no refused run's: {}",
+        r.raw
+    );
+
+    // The next redo names revision 2, and accepts again.
+    let r = api
+        .post(
+            "/v1/runs",
+            operator,
+            &redo(run(org, "at-3", "env"), v2, "fixed"),
+        )
+        .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let third = &r.body["verdict"];
+    assert_eq!(
+        revision(third),
+        (json!(3), json!(v2), json!("fixed")),
+        "{third}"
+    );
+    assert_eq!(
+        api.get(&verdict_in("env"), ci).await.body["decision"],
+        "accept"
+    );
+}
+
 fn unique(name: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -436,6 +637,27 @@ async fn postgres_records_a_run_whole() {
     let store = StoreUrl::parse(&url).unwrap().open(true).await.unwrap();
     // An organization of its own, so runs can share a database.
     scenario(store, &unique("acme")).await;
+}
+
+#[tokio::test]
+async fn memory_redoes_a_verdict() {
+    redo_scenario(Arc::new(MemStore::new()), "acme").await;
+}
+
+#[tokio::test]
+async fn sqlite_redoes_a_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("verdicts.db").display());
+    let store = StoreUrl::parse(&url).unwrap().open(true).await.unwrap();
+    redo_scenario(store, "acme").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn postgres_redoes_a_verdict() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let store = StoreUrl::parse(&url).unwrap().open(true).await.unwrap();
+    redo_scenario(store, &unique("acme-redo")).await;
 }
 
 /// Without credentials the principal is recorded as given, once, for all

@@ -5,7 +5,8 @@
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::{
     ContractKey, EvidenceFilter, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome,
-    NewVerdict, OutcomeLabel, OutcomeSource, PgStore, Store, StoreError, VerdictObligationRow,
+    NewRun, NewVerdict, OutcomeLabel, OutcomeSource, PgStore, Redo, Store, StoreError,
+    VerdictObligationRow,
 };
 
 fn contract() -> NewContract {
@@ -282,7 +283,9 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     }
     let rows = |pool: sqlx::PgPool| async move {
         sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT to_jsonb(v) - 'environment_id' FROM oss_verdict.verdicts v ORDER BY id",
+            // Less the columns later migrations added.
+            "SELECT to_jsonb(v) - 'environment_id' - 'revision' - 'revises' - 'redo_reason'
+             FROM oss_verdict.verdicts v ORDER BY id",
         )
         .fetch_all(&pool)
         .await
@@ -292,7 +295,7 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     assert_eq!(before.len(), 2);
 
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(s.migration_version().await.unwrap(), Some(11));
+    assert_eq!(s.migration_version().await.unwrap(), Some(12));
     assert_eq!(
         rows(pool.clone()).await,
         before,
@@ -347,4 +350,202 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!(got.id, v.id);
+}
+
+/// Verdicts issued before they had revisions (schema 11) survive the
+/// migration unchanged, read as revision 1, and can be redone; verdicts and
+/// their rows stay insert-only.
+#[sqlx::test(migrations = false)]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
+    // Apply the migrations below `next` only, from a copy of their files.
+    let migrate_below = |next: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+            for entry in std::fs::read_dir(&src).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if name.as_str() < next {
+                    std::fs::copy(&path, dir.path().join(&name)).unwrap();
+                }
+            }
+            sqlx::migrate::Migrator::new(dir.path())
+                .await
+                .unwrap()
+                .run(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    // A verdict from before environments were recorded (schema 9), which has
+    // none.
+    migrate_below("0010").await;
+    let s = PgStore::from_pool(pool.clone());
+    let c = s.insert_contract(contract()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO oss_verdict.verdicts
+             (contract_id, contract_version, artifact_digest, evaluator_version, decision,
+              runner_id, tenant_id, principal_issuer, principal_subject)
+         VALUES ($1, 1, 'sha256:unnamed', 'oss-verdict-evaluator-1', 'reject', 'r', 'org_1',
+                 'iss', 'sub')",
+    )
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // And one as schema 11 stored it, with a row and an outcome.
+    migrate_below("0012").await;
+    let old: i64 = sqlx::query_scalar(
+        "INSERT INTO oss_verdict.verdicts
+             (contract_id, contract_version, artifact_digest, evaluator_version, decision,
+              accepted_scope, runner_id, tenant_id, principal_issuer, principal_subject,
+              environment_id)
+         VALUES ($1, 1, 'sha256:deadbeef', 'oss-verdict-evaluator-1', 'accept', '{}', 'r',
+                 'org_1', 'iss', 'sub', 'env_4')
+         RETURNING id",
+    )
+    .bind(c.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oss_verdict.verdict_obligations (verdict_id, tenant_id, obligation_id, state)
+         VALUES ($1, 'org_1', 'o1', 'supported')",
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oss_verdict.outcomes
+             (tenant_id, verdict_id, label, source, principal_issuer, principal_subject)
+         VALUES ('org_1', $1, 'boomerang', 'manual', 'i', 's')",
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT to_jsonb(v) - 'revision' - 'revises' - 'redo_reason'
+             FROM oss_verdict.verdicts v ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = rows(pool.clone()).await;
+    assert_eq!(before.len(), 2);
+
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    assert_eq!(
+        rows(pool.clone()).await,
+        before,
+        "existing verdicts changed"
+    );
+    let first: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oss_verdict.verdicts
+         WHERE revision = 1 AND revises IS NULL AND redo_reason IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first, 2, "every existing verdict is revision 1");
+
+    let newest = || async {
+        s.get_verdict(
+            &contract().key,
+            "sha256:deadbeef",
+            "env_4",
+            "oss-verdict-evaluator-1",
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let read = newest().await;
+    assert_eq!((read.id, read.revision, read.revises), (old, 1, None));
+    assert_eq!(read.verdict.obligations.len(), 1);
+    assert_eq!(s.outcomes_for_verdict("org_1", old).await.unwrap().len(), 1);
+
+    // The old verdict can be redone; a plain run of its files cannot be
+    // recorded.
+    let run = |attempt_id: &str, redo: Option<Redo>| NewRun {
+        attempt: NewAttempt {
+            id: attempt_id.into(),
+            ..attempt(c.id)
+        },
+        artifact: artifact(),
+        evidence: vec![NewEvidence {
+            attempt_id: attempt_id.into(),
+            ..evidence(c.id)
+        }],
+        verdict: NewVerdict {
+            decision: "reject".into(),
+            accepted_scope: None,
+            ..verdict(c.id, "env_4", vec![])
+        },
+        weighed: vec![vec![0]],
+        redo,
+    };
+    assert!(s
+        .record_run(run("plain", None))
+        .await
+        .is_err_and(|e| matches!(e, StoreError::Conflict(_))));
+    let redone = s
+        .record_run(run(
+            "redo",
+            Some(Redo {
+                revises: old,
+                reason: "the database was down".into(),
+            }),
+        ))
+        .await
+        .unwrap()
+        .verdict;
+    assert_eq!(
+        (redone.revision, redone.revises, redone.redo_reason.clone()),
+        (2, Some(old), Some("the database was down".into()))
+    );
+    assert_eq!(newest().await, redone);
+
+    // A revision is shaped by the table too: only a later one revises, with
+    // a reason, a verdict of its own organization.
+    for (revision, revises, reason) in [
+        (2, "NULL", "NULL"),
+        (3, "NULL", "'why'"),
+        (3, "999999", "'why'"),
+        (1, &*old.to_string(), "'why'"),
+        (0, "NULL", "NULL"),
+    ] {
+        let raw = sqlx::query(&format!(
+            "INSERT INTO oss_verdict.verdicts
+                 (contract_id, contract_version, artifact_digest, evaluator_version, decision,
+                  runner_id, tenant_id, principal_issuer, principal_subject, environment_id,
+                  revision, revises, redo_reason)
+             VALUES ($1, 1, 'sha256:deadbeef', 'oss-verdict-evaluator-1', 'reject', 'r',
+                     'org_1', 'iss', 'sub', 'env_4', {revision}, {revises}, {reason})"
+        ))
+        .bind(c.id)
+        .execute(&pool)
+        .await;
+        assert!(
+            raw.is_err(),
+            "revision {revision} revising {revises} for {reason} was stored"
+        );
+    }
+    for statement in [
+        "UPDATE oss_verdict.verdicts SET runner_id = 'x'",
+        "DELETE FROM oss_verdict.verdicts",
+        "UPDATE oss_verdict.verdict_obligations SET reason = 'x'",
+        "DELETE FROM oss_verdict.verdict_obligations",
+    ] {
+        assert!(
+            sqlx::query(statement).execute(&pool).await.is_err(),
+            "{statement} was allowed"
+        );
+    }
 }
