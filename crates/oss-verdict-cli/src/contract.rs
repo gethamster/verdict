@@ -13,6 +13,7 @@ use oss_verdict_schema::obligation::{
 use oss_verdict_server::contracts::FreezeRequest;
 use oss_verdict_store::StoredContract;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,10 @@ pub struct ContractFile {
     /// Who wrote the obligations: a person or a model id.
     pub author: String,
     pub decision_refs: Vec<String>,
+    /// The author's promise that the checks share no files, ports or other
+    /// state, so `run` may run them at once. Without it they run one at a
+    /// time on every machine.
+    pub parallel: bool,
     pub checks: Vec<Check>,
     pub obligations: Vec<ObligationSpec>,
 }
@@ -45,6 +50,8 @@ struct Raw {
     author: String,
     #[serde(default)]
     decision_refs: Vec<String>,
+    #[serde(default)]
+    parallel: bool,
     #[serde(rename = "check", default)]
     checks: Vec<Check>,
     #[serde(rename = "obligation", default)]
@@ -52,7 +59,8 @@ struct Raw {
 }
 
 /// A command whose result is evidence. It runs with `sh -c` in the project
-/// directory. Serialized exactly as it is frozen with the contract.
+/// directory. Serialized as it is frozen with the contract (see
+/// [`Project::input`] for what `parallel = true` adds).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
@@ -145,6 +153,7 @@ impl ContractFile {
             version: r.version,
             author: r.author,
             decision_refs: r.decision_refs,
+            parallel: r.parallel,
             checks: r.checks,
             obligations: r.obligations,
         };
@@ -261,15 +270,25 @@ impl Project {
         })
     }
 
-    /// The contract as the schema digests it.
+    /// The contract as the schema digests it. The service keeps the checks
+    /// as it is given them, so `parallel = true` is frozen there: as
+    /// `"parallel": true` on every check (a contract has at least one).
+    /// Without it nothing is added, so the contract freezes as it did before
+    /// `parallel` existed.
     pub fn input(&self) -> ContractInput {
         let c = &self.contract;
+        let mut checks = serde_json::to_value(&c.checks).expect("checks serialize");
+        if c.parallel {
+            for check in checks.as_array_mut().into_iter().flatten() {
+                check[PARALLEL] = true.into();
+            }
+        }
         ContractInput {
             tenant: self.tenant.clone(),
             project: c.project.clone(),
             thread: c.thread.clone(),
             version: c.version,
-            checks: serde_json::to_value(&c.checks).expect("checks serialize"),
+            checks,
             obligations: c.obligations(),
             decision_refs: c.decision_refs.clone(),
             content_hashes: BTreeMap::new(),
@@ -313,9 +332,28 @@ impl Project {
     }
 }
 
-/// The checks a stored contract froze.
-pub fn frozen_checks(stored: &StoredContract) -> Result<Vec<Check>> {
-    crate::api::parse(&stored.contract.checks, "reading the frozen checks")
+/// The key a frozen check carries when its contract says `parallel = true`.
+const PARALLEL: &str = "parallel";
+
+/// The checks a stored contract froze, and whether it froze them with
+/// `parallel = true`: every one of them says so.
+pub fn frozen_checks(stored: &StoredContract) -> Result<(Vec<Check>, bool)> {
+    let what = "reading the frozen checks";
+    let mut checks = stored.contract.checks.clone();
+    let mut parallel = true;
+    for check in checks.as_array_mut().into_iter().flatten() {
+        match check.as_object_mut().and_then(|c| c.remove(PARALLEL)) {
+            None => parallel = false,
+            Some(Value::Bool(p)) => parallel &= p,
+            Some(other) => {
+                return Err(Error::Protocol {
+                    what,
+                    detail: format!("a check's `{PARALLEL}` is {other}, not true or false"),
+                })
+            }
+        }
+    }
+    Ok((crate::api::parse(&checks, what)?, parallel))
 }
 
 #[cfg(test)]
@@ -424,5 +462,87 @@ mod tests {
                 "tenant {tenant:?}"
             );
         }
+    }
+
+    #[test]
+    fn parallel_is_frozen_only_when_true() {
+        let text = |top: &str| {
+            format!(
+                "project = \"flag\"\nthread = \"main\"\nversion = 1\n{top}\n[[check]]\nid = \"a\"\n\
+                 run = \"true\"\n\n[[obligation]]\nid = \"a\"\nclaim = \"a passes\"\n\
+                 falsifier = \"a fails\"\ncheck = \"a\"\nkind = \"outcome\"\n\
+                 origin = \"maintainer_request\"\n"
+            )
+        };
+        let load = |text: &str| Project::from_text(Path::new("."), text, "t", "local");
+        let project = |top: &str| load(&text(top));
+        let stored = |p: &Project| StoredContract {
+            id: 1,
+            contract: oss_verdict_store::NewContract {
+                key: oss_verdict_store::ContractKey {
+                    tenant: p.tenant.clone(),
+                    project: p.contract.project.clone(),
+                    thread: p.contract.thread.clone(),
+                    version: p.contract.version,
+                },
+                digest: p.digest().unwrap(),
+                author_model: p.contract.author.clone(),
+                checks: p.input().checks,
+                decision_refs: Vec::new(),
+                content_hashes: serde_json::json!({}),
+            },
+            obligations: serde_json::json!([]),
+            frozen_at: Default::default(),
+        };
+
+        // Without it, or with `parallel = false`, the contract freezes as it
+        // did before `parallel` existed: this is the digest of that time.
+        let before = "sha256:b33dd7cfef8c8d870ac0e86a38556531aa47680fde0139cd07bc65a86b90e6f7";
+        for top in ["", "parallel = false\n"] {
+            let p = project(top).unwrap();
+            assert!(!p.contract.parallel);
+            assert_eq!(p.digest().unwrap(), before, "{top:?}");
+            assert_eq!(
+                p.input().checks,
+                serde_json::json!([{"id": "a", "run": "true", "timeout_secs": 600}])
+            );
+            let (checks, parallel) = frozen_checks(&stored(&p)).unwrap();
+            assert_eq!((checks, parallel), (p.contract.checks.clone(), false));
+        }
+
+        // With it, every frozen check says so, which changes the digest, and
+        // the frozen record alone says the checks may run at once.
+        let p = project("parallel = true\n").unwrap();
+        assert!(p.contract.parallel);
+        assert_ne!(p.digest().unwrap(), before);
+        assert_eq!(
+            p.input().checks,
+            serde_json::json!([
+                {"id": "a", "run": "true", "timeout_secs": 600, "parallel": true}
+            ])
+        );
+        let frozen = stored(&p);
+        assert!(!project("").unwrap().matches(&frozen).unwrap());
+        let (checks, parallel) = frozen_checks(&frozen).unwrap();
+        assert_eq!((checks, parallel), (p.contract.checks.clone(), true));
+
+        // A record where not every check says so runs one at a time, and one
+        // that says something else is not read.
+        let mut mixed = frozen.clone();
+        mixed.contract.checks = serde_json::json!([
+            {"id": "a", "run": "true", "timeout_secs": 600, "parallel": true},
+            {"id": "b", "run": "true", "timeout_secs": 600},
+        ]);
+        assert!(!frozen_checks(&mixed).unwrap().1);
+        mixed.contract.checks[1]["parallel"] = "yes".into();
+        assert!(frozen_checks(&mixed).is_err());
+
+        // Only a boolean, and only at the top of the file.
+        for top in ["parallel = \"yes\"\n", "parallel = 1\n"] {
+            let e = project(top).unwrap_err().to_string();
+            assert!(e.contains("parallel"), "{top:?}: {e}");
+        }
+        let on_a_check = text("").replace("run = \"true\"", "run = \"true\"\nparallel = true");
+        assert!(load(&on_a_check).is_err());
     }
 }

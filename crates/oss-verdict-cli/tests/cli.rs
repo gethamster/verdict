@@ -1353,7 +1353,7 @@ async fn fail_fast_follows_the_flag_else_the_variable() {
     let dir = temp("fail-fast");
     std::fs::write(
         dir.join(FILE),
-        checks_text(&[("slow", "sleep 1"), ("bad", "exit 1")]),
+        parallel_text(&[("slow", "sleep 1"), ("bad", "exit 1")]),
     )
     .unwrap();
     for (args, env, on) in [
@@ -1436,12 +1436,9 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
     // says what would run more at once; with two nothing waits, and nothing
     // after the checks mentions CPUs. -q shows none of it, and files that
     // already have a verdict run nothing and show no progress.
+    let checks = [("first", "sleep 0.3"), ("second", "true")];
     let dir = temp("progress");
-    std::fs::write(
-        dir.join(FILE),
-        checks_text(&[("first", "sleep 0.3"), ("second", "true")]),
-    )
-    .unwrap();
+    std::fs::write(dir.join(FILE), parallel_text(&checks)).unwrap();
     let records = temp("progress-store");
     let store = format!("sqlite://{}", records.join("v.db").display());
     let run = |args: &[&str]| {
@@ -1497,6 +1494,65 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
     );
 
     let quiet = run(&["--store", "memory", "--jobs", "1", "-q"]).await;
+    assert_eq!(quiet.code, 0, "{}", quiet.stderr);
+    assert!(quiet.stderr.is_empty(), "{}", quiet.stderr);
+
+    // A contract without `parallel = true` runs one at a time whatever
+    // --jobs or $OSS_VERDICT_JOBS say. The line after the header and the
+    // summary say how the contract opts in, and nothing suggests --jobs or a
+    // bigger machine.
+    let serial = temp("progress-serial");
+    std::fs::write(serial.join(FILE), checks_text(&checks)).unwrap();
+    for (args, env, asked) in [
+        (&[][..], None, ""),
+        (&["--jobs", "2"], None, ", not the 2 asked for"),
+        (&[], Some("3"), ", not the 3 asked for"),
+    ] {
+        let mut c = bin();
+        c.args(["run", "--store", "memory"])
+            .args(args)
+            .arg(&*serial);
+        if let Some(jobs) = env {
+            c.env("OSS_VERDICT_JOBS", jobs);
+        }
+        let r = ran(c).await;
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        let lines: Vec<&str> = r.stderr.lines().collect();
+        assert!(
+            lines[0].starts_with("oss-verdict: 2 checks, 1 at a time ("),
+            "{}",
+            r.stderr
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "oss-verdict: the contract does not say `parallel = true`, so its checks run \
+                 one at a time{asked}"
+            )
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("] second started (waited ")),
+            "{}",
+            r.stderr
+        );
+        assert!(
+            lines.last().unwrap().contains(
+                "in all for a free slot; `parallel = true` in the contract would run more of \
+                 them at once"
+            ),
+            "{}",
+            r.stderr
+        );
+        for word in ["--jobs", "more CPUs", "more memory"] {
+            assert!(!r.stderr.contains(word), "{word}: {}", r.stderr);
+        }
+    }
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--jobs", "2", "-q"])
+        .arg(&*serial);
+    let quiet = ran(c).await;
     assert_eq!(quiet.code, 0, "{}", quiet.stderr);
     assert!(quiet.stderr.is_empty(), "{}", quiet.stderr);
 
@@ -2169,7 +2225,7 @@ async fn signals_stop_checks_and_exit_3() {
         let run = |id: &str| format!("echo $$ > {}; sleep 60", pidfile(id).display());
         std::fs::write(
             dir.join(FILE),
-            checks_text(&[("a", &run("a")), ("b", &run("b"))]),
+            parallel_text(&[("a", &run("a")), ("b", &run("b"))]),
         )
         .unwrap();
         let mut c = bin();

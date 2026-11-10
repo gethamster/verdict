@@ -240,7 +240,7 @@ async fn a_check_that_could_not_run_stops_the_others() {
     let dir = temp("cnr-stops");
     std::fs::write(
         dir.join(FILE),
-        checks_text(&[
+        parallel_text(&[
             ("sleeper", &sleeper(&beat("together"))),
             (
                 "broken",
@@ -337,7 +337,7 @@ async fn fail_fast_stops_at_a_mandatory_fail_and_rejects() {
     let dir = temp("ff-stops");
     std::fs::write(
         dir.join(FILE),
-        checks_text(&[
+        parallel_text(&[
             (
                 "slow",
                 &format!("(while :; do echo >> {beat}; sleep 0.2; done) & sleep 30"),
@@ -455,17 +455,24 @@ async fn fail_fast_stops_at_a_mandatory_fail_and_rejects() {
 #[tokio::test]
 async fn how_many_checks_ran_at_once_is_recorded() {
     // The jobs, but no more than the checks: on the evidence and, above one,
-    // as one limitation of the verdict.
+    // as one limitation of the verdict. A contract without `parallel = true`
+    // ran one at a time, whatever the jobs.
+    let checks = [("a", "true"), ("b", "true"), ("c", "true")];
     let three = temp("jobs-recorded");
-    std::fs::write(
-        three.join(FILE),
-        checks_text(&[("a", "true"), ("b", "true"), ("c", "true")]),
-    )
-    .unwrap();
+    std::fs::write(three.join(FILE), parallel_text(&checks)).unwrap();
     let three = Project::load(&three, "local").unwrap();
+    let serial = temp("jobs-recorded-serial");
+    std::fs::write(serial.join(FILE), checks_text(&checks)).unwrap();
+    let serial = Project::load(&serial, "local").unwrap();
     let one = temp("jobs-recorded-one");
     let one = project(&one, 1, "It works.", "true");
-    for (p, jobs, want) in [(&three, 1, 1), (&three, 2, 2), (&three, 8, 3), (&one, 8, 1)] {
+    for (p, jobs, want) in [
+        (&three, 1, 1),
+        (&three, 2, 2),
+        (&three, 8, 3),
+        (&serial, 8, 1),
+        (&one, 8, 1),
+    ] {
         let o = flow::Options {
             jobs: jobs.try_into().unwrap(),
             ..opts("env-a", Source::Manifest)
@@ -503,31 +510,34 @@ async fn checks_run_together_up_to_jobs_and_are_recorded_in_order() {
         let (r, s) = (sh_path(&running), sh_path(&seen));
         format!("touch {r}/{id}; ls {r} | wc -l >> {s}; sleep {secs}; rm {r}/{id}")
     };
+    let checks = [
+        ("a", &*check("a", "1.5")),
+        ("b", &*check("b", "1")),
+        ("c", &*check("c", "1")),
+    ];
     let dir = temp("jobs");
-    std::fs::write(
-        dir.join(FILE),
-        checks_text(&[
-            ("a", &check("a", "1.5")),
-            ("b", &check("b", "1")),
-            ("c", &check("c", "1")),
-        ]),
-    )
-    .unwrap();
+    std::fs::write(dir.join(FILE), parallel_text(&checks)).unwrap();
     let p = Project::load(&dir, "local").unwrap();
+    // The same checks without `parallel = true` run one at a time, whatever
+    // the jobs.
+    let dir = temp("jobs-serial");
+    std::fs::write(dir.join(FILE), checks_text(&checks)).unwrap();
+    let serial = Project::load(&dir, "local").unwrap();
     let mut records = Vec::new();
-    for jobs in [1, 2, 3] {
+    for (p, jobs, want) in [(&p, 1, 1), (&p, 2, 2), (&p, 3, 3), (&serial, 3, 1)] {
         std::fs::write(&seen, "").unwrap();
         let o = flow::Options {
             jobs: jobs.try_into().unwrap(),
+            jobs_given: true,
             ..opts("env-a", Source::Manifest)
         };
-        let r = flow::run(&Api::memory(), &p, &o).await.unwrap();
+        let r = flow::run(&Api::memory(), p, &o).await.unwrap();
         assert_eq!(r.decision, Decision::Accept, "--jobs {jobs}");
         let counts = std::fs::read_to_string(&seen).unwrap();
         let most = counts.split_whitespace().map(|n| n.parse().unwrap()).max();
         assert_eq!(
             most,
-            Some(jobs),
+            Some(want),
             "--jobs {jobs}: most at once, of {counts:?}"
         );
         // The evidence follows the contract, not the order the checks ended.

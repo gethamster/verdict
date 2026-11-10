@@ -116,6 +116,9 @@ check = "has-tests"
 project = "{project}"
 thread = "main"
 version = 1
+# The checks share no files, ports or other state, so `run` may run them at
+# once. If yours do, remove this line: they then run one at a time.
+parallel = true
 
 [[check]]
 id = "tests"
@@ -218,23 +221,23 @@ mod tests {
     const PINNED: [(Kind, &str); 5] = [
         (
             Kind::Rust,
-            "sha256:9a4457dad3a341dc253c161265dd223d0119c30af8bf953c409f25e5d9c5b8a4",
+            "sha256:f4f1866a0390f15d75640603b1ecf395dee15ac03cb6591b03894a77e6684081",
         ),
         (
             Kind::Go,
-            "sha256:7ff6daa6944d32d47cefe25f0cf879429ad0bb2f05effa603486720404eeafc7",
+            "sha256:ceff4c3e5c31ce57df681a1c203e7204ee6ee40c33ad7d6e922846bcf678edfb",
         ),
         (
             Kind::Python,
-            "sha256:176480c7ba42fff940dcca22c5bd992537750ee0c92db35b9b28b64d12b78add",
+            "sha256:f0054be4401ae0e902fb459ff0cb2c55d5407f699d57ac5690e16d8b465fb632",
         ),
         (
             Kind::Node,
-            "sha256:5dc10a8150640fd5992e08e1b507e83a02f8ba2fd4b53c755fc2a227e752b102",
+            "sha256:df29bb810fde0f5636d45655c46d065a338daf2271c6ba516c004d5932c5ba0e",
         ),
         (
             Kind::Other,
-            "sha256:d5a8b8830b9ebac6ae24446bb19f027343e37803f781356ce83623c2912632ec",
+            "sha256:f6fb999f4215f45c84036da52b6eca82d157c783cf804fd1546391c28d87bbdc",
         ),
     ];
 }

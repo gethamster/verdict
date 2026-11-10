@@ -1,7 +1,9 @@
 //! What `run` shows on stderr while its checks run, unless `-q`.
 //!
 //! - Before the first check starts, a header: how many checks will run, how
-//!   many at once, and the CPUs and memory this process sees.
+//!   many at once, and the CPUs and memory this process sees. Then, when the
+//!   contract holds more than one check, or a request for more than one at
+//!   once, to one at a time, a line saying so and how the contract opts in.
 //! - When a check starts or ends, a line with the time since the header, the
 //!   checks running now and how many are waiting for a free slot. An end
 //!   line also gives the check's result and its own time.
@@ -35,6 +37,19 @@ pub enum Ending {
     CouldNotRun,
 }
 
+/// What holds the checks run at once where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// The contract does not say `parallel = true`, so its checks run one at
+    /// a time. `asked` is what `--jobs` or `$OSS_VERDICT_JOBS` gave, if
+    /// either did.
+    Contract { asked: Option<usize> },
+    /// `--jobs` or `$OSS_VERDICT_JOBS`.
+    Given,
+    /// The default, which only memory holds below the CPUs.
+    Default,
+}
+
 /// The progress of one run's checks.
 pub struct Progress<'a> {
     shown: bool,
@@ -50,16 +65,14 @@ pub struct Progress<'a> {
     /// How long the checks that started so far waited for a free slot.
     waited: Duration,
     jobs: usize,
-    /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`, rather than the default.
-    jobs_given: bool,
+    limit: Limit,
     cpus: usize,
 }
 
 impl<'a> Progress<'a> {
-    /// Start counting for `checks` checks run at most `jobs` at once (given
-    /// by `--jobs` or `$OSS_VERDICT_JOBS` when `jobs_given`, else the
-    /// default), and show the header when `shown`.
-    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize, jobs_given: bool) -> Self {
+    /// Start counting for `checks` checks run at most `jobs` at once (held
+    /// there by `limit`), and show the header when `shown`.
+    pub async fn begin(shown: bool, checks: usize, jobs: NonZeroUsize, limit: Limit) -> Self {
         let cpus = crate::flow::cpus().get();
         let mut p = Self {
             shown,
@@ -71,7 +84,7 @@ impl<'a> Progress<'a> {
             waiting: checks,
             waited: Duration::ZERO,
             jobs: jobs.get(),
-            jobs_given,
+            limit,
             cpus,
         };
         if shown {
@@ -85,6 +98,9 @@ impl<'a> Progress<'a> {
                 count(cpus, "CPU")
             ))
             .await;
+            if let Some(note) = serial_note(checks, limit) {
+                p.line(note).await;
+            }
         }
         p
     }
@@ -140,7 +156,7 @@ impl<'a> Progress<'a> {
         let wall = self.start.elapsed();
         // Checks that never started waited until now.
         let waited = self.waited + wall * self.waiting as u32;
-        let line = summary_line(ending, wall, waited, self.jobs, self.jobs_given, self.cpus);
+        let line = summary_line(ending, wall, waited, self.jobs, self.limit, self.cpus);
         self.line(line).await;
     }
 
@@ -169,17 +185,37 @@ impl<'a> Progress<'a> {
     }
 }
 
+/// The line after the header when the contract holds `checks` checks to one
+/// at a time and that matters: there is more than one check, or more than
+/// one at once was asked for. It says how the contract opts in.
+fn serial_note(checks: usize, limit: Limit) -> Option<String> {
+    let Limit::Contract { asked } = limit else {
+        return None;
+    };
+    let asked = asked.filter(|a| *a > 1);
+    if checks < 2 && asked.is_none() {
+        return None;
+    }
+    let asked = asked
+        .map(|a| format!(", not the {a} asked for"))
+        .unwrap_or_default();
+    Some(format!(
+        "the contract does not say `parallel = true`, so its checks run one at a time{asked}"
+    ))
+}
+
 /// The summary: how the checks ended after `wall`, and how long they
 /// `waited` for a free slot in all. When they waited, it says what would run
-/// more of them at once. With `jobs` below the `cpus`: a higher `--jobs`
-/// when it was given (`jobs_given`), else more memory, since only memory
-/// holds the default below the CPUs. Otherwise more CPUs.
+/// more of them at once, by what holds `jobs` where it is (`limit`): the
+/// contract saying `parallel = true`; else, with `jobs` below the `cpus`, a
+/// higher `--jobs` when it was given, or more memory, since only memory
+/// holds the default below the CPUs; otherwise more CPUs.
 fn summary_line(
     ending: Ending,
     wall: Duration,
     waited: Duration,
     jobs: usize,
-    jobs_given: bool,
+    limit: Limit,
     cpus: usize,
 ) -> String {
     let wall = time(wall);
@@ -191,13 +227,17 @@ fn summary_line(
     if waited < NO_WAIT {
         return format!("{how}; checks waited 0s for a free slot");
     }
-    let hint = if jobs >= cpus {
-        "more CPUs would run more of them at once"
-    } else if jobs_given {
-        "a higher --jobs (or more CPUs) would run more of them at once"
-    } else {
-        "a machine with more memory would run more of them at once (the default gives each \
-         check 2 GiB, so fewer run at once than there are CPUs)"
+    let hint = match limit {
+        Limit::Contract { .. } => {
+            "`parallel = true` in the contract would run more of them at once, which is for \
+             checks that share no files, ports or other state"
+        }
+        _ if jobs >= cpus => "more CPUs would run more of them at once",
+        Limit::Given => "a higher --jobs (or more CPUs) would run more of them at once",
+        Limit::Default => {
+            "a machine with more memory would run more of them at once (the default gives each \
+             check 2 GiB, so fewer run at once than there are CPUs)"
+        }
     };
     let waited = time(waited);
     format!("{how}; checks waited {waited} in all for a free slot; {hint}")
@@ -235,14 +275,15 @@ mod tests {
 
     #[test]
     fn the_summary_says_what_would_run_more_at_once_only_when_checks_waited() {
-        let s = |ending, waited_ms, jobs, given, cpus| {
+        let s = |ending, waited_ms, jobs, given: bool, cpus| {
+            let limit = if given { Limit::Given } else { Limit::Default };
             let wall = Duration::from_secs(9);
             summary_line(
                 ending,
                 wall,
                 Duration::from_millis(waited_ms),
                 jobs,
-                given,
+                limit,
                 cpus,
             )
         };
@@ -283,10 +324,46 @@ mod tests {
                 );
             }
         }
+        // A contract without `parallel = true`: only the contract would,
+        // whatever was asked for and however many CPUs there are.
+        for (asked, cpus) in [(None, 1), (None, 16), (Some(4), 16)] {
+            let serial = summary_line(
+                Ending::Done,
+                Duration::from_secs(9),
+                Duration::from_secs(6),
+                1,
+                Limit::Contract { asked },
+                cpus,
+            );
+            assert_eq!(
+                serial,
+                "done in 9.0s; checks waited 6.0s in all for a free slot; `parallel = true` in \
+                 the contract would run more of them at once, which is for checks that share no \
+                 files, ports or other state"
+            );
+        }
         // A run that stopped says so, and gives no check a result.
         let stopped = s(Ending::FailFast, 0, 2, true, 2);
         assert!(stopped.starts_with("stopped early (fail-fast) after 9.0s;"));
         assert!(s(Ending::CouldNotRun, 0, 2, true, 2).starts_with("stopped after 9.0s;"));
+    }
+
+    #[test]
+    fn a_contract_that_holds_checks_to_one_at_a_time_says_how_to_opt_in() {
+        let note = |checks, asked| serial_note(checks, Limit::Contract { asked });
+        let plain = "the contract does not say `parallel = true`, so its checks run one at a time";
+        assert_eq!(note(2, None).as_deref(), Some(plain));
+        assert_eq!(note(2, Some(1)).as_deref(), Some(plain));
+        assert_eq!(
+            note(1, Some(4)),
+            Some(format!("{plain}, not the 4 asked for"))
+        );
+        // One check and nothing more asked for: nothing is held back.
+        assert_eq!(note(1, None), None);
+        assert_eq!(note(1, Some(1)), None);
+        // A contract that opted in is never told to.
+        assert_eq!(serial_note(4, Limit::Given), None);
+        assert_eq!(serial_note(4, Limit::Default), None);
     }
 
     #[test]
