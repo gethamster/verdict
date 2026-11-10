@@ -5,8 +5,8 @@
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
-| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). |
-| `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
+| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). |
+| `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
@@ -31,6 +31,7 @@ run = "cargo test"
 expect = "test result: ok"       # text a pass must print, matched as plain text
 # timeout_secs = 600             # the default
 # files = ["scripts/check.sh"]   # files the check depends on, frozen with the contract
+# inputs = ["src", "Cargo.lock"]  # what its result depends on; while unchanged, its pass is reused
 
 [[obligation]]
 id = "tests-pass"
@@ -43,6 +44,7 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - **At the top:** `author` (who wrote the obligations, default `unspecified`) and `decision_refs` are optional.
 - `parallel = true` at the top is your promise that the checks share no files, ports or other state, so `run` may run them at once ([how many](#checks)). Without it, or with `parallel = false`, `run` runs the checks one at a time on every machine. It is frozen with the contract, so adding or removing it needs a new `version`, and anything but `true` or `false` is refused. `init` writes it: remove the line if your checks share state.
 - **On a check**, `files` lists the files the check depends on, such as a script it runs, by their path from the project directory, written with `/`. They are frozen with the contract: `freeze` stores each file's SHA-256 beside its path in the frozen check, so the hashes are part of the contract's digest ([what `run` does with them](#freezing)). A contract whose checks list no `files` freezes to the same digest as before `files` existed.
+- **On a check**, `inputs` lists what the check's result depends on: files, or folders with everything under them, by their path from the project directory, written with `/`. While the files they name are unchanged, `run` reuses the check's recorded pass instead of running it ([inputs and reuse](#inputs-and-reuse)). They are frozen with the contract as listed, so they are part of its digest. A contract whose checks declare no `inputs` freezes to the same digest as before `inputs` existed.
 - **On an obligation**, all optional:
   - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision). It is an opaque label that oss-verdict never reads into, so a decision record's id such as a UUID, an ADR path or a URL all work.
   - `kind` and `origin`: a known name or your own, such as `security` or `review_finding` ([the rules](how-it-works.md#contracts-and-obligations)).
@@ -103,7 +105,7 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 - Checks run one at a time unless the contract says `parallel = true` ([above](#the-contract-file)); `--jobs` and `$OSS_VERDICT_JOBS` do not change that. With `parallel = true` they run concurrently, at most N at once: N is `--jobs N` (`-j N`), else `$OSS_VERDICT_JOBS`, else the number of CPUs, but no more than one per 2 GiB of the memory the run may use, and at least 1. The CPUs are those the process may use, so a container's CPU limit counts. The memory is the lowest of the cgroup limits on the run's cgroup and its parents (cgroup v2's `memory.max`, cgroup v1's `memory.limit_in_bytes`) and physical memory, which is all there is on macOS and Windows. `--jobs` and `$OSS_VERDICT_JOBS` are used as given. Either must be a whole number, 1 or more; anything else, an empty value included, stops the run with exit 3, whatever the contract says. Each check's `timeout_secs` counts from its own start.
 - Without `parallel = true`, checks start in the order the obligations name them. With it they start longest first, so the longest check never waits behind shorter ones for a free slot: `run` reads how long each check took when it was last recorded for this contract, in the store or service the run records to, for any files in any environment (the `duration_ms` of its latest evidence). Checks with no recorded time start first, in the contract's order, and checks that took as long, in whole seconds, keep that order. So the first run of a contract, and every run with `--store memory`, starts them in the contract's order. Only the starts change: evidence is recorded in the contract's order either way.
 - So the checks of a contract that says `parallel = true` must be independent: no shared ports, temporary files or other state that one check changes while another uses it. A check runs beside others, and another check can see the files it changes while it runs, such as build output in an ignored folder. If your checks cannot run together, leave `parallel` out of the contract: they then run one at a time wherever it is run. Passing `--jobs 1` is not enough, since the next run may not pass it.
-- How many checks the run allowed at once is on the record: 1 without `parallel = true`, else N, or the number of checks when there are fewer. Each piece of evidence has it as `jobs` in its observation, and when it is above 1 the verdict has a limitation saying the checks ran up to that many at a time.
+- How many checks the run allowed at once is on the record: 1 without `parallel = true`, else N, or the number of checks that ran when there are fewer. Each piece of evidence has it as `jobs` in its observation, and when it is above 1 the verdict has a limitation saying the checks ran up to that many at a time.
 - **Fail-fast** is off unless you turn it on: `--fail-fast` (or `--fail-fast=true`), else `$OSS_VERDICT_FAIL_FAST` set to `1` or `true`. `--fail-fast=false`, `0` and `false` turn it off. The flag takes a value only after `=`, and when it is given the variable is not read. Any other value, an empty one included, stops the run with exit 3 before any check runs.
 - With fail-fast, once a check behind a mandatory obligation fails, which makes the verdict reject whatever the other checks find, the checks still running are killed with their process groups and no more start. The attempt and the evidence of the checks that ended are recorded as usual. The obligations of the checks that did not run have no evidence, so they are `unknown`, and a limitation on the verdict says the run stopped early and names those checks. The run rejects (exit 1). A fail behind only optional obligations never stops it, and nothing is said when no check was left to stop. A check that could not run still stops the run with exit 3; if it and a mandatory fail end together, whichever the run sees first decides.
 - A fail-fast reject stands for its files, contract and environment, like any verdict, so the checks it stopped never run on those files. To see every failure, run without `--fail-fast` first, or change the files. Fail-fast suits an agent's own loop, where the first failure is enough to go back to work. A gate's run should not use it, so its verdict weighs every check.
@@ -139,6 +141,43 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 
 - Checks must not write into the files they judge. After the checks, the disk is walked again and compared with what was hashed before them, without asking git about the files, since a check may have changed `.git`; git is asked only which new files it ignores. A file is read again unless its status (device, inode, size, mode, and modification and change times) is exactly what it was when it was hashed and its times were at least 2 seconds old by then; a file the checks only touched is read, and passes if its bytes are the same. A file changed (or replaced by a folder) or deleted, a file put in a folder that was empty, or a new file git does not ignore, stops the run with exit 3, naming them: commit lock files and git-ignore build output. An empty folder a check creates is its output, like an ignored file: it is allowed, and the verdict names it. A file a check changes and puts back before it ends is not seen; that is out of scope.
 - A check that reads git's own state (tags, `git describe`, a link into `.git`) depends on something the digest does not cover, so its result may differ in another clone of the same files.
+
+## Inputs and reuse
+
+A verdict is for every file of the tree, so after any change, however unrelated, every check would run again. A check can declare what its result depends on, and `run` then does not run it again while that is unchanged:
+
+```toml
+[[check]]
+id = "server-tests"
+run = "cargo test -p server"
+inputs = ["crates/server", "Cargo.toml", "Cargo.lock"]
+```
+
+- **What an input is:** a file, or a folder, which stands for everything under it, by its path from the project directory, written with `/` and spelled as on disk. `a` covers the file `a` or everything under the folder `a`, never `ab/x`. A folder may end in `/`. There are no patterns.
+- **Inputs are frozen with the contract**, as listed, so they are part of its digest and changing them needs a new `version`. `freeze` exits 3, with nothing frozen, for an input that is an absolute path, holds `.` or `..`, or is empty, and when `inputs` is not a list of strings. An input that names nothing yet is fine, since the contract is written before the work; it covers nothing until something is there.
+- **The inputs digest.** For a check with inputs, `run` takes the entries of [the artifact](#the-artifact) that are an input or under one (each file's path, kind, executable bit and SHA-256, as the artifact digest uses them) and digests them. It records the result with the check's evidence, as `inputs_digest` in the observation. What the artifact leaves out, such as files git ignores, is not covered.
+- **When a check is not run.** Before the checks, `run` reads the newest evidence recorded for each check that declares inputs, for this contract (this `version`) and this environment, in the store or service it records to. When that evidence is a pass with the same `inputs_digest`, the check is not run: its pass is reused.
+- **Reuse is on the record.** For each obligation of a check that was not run, the run records new evidence for the new files. Its observation is the reused one again (the result, `inputs_digest`, and the `duration_ms` of when the check ran), with `reused_from`: the id of the evidence of the run that ran the check, however many runs have reused it since. The verdict has a limitation that names each check that was not run, and the Markdown output says `not run: reuses #N` beside the evidence. So a verdict is still for every file of the tree and weighs only its own run's evidence, one piece per obligation; it was only cheaper to issue.
+- **What is never reused:** a fail; a pass from before a newer fail of the same check (only the newest evidence counts); evidence from another environment or another `version` of the contract; and evidence someone else recorded. With a service that authenticates, a run reuses only a pass recorded with its own credential.
+- `run --no-reuse` runs every check, whatever is recorded. So does `run --redo`, and so does every run with `--store memory`, which keeps nothing to reuse.
+- When every check's pass is reused, no check runs, and `run` still records a verdict for the new files and exits with its code.
+- Without `-q`, `run` says on stderr, before the checks start, how many checks are not run and which evidence they reuse.
+- **Inputs are the author's promise, declared in the contract, not something oss-verdict observes.** Nothing checks that a check reads only its inputs. A check that also reads a file outside them keeps its pass when that file changes, so declare everything the result depends on: the sources, the lock files, the scripts and the configuration the check uses. When unsure, leave `inputs` out: a check without them runs on every run. The limitation on the verdict says that the inputs were declared and not observed, so a reader knows which results were taken on trust.
+- Reuse stays within one environment, so name the environment for the machine or image ([gates](ci-and-gates.md#name-the-environment-for-the-image)): a new toolchain is then a new environment, where every check runs again.
+
+`show --checks` says what `run` would do with each check now, without running or recording anything:
+
+```text
+server-tests reuse
+client-tests run
+lint run
+```
+
+- Stdout gets exactly one line per check that an obligation names, in the contract's order: the check's id, a space, and one word. `judged`: these files already have a verdict in this environment, so `run` would show it and run nothing. `reuse`: `run` would reuse the check's recorded pass. `run`: `run` would run it.
+- The verdict, when the files have one, goes to stderr in `--format`, and the exit code is `show`'s own: 0 with an accepting verdict, 2 with none ([exit codes](#output-and-exit-codes)).
+- The words are for a plain `run` with the same `--env` and the same `--store` or `--server`. With `--no-reuse`, every check listed as `reuse` runs.
+- When `run` would refuse instead (the contract is not frozen, was edited without a version bump, or lists a file that changed), no line is printed and stderr says why.
+- `--checks` is about one contract and the files in DIR: with `--all`, `--commit` or `-q` it is an error (exit 3).
 
 ## The artifact
 
@@ -214,6 +253,8 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 ## Output and exit codes
 
 `--format markdown` (the default) is for people, terminals and GitHub; for a verdict that was redone it has a Revision row with the revision, the verdict it replaced and the reason. `--format json` prints the stored record, with `revision`, `revises` and `redo_reason`. `--format in-toto` prints an [in-toto Statement v1](verdict-predicate-v1.md) about the judged files, ready to be signed.
+
+`show -q` (`--quiet`) prints nothing, on stdout or stderr, unless it fails: the exit code alone says whether the files have a verdict and what it decided. With `--all` it prints no line per contract either. `show --checks` prints one line per check instead of the verdict ([inputs and reuse](#inputs-and-reuse)).
 
 `run` and `show` exit with:
 

@@ -113,6 +113,7 @@ The frozen contract record:
   - `expect`: the text a pass needs in the output, when set.
   - `parallel`: `true` on every check when the contract file says `parallel = true`, so `run` may run them at once; absent otherwise.
   - `files`: the files the check lists, each as `{"path", "sha256"}` (the path from the project directory, and the SHA-256 of the file's bytes when the contract was frozen, in hex), in the order listed; absent when it lists none.
+  - `inputs`: what the check's result depends on, by the contract author's word, as paths from the project directory, in the order listed; absent when it declares none.
 - `obligations`: as frozen, each with:
   - `id`, `claim`, `kind`, `mandatory`, `applicability` and `scope`: what it promises.
   - `evidence_requirement`: what counts, with:
@@ -146,8 +147,13 @@ The evidence records the verdict weighed, by id:
   - `exit_code`: the exit status, null when the shell was killed by a signal.
   - `duration_ms`: how long it took.
   - `note`: why it failed, when the exit status alone does not say.
+  - `jobs`: how many checks the run allowed at once.
+  - `inputs_digest`: for a check that declares `inputs`, the digest of the files they name (below).
+  - `reused_from`: present when the check was not run for these files, because its inputs were unchanged since it passed. It is the id of the evidence of the run that ran the check; the rest of the observation is that evidence's, so `duration_ms` and `jobs` are from that run.
 - `limitations`: what it does not cover.
 - `collection_status` and `artifact_match`: whether collection was complete, and whether it observed the exact files.
 - `collected_at`: when it was recorded.
+
+An `inputs_digest` is `"sha256:" + hex(SHA-256("oss-verdict.inputs" + 0x00 + JCS(body)))`, where `body` is `{"digest_version": 1, "kind": "inputs", "entries": [{"path", "mode", "sha256"}, …]}`: the entries of the artifact's manifest ([above](#artifact-digest)) that are one of the check's inputs or under one, in the manifest's order, each with its `path` from the project directory instead of the judged root. An input is a path from the project directory; it covers the entry of that path and every entry under a folder of that path.
 
 Consumers must ignore fields they do not recognize. A change that removes or redefines a field is a new major version with a new `predicateType`.
