@@ -333,6 +333,7 @@ impl Store for MemStore {
         &self,
         tenant_id: &str,
         contract_id: i64,
+        environment_id: Option<&str>,
     ) -> Result<Vec<StoredEvidence>, StoreError> {
         self.up()?;
         let all = self.evidence.lock().expect("lock");
@@ -340,6 +341,9 @@ impl Store for MemStore {
         let mut latest: HashMap<&str, &StoredEvidence> = HashMap::new();
         for s in all.iter() {
             if s.evidence.tenant_id != tenant_id || s.evidence.contract_id != contract_id {
+                continue;
+            }
+            if environment_id.is_some() && s.evidence.environment_id.as_deref() != environment_id {
                 continue;
             }
             if let Some(procedure) = &s.evidence.procedure_id {

@@ -717,16 +717,19 @@ impl Store for SqliteStore {
         &self,
         tenant_id: &str,
         contract_id: i64,
+        environment_id: Option<&str>,
     ) -> Result<Vec<StoredEvidence>, StoreError> {
         let rows = sqlx::query(&format!(
             "SELECT {EVIDENCE_COLUMNS} FROM evidence
              WHERE id IN (SELECT MAX(id) FROM evidence
-                          WHERE tenant_id=? AND contract_id=? AND procedure_id IS NOT NULL
+                          WHERE tenant_id=?1 AND contract_id=?2 AND procedure_id IS NOT NULL
+                            AND (?3 IS NULL OR environment_id=?3)
                           GROUP BY procedure_id)
              ORDER BY id"
         ))
         .bind(tenant_id)
         .bind(contract_id)
+        .bind(environment_id)
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;

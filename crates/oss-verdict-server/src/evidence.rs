@@ -107,12 +107,15 @@ pub async fn list(
 pub struct LatestQuery {
     pub tenant: String,
     pub contract: i64,
+    pub environment: Option<String>,
 }
 
 /// `GET /v1/evidence/latest?tenant=T&contract=ID`: the latest piece of
 /// evidence each check (`procedure_id`) produced for the contract, for any
 /// files in any environment, ordered by id. At most one piece per check,
-/// however many runs recorded evidence.
+/// however many runs recorded evidence. With `&environment=E`, the latest
+/// each check produced in that environment: what a run looks at to reuse a
+/// check's pass.
 pub async fn latest(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -120,7 +123,7 @@ pub async fn latest(
 ) -> Result<Json<Vec<StoredEvidence>>, ApiError> {
     let rows = st
         .store
-        .latest_evidence_per_procedure(&q.tenant, q.contract)
+        .latest_evidence_per_procedure(&q.tenant, q.contract, q.environment.as_deref())
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(rows))
