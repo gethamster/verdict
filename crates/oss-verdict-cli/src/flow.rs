@@ -41,7 +41,8 @@
 //! evidence for these files, with `reused_from` naming the evidence of the
 //! run that ran the check, and the verdict has a limitation naming the
 //! checks that were not run. So a verdict still weighs only evidence its own
-//! run recorded, for every obligation. A fail is never reused, nor is a pass
+//! run recorded, for every obligation. A check whose inputs cover no file
+//! always runs, and the verdict names every input that covers none. A fail is never reused, nor is a pass
 //! another caller recorded; a redo, and a run with [`Options::reuse`] off,
 //! reuse nothing. [`would_run`] says what a run would do with each check,
 //! for `show --checks`.
@@ -543,7 +544,7 @@ async fn judge(
     let named = named_checks(&checks, &obligations)?;
     // What each check with inputs depends on in these files, and the checks
     // whose recorded pass for the same stands in for running them.
-    let inputs = inputs_digests(p, &artifact, &named)?;
+    let inputs = inputs_of(p, &artifact, &named)?;
     let reused = if opts.reuse && redo.is_none() {
         reusable(api, &contract, &opts.env, &inputs).await?
     } else {
@@ -662,8 +663,8 @@ async fn judge(
                 Some(r) => (r.observation.clone(), vec![r.limitation()]),
                 None => {
                     let mut observed = outcomes.get(producer.as_str())?.observation(jobs);
-                    if let Some(digest) = inputs.get(producer) {
-                        observed[INPUTS_DIGEST] = digest.as_str().into();
+                    if let Some(inputs) = inputs.get(producer) {
+                        observed[INPUTS_DIGEST] = inputs.digest.as_str().into();
                     }
                     (observed, Vec::new())
                 }
@@ -716,6 +717,7 @@ async fn judge(
             .chain(together)
             .chain(stopped_early)
             .chain(reuse_limitation(&named, &reused))
+            .chain(empty_inputs_limitation(&named, &inputs))
             .collect(),
         redo: redo.clone(),
     };
@@ -802,18 +804,44 @@ fn named_checks<'a>(checks: &'a [Check], obligations: &[Obligation]) -> Result<V
     Ok(named)
 }
 
-/// The inputs digest of each of `checks` that declares inputs, by check id,
-/// for the project's files as `artifact` holds them.
-fn inputs_digests(
+/// What the inputs of each of `checks` that declares any cover in the
+/// project's files as `artifact` holds them, by check id.
+fn inputs_of(
     p: &Project,
     artifact: &Artifact,
     checks: &[&Check],
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, artifact::Inputs>> {
     checks
         .iter()
         .filter(|c| !c.inputs.is_empty())
-        .map(|c| Ok((c.id.clone(), artifact.inputs_digest(&p.dir, &c.inputs)?)))
+        .map(|c| Ok((c.id.clone(), artifact.inputs(&p.dir, &c.inputs)?)))
         .collect()
+}
+
+/// The verdict's limitation naming every input that covers no file, with
+/// its check, if there are any: a file that does not exist yet, or a
+/// misspelled name, whose changes the check's inputs digest would miss.
+fn empty_inputs_limitation(
+    named: &[&Check],
+    inputs: &BTreeMap<String, artifact::Inputs>,
+) -> Option<String> {
+    let list: Vec<String> = named
+        .iter()
+        .filter_map(|c| Some((c, inputs.get(&c.id)?)))
+        .flat_map(|(c, i)| {
+            i.empty
+                .iter()
+                .map(move |input| format!("`{input}` (check `{}`)", c.id))
+        })
+        .collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "these inputs, declared by the contract, name no file among the judged files, so \
+             they are not there yet or are misspelled: {}. A check whose inputs name no file \
+             at all always runs",
+            list.join(", ")
+        )
+    })
 }
 
 /// A check's recorded pass that stands in for running it.
@@ -874,14 +902,15 @@ impl Reused {
 /// with an inputs digest in `inputs` whose newest evidence recorded for the
 /// contract in `env` is a pass for that digest, recorded by the principal a
 /// run through `api` records as ([`Reused::of`]). Asks nothing when no check
-/// declares inputs.
+/// declares inputs. A check whose inputs cover no file is never among them:
+/// its digest is the same whatever the files hold, so it always runs.
 async fn reusable(
     api: &Api,
     contract: &StoredContract,
     env: &str,
-    inputs: &BTreeMap<String, String>,
+    inputs: &BTreeMap<String, artifact::Inputs>,
 ) -> Result<BTreeMap<String, Reused>> {
-    if inputs.is_empty() {
+    if inputs.values().all(|i| i.entries == 0) {
         return Ok(BTreeMap::new());
     }
     let what = "reading the checks' latest evidence";
@@ -906,7 +935,8 @@ async fn reusable(
         .iter()
         .filter_map(|e| {
             let check = e.evidence.procedure_id.as_ref()?;
-            let reused = Reused::of(e, contract.id, env, principal, inputs.get(check)?)?;
+            let inputs = inputs.get(check).filter(|i| i.entries > 0)?;
+            let reused = Reused::of(e, contract.id, env, principal, &inputs.digest)?;
             Some((check.clone(), reused))
         })
         .collect())
@@ -1001,7 +1031,7 @@ pub async fn would_run(
     let reused = if judged {
         BTreeMap::new()
     } else {
-        let inputs = inputs_digests(p, artifact, &named)?;
+        let inputs = inputs_of(p, artifact, &named)?;
         reusable(api, &contract, env, &inputs).await?
     };
     Ok(Ok(checks

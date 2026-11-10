@@ -402,3 +402,74 @@ async fn would_run_says_what_a_run_would_do_and_records_nothing() {
     let why = would(&api).await.unwrap_err();
     assert!(why.contains("differs from the frozen"), "{why}");
 }
+
+#[tokio::test]
+async fn a_check_whose_inputs_name_no_file_always_runs_and_the_verdict_names_them() {
+    let dir = temp("reuse-empty");
+    let outside = temp("reuse-empty-outside");
+    let log = outside.join("log");
+    write(&dir, "src/s", "0");
+    write(&dir, "notes", "0");
+    let run = |id: &str| format!("echo {id} >> {}", sh_path(&log));
+    // `yet` names nothing at all; `part` names one folder that exists and
+    // one misspelled.
+    let text = checks_text(&[("yet", &run("yet")), ("part", &run("part"))])
+        .replace(
+            "id = \"yet\"\nrun",
+            "id = \"yet\"\ninputs = [\"not/here/yet\"]\nrun",
+        )
+        .replace(
+            "id = \"part\"\nrun",
+            "id = \"part\"\ninputs = [\"src\", \"scr\"]\nrun",
+        );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let api = Api::memory();
+    let ran = || {
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::write(&log, "").unwrap();
+        ran.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let empty = |r: &flow::Report| {
+        r.verdict
+            .verdict
+            .limitations
+            .iter()
+            .find(|l| l.starts_with("these inputs, declared by the contract, name no file"))
+            .cloned()
+            .expect("a limitation names the inputs that cover nothing")
+    };
+    let first = flow::run(&api, &p, &here()).await.unwrap();
+    assert_eq!(
+        (first.decision, ran().as_str()),
+        (Decision::Accept, "yet part")
+    );
+    let named = empty(&first);
+    assert!(
+        named.contains("`not/here/yet` (check `yet`)")
+            && named.contains("`scr` (check `part`)")
+            && !named.contains("`src`"),
+        "{named}"
+    );
+
+    // A change outside every input: `part` is reused, and `yet`, whose pass
+    // would otherwise be reused whatever changed, runs. `show --checks`
+    // says the same beforehand.
+    write(&dir, "notes", "1");
+    assert_eq!(would(&api, &dir).await.unwrap(), "yet run, part reuse");
+    let second = flow::run(&api, &p, &here()).await.unwrap();
+    assert_eq!((second.decision, ran().as_str()), (Decision::Accept, "yet"));
+    // The inputs are named again, though one of their checks was reused.
+    assert_eq!(empty(&second), named);
+    assert!(not_run(&second).unwrap().contains("`part`"));
+    assert!(!not_run(&second).unwrap().contains("`yet`"));
+
+    // Once something is there, the input counts like any other.
+    write(&dir, "not/here/yet/f", "0");
+    let third = flow::run(&api, &p, &here()).await.unwrap();
+    assert_eq!(ran(), "yet");
+    assert!(!empty(&third).contains("not/here/yet"), "{}", empty(&third));
+    write(&dir, "notes", "2");
+    flow::run(&api, &p, &here()).await.unwrap();
+    assert_eq!(ran(), "");
+}

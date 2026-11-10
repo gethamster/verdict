@@ -141,6 +141,18 @@ pub struct Entry {
     pub sha256: Option<String>,
 }
 
+/// What a check's declared `inputs` cover in an artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    /// The inputs digest ([`Artifact::inputs_digest`]).
+    pub digest: String,
+    /// How many files, symlinks and empty folders the inputs cover together.
+    pub entries: usize,
+    /// The inputs that cover none, as declared: a name nothing has yet, or
+    /// a misspelled one.
+    pub empty: Vec<String>,
+}
+
 /// What the checks can see but the digest does not hold, by path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Seen {
@@ -191,6 +203,12 @@ impl Artifact {
     /// names nothing covers nothing. What the manifest leaves out, such as
     /// ignored files, is not covered either.
     pub fn inputs_digest(&self, dir: &Path, inputs: &[String]) -> Result<String> {
+        Ok(self.inputs(dir, inputs)?.digest)
+    }
+
+    /// [`Artifact::inputs_digest`] for a check's `inputs`, with how many of
+    /// these files they cover and which of them cover none.
+    pub fn inputs(&self, dir: &Path, inputs: &[String]) -> Result<Inputs> {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
         let root = &self.binding.root;
         let prefix = real(dir)
@@ -204,19 +222,36 @@ impl Artifact {
                     root.display()
                 ))
             })?;
-        let entries: Vec<Entry> = self
-            .entries
-            .iter()
-            .filter_map(|e| {
-                let path = from_folder(&prefix, &e.path)?;
-                inputs.iter().any(|i| input_covers(i, path)).then(|| Entry {
+        let mut covers = vec![false; inputs.len()];
+        let mut entries: Vec<Entry> = Vec::new();
+        for e in &self.entries {
+            let Some(path) = from_folder(&prefix, &e.path) else {
+                continue;
+            };
+            let mut covered = false;
+            for (input, covers) in inputs.iter().zip(&mut covers) {
+                if input_covers(input, path) {
+                    (*covers, covered) = (true, true);
+                }
+            }
+            if covered {
+                entries.push(Entry {
                     path: path.to_owned(),
                     ..e.clone()
-                })
-            })
-            .collect();
+                });
+            }
+        }
         let body = json!({"digest_version": INPUTS_VERSION, "kind": "inputs", "entries": entries});
-        Ok(wrap(INPUTS_DOMAIN, &body))
+        Ok(Inputs {
+            digest: wrap(INPUTS_DOMAIN, &body),
+            entries: entries.len(),
+            empty: inputs
+                .iter()
+                .zip(covers)
+                .filter(|(_, covers)| !covers)
+                .map(|(input, _)| input.clone())
+                .collect(),
+        })
     }
 
     /// The verdict's limitations for what the checks could see but the
@@ -1883,6 +1918,19 @@ mod tests {
         // Inputs that name nothing cover nothing, whichever they are.
         assert_eq!(of(&["not/here/yet"]), of(&["nor/this"]));
         assert_ne!(of(&["not/here/yet"]), folder);
+
+        // How much the inputs cover, and which of them cover nothing.
+        let covered = digest(&root, Source::Manifest)
+            .unwrap()
+            .inputs(&root, &inputs(&["a", "typo/", "b/y", "a/x", "ab/y"]))
+            .unwrap();
+        assert_eq!(covered.entries, 3);
+        assert_eq!(covered.empty, ["typo/", "ab/y"]);
+        let nothing = digest(&root, Source::Manifest)
+            .unwrap()
+            .inputs(&root, &inputs(&["not/here/yet"]))
+            .unwrap();
+        assert_eq!((nothing.entries, nothing.empty.len()), (0, 1));
 
         // What is outside the inputs does not count: neither another file
         // nor a folder whose name the input only begins.
