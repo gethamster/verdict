@@ -64,7 +64,7 @@
 //! says.
 
 use crate::api::{parse, segment, Api, TOKEN_VAR};
-use crate::artifact::{self, Artifact, Source};
+use crate::artifact::{self, Artifact, Source, TrackedList};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Check, Project, Unpinned};
 use crate::memory::{self, OomKills};
@@ -185,6 +185,25 @@ fn on_or_off(flag: &str, var: &str, given: Option<String>) -> Result<bool> {
     }
 }
 
+/// The list of the files the commit tracks, when one is given: read from
+/// `file` (from `--tracked-list`) if given, else from the file
+/// `$OSS_VERDICT_TRACKED_LIST` names if it is set. An empty name, a file
+/// that cannot be read and a line that could leave the judged files are
+/// refused.
+pub fn tracked_list(file: Option<PathBuf>) -> Result<Option<TrackedList>> {
+    let (from, file) = match (file, std::env::var_os("OSS_VERDICT_TRACKED_LIST")) {
+        (Some(f), _) => ("--tracked-list", f),
+        (None, Some(f)) => ("$OSS_VERDICT_TRACKED_LIST", PathBuf::from(f)),
+        (None, None) => return Ok(None),
+    };
+    if file.as_os_str().is_empty() {
+        return Err(Error::Usage(format!(
+            "{from} takes the file that lists the files the commit tracks, not an empty name"
+        )));
+    }
+    TrackedList::read(&file).map(Some)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The environment id this run's evidence is collected in.
@@ -194,6 +213,9 @@ pub struct Options {
     /// ([`crate::cache::default_dir`]), or none to read every file and keep
     /// nothing: as `--no-cache` and a run recorded with `--server` do.
     pub cache: Option<PathBuf>,
+    /// The files the commit tracks, for a work tree with no git index
+    /// ([`tracked_list`]): judged even when git ignores them.
+    pub tracked: Option<TrackedList>,
     /// Show the checks' progress on stderr (see [`crate::progress`]) and
     /// their output as it comes, each line tagged with its check's id.
     pub echo: bool,
@@ -451,11 +473,19 @@ fn unpinned(p: &Project, files: &[Unpinned]) -> Option<Error> {
 
 /// The artifact, digested off the async runtime so a long walk cannot block
 /// signal handling.
-pub async fn digest(p: &Project, source: Source, cache: Option<&Path>) -> Result<Artifact> {
-    let (dir, cache) = (p.dir.clone(), cache.map(Path::to_owned));
-    tokio::task::spawn_blocking(move || artifact::digest_with(&dir, source, cache.as_deref()))
-        .await
-        .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
+/// `cache` and `tracked` are as in [`Options`].
+pub async fn digest(
+    p: &Project,
+    source: Source,
+    cache: Option<&Path>,
+    tracked: Option<&TrackedList>,
+) -> Result<Artifact> {
+    let (dir, cache, tracked) = (p.dir.clone(), cache.map(Path::to_owned), tracked.cloned());
+    tokio::task::spawn_blocking(move || {
+        artifact::digest_with(&dir, source, cache.as_deref(), tracked.as_ref())
+    })
+    .await
+    .map_err(|e| Error::Local(format!("digesting the files: {e}")))?
 }
 
 /// `e`, from reading the files, saying that nothing was recorded, and, when
@@ -505,7 +535,7 @@ async fn can_run(api: &Api, p: &Project, opts: &Options) -> Result<()> {
 
 /// The files a run judges, digested before its checks.
 async fn files(p: &Project, opts: &Options) -> Result<Artifact> {
-    digest(p, opts.source, opts.cache.as_deref())
+    digest(p, opts.source, opts.cache.as_deref(), opts.tracked.as_ref())
         .await
         .map_err(|e| nothing_recorded(e, false))
 }
@@ -1385,15 +1415,16 @@ fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
 }
 
 /// The stored verdict for the project's current files in `env`, if there is
-/// one. `cache` is as in [`Options`].
+/// one. `cache` and `tracked` are as in [`Options`].
 pub async fn show(
     api: &Api,
     p: &Project,
     source: Source,
     cache: Option<&Path>,
+    tracked: Option<&TrackedList>,
     env: &str,
 ) -> Result<Option<Report>> {
-    let artifact = digest(p, source, cache).await?;
+    let artifact = digest(p, source, cache, tracked).await?;
     show_artifact(api, p, artifact, env).await
 }
 

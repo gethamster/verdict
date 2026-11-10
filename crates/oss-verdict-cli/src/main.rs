@@ -152,6 +152,8 @@ enum Command {
         format: Format,
         #[command(flatten)]
         hashes: Hashes,
+        #[command(flatten)]
+        tracked: Tracked,
         /// The environment this run's evidence is collected in. Default:
         /// $OSS_VERDICT_ENV, else the OS and architecture (e.g. macos-aarch64)
         #[arg(
@@ -213,6 +215,8 @@ enum Command {
         format: Format,
         #[command(flatten)]
         hashes: Hashes,
+        #[command(flatten)]
+        tracked: Tracked,
         /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
         /// else the OS and architecture
         #[arg(
@@ -412,6 +416,25 @@ impl Hashes {
     }
 }
 
+/// Which files git tracks, where git has no index to say so.
+#[derive(clap::Args)]
+struct Tracked {
+    /// For a work tree with no git index, such as an unpacked `git archive`
+    /// with a new `.git`: FILE lists the files the commit tracks, one path
+    /// per line from the top of the judged files, as `git ls-tree -r
+    /// --name-only HEAD` prints them. A file it names is judged even when
+    /// git ignores it, as a file in the index is, so the files get the
+    /// digest a checkout of the commit has. Give `show` the list `run` was
+    /// given. Default: $OSS_VERDICT_TRACKED_LIST
+    #[arg(
+        long,
+        value_name = "FILE",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    tracked_list: Option<PathBuf>,
+}
+
 /// Which files, contract and records.
 #[derive(clap::Args)]
 struct At {
@@ -597,6 +620,7 @@ async fn run(command: Command) -> Result<i32> {
             fail_fast,
             format,
             hashes,
+            tracked,
             env,
             trace_thread,
             redo,
@@ -604,6 +628,7 @@ async fn run(command: Command) -> Result<i32> {
             no_reuse,
         } => {
             Place::no_password_in_flag(at.store.as_deref())?;
+            let tracked = flow::tracked_list(tracked.tracked_list)?;
             let redo = flow::redo_reason(redo)?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
@@ -623,6 +648,7 @@ async fn run(command: Command) -> Result<i32> {
                 env,
                 source: Source::Auto,
                 cache: hashes.folder(&at)?,
+                tracked,
                 echo: !quiet,
                 brief,
                 jobs: jobs.unwrap_or_else(flow::default_jobs),
@@ -650,12 +676,23 @@ async fn run(command: Command) -> Result<i32> {
             at,
             format,
             hashes,
+            tracked,
             env,
             commit,
             issued_by,
             checks,
             quiet,
         } => {
+            let tracked = flow::tracked_list(tracked.tracked_list)?;
+            if tracked.is_some() && commit.is_some() {
+                return Err(Error::Usage(
+                    "--tracked-list (or $OSS_VERDICT_TRACKED_LIST) cannot be used with --commit: \
+                     a commit's files are checked out with git's own index, so there is nothing \
+                     for a list to stand in for"
+                        .into(),
+                ));
+            }
+            let tracked = tracked.as_ref();
             let env = flow::env_or_default(env)?;
             let issued_by = issued_by.filter(|c| !c.trim().is_empty());
             let (projects, artifact) = match &commit {
@@ -685,33 +722,38 @@ async fn run(command: Command) -> Result<i32> {
             let p = &projects[0];
             let api = at.connect(p).await?;
             if at.all {
-                let code = show_all(&api, &projects, artifact, &hashes.folder(&at)?, &env)
-                    .await
-                    .and_then(|shown| {
-                        let mut codes = Vec::with_capacity(shown.len());
-                        for (p, shown) in projects.iter().zip(shown) {
-                            let ended = match shown {
-                                Err(e) => Ended::Failed(e),
-                                Ok(report) => {
-                                    match issued_or_not(report, issued_by.as_deref(), &env) {
-                                        Ok(report) => Ended::Judged(Box::new(report)),
-                                        Err(why) => Ended::NoVerdict(why),
-                                    }
-                                }
-                            };
-                            if !quiet {
-                                print_one_of_all(p, &ended, Some(format), render::shown)?;
-                            }
-                            codes.push(ended.exit_code());
+                let code = show_all(
+                    &api,
+                    &projects,
+                    artifact,
+                    &hashes.folder(&at)?,
+                    tracked,
+                    &env,
+                )
+                .await
+                .and_then(|shown| {
+                    let mut codes = Vec::with_capacity(shown.len());
+                    for (p, shown) in projects.iter().zip(shown) {
+                        let ended = match shown {
+                            Err(e) => Ended::Failed(e),
+                            Ok(report) => match issued_or_not(report, issued_by.as_deref(), &env) {
+                                Ok(report) => Ended::Judged(Box::new(report)),
+                                Err(why) => Ended::NoVerdict(why),
+                            },
+                        };
+                        if !quiet {
+                            print_one_of_all(p, &ended, Some(format), render::shown)?;
                         }
-                        Ok(flow::exit_code_of_all(codes))
-                    });
+                        codes.push(ended.exit_code());
+                    }
+                    Ok(flow::exit_code_of_all(codes))
+                });
                 close(&api).await;
                 return code;
             }
             if checks {
                 let cache = hashes.folder(&at)?;
-                let shown = show_checks(&api, p, cache.as_deref(), &env).await;
+                let shown = show_checks(&api, p, cache.as_deref(), tracked, &env).await;
                 close(&api).await;
                 let (shown, lines) = shown?;
                 // The lines are all of stdout; the verdict is for the reader.
@@ -739,7 +781,7 @@ async fn run(command: Command) -> Result<i32> {
             let shown = match artifact {
                 None => {
                     let cache = hashes.folder(&at)?;
-                    flow::show(&api, p, Source::Auto, cache.as_deref(), &env).await
+                    flow::show(&api, p, Source::Auto, cache.as_deref(), tracked, &env).await
                 }
                 Some(a) => flow::show_artifact(&api, p, a, &env).await,
             };
@@ -881,11 +923,12 @@ async fn show_all(
     projects: &[Project],
     artifact: Option<artifact::Artifact>,
     cache: &Option<PathBuf>,
+    tracked: Option<&artifact::TrackedList>,
     env: &str,
 ) -> Result<Vec<Result<Option<Report>>>> {
     let artifact = match artifact {
         Some(artifact) => artifact,
-        None => flow::digest(&projects[0], Source::Auto, cache.as_deref()).await?,
+        None => flow::digest(&projects[0], Source::Auto, cache.as_deref(), tracked).await?,
     };
     let mut shown = Vec::with_capacity(projects.len());
     for p in projects {
@@ -901,9 +944,10 @@ async fn show_checks(
     api: &oss_verdict_cli::api::Api,
     p: &Project,
     cache: Option<&std::path::Path>,
+    tracked: Option<&artifact::TrackedList>,
     env: &str,
 ) -> Result<(Option<Report>, std::result::Result<String, String>)> {
-    let artifact = flow::digest(p, Source::Auto, cache).await?;
+    let artifact = flow::digest(p, Source::Auto, cache, tracked).await?;
     let would = flow::would_run(api, p, &artifact, env).await?;
     let shown = flow::show_artifact(api, p, artifact, env).await?;
     let lines = would.map(|checks| {

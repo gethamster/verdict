@@ -723,7 +723,7 @@ async fn each_environment_gets_its_own_verdict() {
     // Each environment reads back its own verdict, and running again in
     // either one reruns nothing.
     for (env, judged) in [("env-a", &a), ("env-b", &b)] {
-        let shown = flow::show(&api, &p, Source::Manifest, None, env)
+        let shown = flow::show(&api, &p, Source::Manifest, None, None, env)
             .await
             .unwrap()
             .unwrap();
@@ -734,7 +734,7 @@ async fn each_environment_gets_its_own_verdict() {
         assert_eq!(again.verdict.id, judged.verdict.id, "{env}");
     }
     assert_eq!(ran(), 2);
-    assert!(flow::show(&api, &p, Source::Manifest, None, "env-c")
+    assert!(flow::show(&api, &p, Source::Manifest, None, None, "env-c")
         .await
         .unwrap()
         .is_none());
@@ -756,12 +756,12 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
 
     // Evidence another producer recorded in env-b for the same files is not
     // what env-a's verdict weighed, so it appears nowhere in env-a's report.
-    let shown = flow::show(&api, &p, Source::Manifest, None, "env-a")
+    let shown = flow::show(&api, &p, Source::Manifest, None, None, "env-a")
         .await
         .unwrap()
         .unwrap();
     foreign_evidence(&api, shown.contract.id, shown.artifact.digest()).await;
-    let r = flow::show(&api, &p, Source::Manifest, None, "env-a")
+    let r = flow::show(&api, &p, Source::Manifest, None, None, "env-a")
         .await
         .unwrap()
         .unwrap();
@@ -775,7 +775,7 @@ async fn report_shows_what_was_judged_not_what_was_asked() {
     let edited = contract_text(1, "Edited claim.", "true").replace("mandatory = false", "");
     std::fs::write(&outside, edited).unwrap();
     let local = Project::load_from(&dir, &outside, "local").unwrap();
-    let shown = flow::show(&api, &local, Source::Manifest, None, "env-a")
+    let shown = flow::show(&api, &local, Source::Manifest, None, None, "env-a")
         .await
         .unwrap()
         .unwrap();
