@@ -53,11 +53,11 @@ pub enum Operation {
     TracesRead,
     /// `POST /v1/contracts`
     ContractFreeze,
-    /// `POST /v1/attempts`
+    /// `POST /v1/attempts`, and `POST /v1/runs` with the next two
     AttemptWrite,
-    /// `POST /v1/evidence`
+    /// `POST /v1/evidence`, and `POST /v1/runs` with the other two
     EvidenceWrite,
-    /// `POST /v1/verdicts`
+    /// `POST /v1/verdicts`, and `POST /v1/runs` with the other two
     VerdictIssue,
     /// `POST /v1/outcomes`
     OutcomeWrite,
@@ -87,25 +87,28 @@ impl Operation {
         }
     }
 
-    /// The operation a request needs, by its method and the route it matched;
-    /// `None` for one no operation allows.
-    fn of(method: &Method, route: &str) -> Option<Self> {
+    /// The operations a request needs, all of them, by its method and the
+    /// route it matched; `None` for one no operation allows. Recording a run
+    /// writes an attempt, evidence and a verdict, so it needs what each of
+    /// their own routes does.
+    fn of(method: &Method, route: &str) -> Option<&'static [Self]> {
         if method == Method::GET || method == Method::HEAD {
             return Some(if route.starts_with("/v1/traces/") {
-                Self::TracesRead
+                &[Self::TracesRead]
             } else {
-                Self::Read
+                &[Self::Read]
             });
         }
         if method != Method::POST {
             return None;
         }
         Some(match route {
-            "/v1/contracts" => Self::ContractFreeze,
-            "/v1/attempts" => Self::AttemptWrite,
-            "/v1/evidence" => Self::EvidenceWrite,
-            "/v1/verdicts" => Self::VerdictIssue,
-            "/v1/outcomes" => Self::OutcomeWrite,
+            "/v1/contracts" => &[Self::ContractFreeze],
+            "/v1/attempts" => &[Self::AttemptWrite],
+            "/v1/evidence" => &[Self::EvidenceWrite],
+            "/v1/verdicts" => &[Self::VerdictIssue],
+            "/v1/runs" => &[Self::AttemptWrite, Self::EvidenceWrite, Self::VerdictIssue],
+            "/v1/outcomes" => &[Self::OutcomeWrite],
             _ => return None,
         })
     }
@@ -399,8 +402,8 @@ pub async fn whoami(
     })))
 }
 
-/// The route layer: the caller's credential must allow the route's
-/// operation, and every organization the request names (in its path, query
+/// The route layer: the caller's credential must allow every operation the
+/// route needs, and every organization the request names (in its path, query
 /// or body) must be the credential's, as must the environment of a write it
 /// binds. A write's principal is set to the caller's, and its body is passed
 /// on as it was checked.
@@ -456,13 +459,13 @@ async fn admit(req: Request, rid: &str) -> Result<(Request, Option<Frozen>), Res
         ApiError::new(StatusCode::FORBIDDEN, "forbidden", why, rid).into_response()
     };
     let bad = |why: String| ApiError::bad_request(why, rid).into_response();
-    let Some(op) = Operation::of(&parts.method, &route) else {
+    let Some(ops) = Operation::of(&parts.method, &route) else {
         return Err(forbid(format!(
             "no operation allows {} {route}",
             parts.method
         )));
     };
-    if !caller.operations.contains(&op) {
+    if let Some(op) = ops.iter().find(|op| !caller.operations.contains(op)) {
         return Err(forbid(format!(
             "the token's credential does not allow `{}`",
             op.name()
@@ -504,7 +507,7 @@ async fn admit(req: Request, rid: &str) -> Result<(Request, Option<Frozen>), Res
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         );
-        if op == Operation::ContractFreeze {
+        if ops == [Operation::ContractFreeze] {
             let text = |k: &str| match json.get(k) {
                 Some(Value::String(s)) => s.clone(),
                 Some(v) => v.to_string(),
@@ -541,9 +544,11 @@ async fn admit(req: Request, rid: &str) -> Result<(Request, Option<Frozen>), Res
             caller.tenant_id, caller.tenant_id, caller.tenant_id
         )));
     }
-    if let (Some(allowed), Some(env), true) =
-        (&caller.environments, &environment, op.per_environment())
-    {
+    if let (Some(allowed), Some(env), true) = (
+        &caller.environments,
+        &environment,
+        ops.iter().any(|op| op.per_environment()),
+    ) {
         if !env.as_ref().is_some_and(|e| allowed.contains(e)) {
             let list: Vec<String> = allowed.iter().map(|e| format!("`{e}`")).collect();
             let named = match env {
@@ -762,19 +767,32 @@ mod tests {
     #[test]
     fn each_route_needs_its_own_operation() {
         let post = |r| Operation::of(&Method::POST, r);
-        assert_eq!(post("/v1/contracts"), Some(Operation::ContractFreeze));
-        assert_eq!(post("/v1/attempts"), Some(Operation::AttemptWrite));
-        assert_eq!(post("/v1/evidence"), Some(Operation::EvidenceWrite));
-        assert_eq!(post("/v1/verdicts"), Some(Operation::VerdictIssue));
-        assert_eq!(post("/v1/outcomes"), Some(Operation::OutcomeWrite));
+        let one = |op: &'static Operation| Some(std::slice::from_ref(op));
+        assert_eq!(post("/v1/contracts"), one(&Operation::ContractFreeze));
+        assert_eq!(post("/v1/attempts"), one(&Operation::AttemptWrite));
+        assert_eq!(post("/v1/evidence"), one(&Operation::EvidenceWrite));
+        assert_eq!(post("/v1/verdicts"), one(&Operation::VerdictIssue));
+        assert_eq!(post("/v1/outcomes"), one(&Operation::OutcomeWrite));
         assert_eq!(post("/v1/elsewhere"), None);
         assert_eq!(Operation::of(&Method::PUT, "/v1/contracts"), None);
+        // Recording a run writes all three records, so it needs all three.
+        assert_eq!(
+            post("/v1/runs"),
+            Some(
+                &[
+                    Operation::AttemptWrite,
+                    Operation::EvidenceWrite,
+                    Operation::VerdictIssue
+                ][..]
+            )
+        );
         let get = |r| Operation::of(&Method::GET, r);
-        assert_eq!(get("/v1/evidence"), Some(Operation::Read));
-        assert_eq!(get("/v1/traces/status"), Some(Operation::TracesRead));
+        assert_eq!(get("/v1/evidence"), one(&Operation::Read));
+        assert_eq!(get("/v1/evidence/latest"), one(&Operation::Read));
+        assert_eq!(get("/v1/traces/status"), one(&Operation::TracesRead));
         assert_eq!(
             get("/v1/traces/threads/{thread_id}"),
-            Some(Operation::TracesRead)
+            one(&Operation::TracesRead)
         );
     }
 }

@@ -3,7 +3,9 @@
 //! environment, and is read back by both. The
 //! server computes each obligation's state from the admissible Evidence via the
 //! frozen schema rules, sets the decision via the gate, and persists the header
-//! and per-obligation rows in one transaction.
+//! and per-obligation rows in one transaction. A verdict issued here weighs
+//! every piece of evidence stored for the artifact; one recorded with its run
+//! ([`crate::runs`]) weighs that run's evidence only, by the same rules.
 
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{
@@ -16,7 +18,7 @@ use oss_verdict_schema::verdict::{
     Observation, EVALUATOR_VERSION,
 };
 use oss_verdict_store::{
-    ContractKey, DecisionFilter, EvidenceFilter, NewVerdict, StoredEvidence, StoredVerdict,
+    ContractKey, DecisionFilter, EvidenceFilter, NewEvidence, NewVerdict, StoredVerdict,
     VerdictObligationRow,
 };
 use serde::{Deserialize, Serialize};
@@ -48,67 +50,72 @@ fn next_action_of(d: Decision) -> Option<String> {
     }
 }
 
-pub async fn issue(
-    State(st): State<AppState>,
-    Extension(rid): Extension<RequestId>,
-    body: Result<Json<IssueVerdictRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<StoredVerdict>, ApiError> {
-    let req = ApiError::body(body, &rid.0)?;
-    if !(1..=crate::contracts::MAX_VERSION).contains(&req.version) {
+/// The frozen contract a verdict for `environment_id` judges, with its
+/// obligations, or why there is nothing to judge.
+pub(crate) async fn contract_to_judge(
+    st: &AppState,
+    key: &ContractKey,
+    environment_id: &str,
+    rid: &str,
+) -> Result<(i64, Vec<Obligation>), ApiError> {
+    if !(1..=crate::contracts::MAX_VERSION).contains(&key.version) {
         return Err(ApiError::bad_request(
             format!(
                 "version must be from 1 to {}",
                 crate::contracts::MAX_VERSION
             ),
-            &rid.0,
+            rid,
         ));
     }
-    if let Some(problem) = environment_id_problem(&req.environment_id) {
+    if let Some(problem) = environment_id_problem(environment_id) {
         return Err(ApiError::bad_request(
             format!("environment_id {problem}"),
-            &rid.0,
+            rid,
         ));
     }
-    let key = ContractKey {
-        tenant: req.tenant.clone(),
-        project: req.project.clone(),
-        thread: req.thread.clone(),
-        version: req.version,
-    };
     let contract = st
         .store
-        .get_contract(&key)
+        .get_contract(key)
         .await
-        .map_err(|e| ApiError::from_store(e, &rid.0))?
-        .ok_or_else(|| ApiError::not_found("contract not found", &rid.0))?;
-
+        .map_err(|e| ApiError::from_store(e, rid))?
+        .ok_or_else(|| ApiError::not_found("contract not found", rid))?;
     let obligations: Vec<Obligation> = serde_json::from_value(contract.obligations)
-        .map_err(|e| ApiError::corrupt("stored obligations", e, &rid.0))?;
+        .map_err(|e| ApiError::corrupt("stored obligations", e, rid))?;
     // With no mandatory obligation the gate has nothing to judge, and an accept
     // would carry no evidence at all.
     if !obligations.iter().any(|o| o.mandatory) {
         return Err(ApiError::bad_request(
             "contract has no mandatory obligations to judge",
-            &rid.0,
+            rid,
         ));
     }
+    Ok((contract.id, obligations))
+}
 
-    // Only evidence bound to this exact artifact is admissible to this verdict
-    //; the store filter enforces the artifact binding.
-    let evidence = st
-        .store
-        .query_evidence(&EvidenceFilter {
-            tenant_id: req.tenant.clone(),
-            contract_id: contract.id,
-            obligation_id: None,
-            artifact_digest: Some(req.artifact_digest.clone()),
-        })
-        .await
-        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+/// What weighing evidence against a contract's obligations gives.
+pub(crate) struct Weighed {
+    pub decision: Decision,
+    /// One row per obligation, in the contract's order, citing no evidence
+    /// yet.
+    pub rows: Vec<VerdictObligationRow>,
+    /// For each row, the positions in the evidence given of the fresh
+    /// evidence it weighed.
+    pub cited: Vec<Vec<usize>>,
+}
 
+/// Compute each obligation's state from `evidence`, all of it for the
+/// artifact under evaluation, and the decision from the states, by the frozen
+/// schema rules.
+pub(crate) fn weigh(
+    obligations: &[Obligation],
+    evidence: &[&NewEvidence],
+    environment_id: &str,
+    rid: &str,
+) -> Result<Weighed, ApiError> {
     let mut outcomes = Vec::with_capacity(obligations.len());
     let mut rows = Vec::with_capacity(obligations.len());
-    for o in &obligations {
+    let mut cited = Vec::with_capacity(obligations.len());
+    for o in obligations {
         // Only evidence from the producer the obligation actually requires is
         // weighed: a fresh view counts toward this obligation only
         // when it came from `evidence_requirement.producer`. Evidence sharing
@@ -116,30 +123,30 @@ pub async fn issue(
         // required observation, so absent the required producer the obligation
         // stays unknown rather than being flipped by unrelated rows.
         let want = o.evidence_requirement.producer.as_str();
-        let mine: Vec<&StoredEvidence> = evidence
+        let mine: Vec<(usize, &NewEvidence)> = evidence
             .iter()
-            .filter(|r| r.evidence.obligation_id == o.id)
-            .filter(|r| {
-                r.evidence.procedure_id.as_deref() == Some(want)
-                    || r.evidence.producer_identity.as_deref() == Some(want)
+            .copied()
+            .enumerate()
+            .filter(|(_, e)| e.obligation_id == o.id)
+            .filter(|(_, e)| {
+                e.procedure_id.as_deref() == Some(want)
+                    || e.producer_identity.as_deref() == Some(want)
             })
             .collect();
         let views = mine
             .iter()
-            .map(|r| {
-                let obs = &r.evidence.observation;
+            .map(|(_, e)| {
+                let obs = &e.observation;
                 // Validated on write, so an unreadable result is stored-data damage.
                 let result = Observation::deserialize(&obs["result"])
-                    .map_err(|e| ApiError::corrupt("evidence observation", e, &rid.0))?;
+                    .map_err(|e| ApiError::corrupt("evidence observation", e, rid))?;
                 Ok(EvidenceView {
                     // Fresh: the producer reported an artifact match and the
                     // environment is the evaluated one. Evidence without an
                     // environment_id is never fresh.
-                    fresh: r.evidence.artifact_match
-                        && r.evidence.environment_id.as_deref()
-                            == Some(req.environment_id.as_str()),
+                    fresh: e.artifact_match && e.environment_id.as_deref() == Some(environment_id),
                     result,
-                    complete: r.evidence.collection_status == "complete",
+                    complete: e.collection_status == "complete",
                     confidence: obs.get("confidence").and_then(|v| v.as_f64()),
                 })
             })
@@ -147,11 +154,11 @@ pub async fn issue(
         let state = obligation_state(o, &views);
 
         // Record the evidence actually weighed (the fresh views).
-        let evidence_ids: Vec<i64> = mine
+        let fresh: Vec<usize> = mine
             .iter()
             .zip(views.iter())
             .filter(|(_, v)| v.fresh)
-            .map(|(r, _)| r.id)
+            .map(|((at, _), _)| *at)
             .collect();
 
         outcomes.push(ObligationOutcome {
@@ -161,15 +168,25 @@ pub async fn issue(
         rows.push(VerdictObligationRow {
             obligation_id: o.id.clone(),
             state: state.as_str().to_string(),
-            evidence_ids,
-            reason: Some(format!(
-                "{} fresh view(s) weighed",
-                views.iter().filter(|v| v.fresh).count()
-            )),
+            evidence_ids: Vec::new(),
+            reason: Some(format!("{} fresh view(s) weighed", fresh.len())),
         });
+        cited.push(fresh);
     }
+    Ok(Weighed {
+        decision: compose(&outcomes),
+        rows,
+        cited,
+    })
+}
 
-    let decision = compose(&outcomes);
+/// The verdict to store for `decision` and its `rows`.
+pub(crate) fn new_verdict(
+    req: IssueVerdictRequest,
+    contract_id: i64,
+    decision: Decision,
+    rows: Vec<VerdictObligationRow>,
+) -> NewVerdict {
     let accepted_scope = match decision {
         Decision::Accept => Some(serde_json::json!({
             "artifact_digest": req.artifact_digest,
@@ -178,25 +195,64 @@ pub async fn issue(
         })),
         _ => None,
     };
+    NewVerdict {
+        contract_id,
+        contract_version: req.version as i32,
+        artifact_digest: req.artifact_digest,
+        environment_id: req.environment_id,
+        evaluator_version: EVALUATOR_VERSION.to_string(),
+        decision: decision.as_str().to_string(),
+        accepted_scope,
+        limitations: req.limitations,
+        next_action: next_action_of(decision),
+        runner_id: req.runner_id,
+        tenant_id: req.tenant,
+        principal_issuer: req.principal_issuer,
+        principal_subject: req.principal_subject,
+        obligations: rows,
+    }
+}
+
+pub async fn issue(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    body: Result<Json<IssueVerdictRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<StoredVerdict>, ApiError> {
+    let req = ApiError::body(body, &rid.0)?;
+    let key = ContractKey {
+        tenant: req.tenant.clone(),
+        project: req.project.clone(),
+        thread: req.thread.clone(),
+        version: req.version,
+    };
+    let (contract_id, obligations) =
+        contract_to_judge(&st, &key, &req.environment_id, &rid.0).await?;
+
+    // Only evidence bound to this exact artifact is admissible to this verdict
+    //; the store filter enforces the artifact binding.
+    let evidence = st
+        .store
+        .query_evidence(&EvidenceFilter {
+            tenant_id: req.tenant.clone(),
+            contract_id,
+            obligation_id: None,
+            artifact_digest: Some(req.artifact_digest.clone()),
+        })
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    let given: Vec<&NewEvidence> = evidence.iter().map(|e| &e.evidence).collect();
+    let Weighed {
+        decision,
+        mut rows,
+        cited,
+    } = weigh(&obligations, &given, &req.environment_id, &rid.0)?;
+    for (row, cited) in rows.iter_mut().zip(cited) {
+        row.evidence_ids = cited.into_iter().map(|at| evidence[at].id).collect();
+    }
 
     let verdict = st
         .store
-        .insert_verdict(NewVerdict {
-            contract_id: contract.id,
-            contract_version: req.version as i32,
-            artifact_digest: req.artifact_digest,
-            environment_id: req.environment_id,
-            evaluator_version: EVALUATOR_VERSION.to_string(),
-            decision: decision.as_str().to_string(),
-            accepted_scope,
-            limitations: req.limitations,
-            next_action: next_action_of(decision),
-            runner_id: req.runner_id,
-            tenant_id: req.tenant,
-            principal_issuer: req.principal_issuer,
-            principal_subject: req.principal_subject,
-            obligations: rows,
-        })
+        .insert_verdict(new_verdict(req, contract_id, decision, rows))
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(verdict))

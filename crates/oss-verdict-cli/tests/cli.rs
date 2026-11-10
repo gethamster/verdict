@@ -2064,22 +2064,15 @@ async fn conflicts_are_told_apart() {
     let dir = project_dir("conflicts", "true");
     let cases: Vec<(&str, axum::Router, i32, &str)> = vec![
         (
-            "attempt in progress",
-            rewrite(Method::POST, "/v1/attempts", |_| {
-                conflict("idempotency_in_progress")
-            }),
-            4,
-            "still handling an identical request",
-        ),
-        (
-            "attempt conflict",
-            rewrite(Method::POST, "/v1/attempts", |_| conflict("conflict")),
-            3,
-            "conflict here",
-        ),
-        (
-            "evidence conflict",
-            rewrite(Method::POST, "/v1/evidence", |_| conflict("conflict")),
+            // A conflict with no verdict to show is not a lost race.
+            "run conflict",
+            mem_app().layer(from_fn(|req: Request, next: Next| async move {
+                if req.method() == Method::POST && req.uri().path() == "/v1/runs" {
+                    conflict("conflict")
+                } else {
+                    next.run(req).await
+                }
+            })),
             3,
             "conflict here",
         ),
@@ -2093,8 +2086,8 @@ async fn conflicts_are_told_apart() {
             "retry shortly",
         ),
         (
-            "verdict in progress",
-            rewrite(Method::POST, "/v1/verdicts", |_| {
+            "run in progress",
+            rewrite(Method::POST, "/v1/runs", |_| {
                 conflict("idempotency_in_progress")
             }),
             4,
@@ -2269,7 +2262,7 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
 
     // A race: two runs of the same files in the same environment. The quick
     // one passes and issues the verdict; the slow one fails afterwards, and
-    // its failure is not weighed, so it must not exit 0.
+    // nothing of it is recorded, so it must not exit 0.
     let race = project_dir(
         "race",
         "if [ -n \\\"$SLOW_FAIL\\\" ]; then sleep 2; exit 1; fi; sleep 0.3",
@@ -2293,10 +2286,34 @@ async fn each_environment_settles_its_own_verdict_and_a_race_never_exits_0() {
     assert_eq!(slow.code, 2, "{}{}", slow.stdout, slow.stderr);
     assert!(
         slow.stderr.contains("another run issued the verdict")
-            && slow.stderr.contains("did not weigh this run's evidence"),
+            && slow.stderr.contains("nothing of this run was recorded"),
         "{}",
         slow.stderr
     );
+}
+
+#[tokio::test]
+async fn a_service_that_cannot_record_a_run_is_refused_before_any_check() {
+    // A service from before `POST /v1/runs`: its /health names no features.
+    let old = corrupt("/health", |v| {
+        v.as_object_mut().unwrap().remove("features");
+    });
+    let url = serve(old).await;
+    let ran = temp("old-service-ran").join("ran");
+    let dir = project_dir("old-service", &format!("touch {}", ran.display()));
+    assert_eq!(cli(&["freeze", "--server", &url], Some(&dir)).await.code, 0);
+    let r = cli(&["run", "--quiet", "--server", &url], Some(&dir)).await;
+    assert_eq!(r.code, 3, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("Upgrade the service") && r.stderr.contains("nothing was recorded"),
+        "{}",
+        r.stderr
+    );
+    assert!(!ran.exists(), "the check ran");
+    // Nothing was recorded, and reading needs nothing new.
+    let shown = cli(&["show", "--server", &url], Some(&dir)).await;
+    assert_eq!(shown.code, 2, "{}", shown.stderr);
 }
 
 #[cfg(unix)]

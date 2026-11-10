@@ -2,9 +2,9 @@
 
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
+    NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
     OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredOutcome, StoredVerdict, TraceAccept,
+    StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -37,13 +37,6 @@ impl MemStore {
     pub fn set_down(&self, down: bool) {
         self.down.store(down, Ordering::SeqCst);
     }
-    fn contract_in_org(&self, id: i64, tenant_id: &str) -> bool {
-        self.contracts
-            .lock()
-            .expect("lock")
-            .iter()
-            .any(|s| s.id == id && s.contract.key.tenant == tenant_id)
-    }
     fn up(&self) -> Result<(), StoreError> {
         if self.down.load(Ordering::SeqCst) {
             Err(StoreError::Unavailable("mem store is down".into()))
@@ -51,6 +44,132 @@ impl MemStore {
             Ok(())
         }
     }
+}
+
+fn conflict(why: &str) -> StoreError {
+    StoreError::Conflict(why.into())
+}
+
+fn contract_in_org(contracts: &[StoredContract], id: i64, tenant_id: &str) -> bool {
+    contracts
+        .iter()
+        .any(|s| s.id == id && s.contract.key.tenant == tenant_id)
+}
+
+// The rules the databases enforce with keys and CHECK constraints. Each
+// takes the records it reads, so a caller holding their locks can check
+// several records before storing any. Locks are always taken in the order
+// contracts, attempts, artifacts, evidence, verdicts.
+
+fn check_attempt(
+    contracts: &[StoredContract],
+    attempts: &[StoredAttempt],
+    a: &NewAttempt,
+) -> Result<(), StoreError> {
+    if !contract_in_org(contracts, a.contract_id, &a.tenant_id) {
+        return Err(conflict(
+            "attempt references a contract outside its organization",
+        ));
+    }
+    // The attempt id is unique only within an organization (PK is
+    // (tenant_id, id)); two organizations may reuse the same id.
+    if attempts
+        .iter()
+        .any(|s| s.attempt.id == a.id && s.attempt.tenant_id == a.tenant_id)
+    {
+        return Err(conflict("attempt id exists"));
+    }
+    Ok(())
+}
+
+/// Mirrors the foreign keys: the contract, attempt and artifact must all
+/// belong to the evidence's organization, and the attempt must belong to
+/// the evidence's contract. Check runs are not held in memory, so any
+/// `check_run_id` is an unknown reference here.
+fn check_evidence(
+    contracts: &[StoredContract],
+    attempts: &[StoredAttempt],
+    artifacts: &[StoredArtifact],
+    e: &NewEvidence,
+) -> Result<(), StoreError> {
+    e.validate().map_err(conflict)?;
+    if !contract_in_org(contracts, e.contract_id, &e.tenant_id) {
+        return Err(conflict(
+            "evidence references a contract outside its organization",
+        ));
+    }
+    if !attempts.iter().any(|s| {
+        s.attempt.id == e.attempt_id
+            && s.attempt.tenant_id == e.tenant_id
+            && s.attempt.contract_id == e.contract_id
+    }) {
+        return Err(conflict(
+            "evidence references an attempt outside its organization or contract",
+        ));
+    }
+    if !has_artifact(artifacts, &e.tenant_id, &e.artifact_digest) {
+        return Err(conflict(
+            "evidence references an artifact outside its organization",
+        ));
+    }
+    if e.check_run_id.is_some() {
+        return Err(conflict("unknown check run"));
+    }
+    Ok(())
+}
+
+/// The digest is unique only within an organization (PK is
+/// (tenant_id, artifact_digest)); the same digest registered by another
+/// organization is a separate artifact.
+fn has_artifact(artifacts: &[StoredArtifact], tenant_id: &str, digest: &str) -> bool {
+    artifacts
+        .iter()
+        .any(|s| s.artifact.artifact_digest == digest && s.artifact.tenant_id == tenant_id)
+}
+
+fn check_verdict(
+    contracts: &[StoredContract],
+    verdicts: &[StoredVerdict],
+    v: &NewVerdict,
+) -> Result<(), StoreError> {
+    if !contract_in_org(contracts, v.contract_id, &v.tenant_id) {
+        return Err(conflict(
+            "verdict references a contract outside its organization",
+        ));
+    }
+    if v.environment_id.is_empty() {
+        return Err(conflict(
+            "a verdict must name the environment it was judged in",
+        ));
+    }
+    let decisions = [
+        "accept",
+        "reject",
+        "gather_evidence",
+        "needs_clarification",
+        "blocked",
+    ];
+    let states = ["supported", "contradicted", "unknown", "inconclusive"];
+    if !decisions.contains(&v.decision.as_str())
+        || v.obligations
+            .iter()
+            .any(|o| !states.contains(&o.state.as_str()))
+        || v.accepted() != v.accepted_scope.is_some()
+    {
+        return Err(conflict(
+            "a verdict needs a known decision and states, and a scope exactly on accept",
+        ));
+    }
+    if verdicts.iter().any(|s| {
+        s.verdict.contract_id == v.contract_id
+            && s.verdict.contract_version == v.contract_version
+            && s.verdict.artifact_digest == v.artifact_digest
+            && s.verdict.environment_id == v.environment_id
+            && s.verdict.evaluator_version == v.evaluator_version
+    }) {
+        return Err(conflict("verdict identity exists"));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -102,20 +221,9 @@ impl Store for MemStore {
 
     async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
         self.up()?;
-        if !self.contract_in_org(a.contract_id, &a.tenant_id) {
-            return Err(StoreError::Conflict(
-                "attempt references a contract outside its organization".into(),
-            ));
-        }
+        let contracts = self.contracts.lock().expect("lock");
         let mut all = self.attempts.lock().expect("lock");
-        // The attempt id is unique only within an organization (PK is
-        // (tenant_id, id)); two organizations may reuse the same id.
-        if all
-            .iter()
-            .any(|s| s.attempt.id == a.id && s.attempt.tenant_id == a.tenant_id)
-        {
-            return Err(StoreError::Conflict("attempt id exists".into()));
-        }
+        check_attempt(&contracts, &all, &a)?;
         let s = StoredAttempt {
             attempt: a,
             started_at: chrono::Utc::now(),
@@ -139,13 +247,8 @@ impl Store for MemStore {
     async fn insert_artifact(&self, a: NewArtifact) -> Result<StoredArtifact, StoreError> {
         self.up()?;
         let mut all = self.artifacts.lock().expect("lock");
-        // The digest is unique only within an organization (PK is
-        // (tenant_id, artifact_digest)); the same digest registered by another
-        // organization is a separate artifact, not a conflict.
-        if all.iter().any(|s| {
-            s.artifact.artifact_digest == a.artifact_digest && s.artifact.tenant_id == a.tenant_id
-        }) {
-            return Err(StoreError::Conflict("artifact digest exists".into()));
+        if has_artifact(&all, &a.tenant_id, &a.artifact_digest) {
+            return Err(conflict("artifact digest exists"));
         }
         let s = StoredArtifact {
             artifact: a,
@@ -157,36 +260,11 @@ impl Store for MemStore {
 
     async fn insert_evidence(&self, e: NewEvidence) -> Result<StoredEvidence, StoreError> {
         self.up()?;
-        e.validate().map_err(|m| StoreError::Conflict(m.into()))?;
-        // Mirror the foreign keys: the contract, attempt and artifact must all
-        // belong to the evidence's organization, and the attempt must belong to
-        // the evidence's contract. Check runs are not held in memory, so any
-        // `check_run_id` is an unknown reference here.
-        if !self.contract_in_org(e.contract_id, &e.tenant_id) {
-            return Err(StoreError::Conflict(
-                "evidence references a contract outside its organization".into(),
-            ));
-        }
-        if !self.attempts.lock().expect("lock").iter().any(|s| {
-            s.attempt.id == e.attempt_id
-                && s.attempt.tenant_id == e.tenant_id
-                && s.attempt.contract_id == e.contract_id
-        }) {
-            return Err(StoreError::Conflict(
-                "evidence references an attempt outside its organization or contract".into(),
-            ));
-        }
-        if !self.artifacts.lock().expect("lock").iter().any(|s| {
-            s.artifact.artifact_digest == e.artifact_digest && s.artifact.tenant_id == e.tenant_id
-        }) {
-            return Err(StoreError::Conflict(
-                "evidence references an artifact outside its organization".into(),
-            ));
-        }
-        if e.check_run_id.is_some() {
-            return Err(StoreError::Conflict("unknown check run".into()));
-        }
+        let contracts = self.contracts.lock().expect("lock");
+        let attempts = self.attempts.lock().expect("lock");
+        let artifacts = self.artifacts.lock().expect("lock");
         let mut all = self.evidence.lock().expect("lock");
+        check_evidence(&contracts, &attempts, &artifacts, &e)?;
         let s = StoredEvidence {
             id: all.len() as i64 + 1,
             evidence: e,
@@ -237,47 +315,94 @@ impl Store for MemStore {
             .collect())
     }
 
+    async fn latest_evidence_per_procedure(
+        &self,
+        tenant_id: &str,
+        contract_id: i64,
+    ) -> Result<Vec<StoredEvidence>, StoreError> {
+        self.up()?;
+        let all = self.evidence.lock().expect("lock");
+        // Ids rise in insertion order, so a later piece replaces an earlier.
+        let mut latest: HashMap<&str, &StoredEvidence> = HashMap::new();
+        for s in all.iter() {
+            if s.evidence.tenant_id != tenant_id || s.evidence.contract_id != contract_id {
+                continue;
+            }
+            if let Some(procedure) = &s.evidence.procedure_id {
+                latest.insert(procedure, s);
+            }
+        }
+        let mut latest: Vec<StoredEvidence> = latest.into_values().cloned().collect();
+        latest.sort_by_key(|s| s.id);
+        Ok(latest)
+    }
+
+    async fn record_run(&self, run: NewRun) -> Result<StoredRun, StoreError> {
+        self.up()?;
+        // Every lock is held throughout, so nothing else is stored in
+        // between and what a refused run added can be taken back.
+        let contracts = self.contracts.lock().expect("lock");
+        let mut attempts = self.attempts.lock().expect("lock");
+        let mut artifacts = self.artifacts.lock().expect("lock");
+        let mut evidence = self.evidence.lock().expect("lock");
+        let mut verdicts = self.verdicts.lock().expect("lock");
+        let first_id = evidence.len() as i64 + 1;
+        let ids: Vec<i64> = (first_id..).take(run.evidence.len()).collect();
+        let verdict = run.verdict_citing(&ids)?;
+        check_verdict(&contracts, &verdicts, &verdict)?;
+        check_attempt(&contracts, &attempts, &run.attempt)?;
+        let now = chrono::Utc::now();
+        let (had_attempts, had_artifacts) = (attempts.len(), artifacts.len());
+        let attempt = StoredAttempt {
+            attempt: run.attempt,
+            started_at: now,
+        };
+        attempts.push(attempt.clone());
+        let a = run.artifact;
+        if !has_artifact(&artifacts, &a.tenant_id, &a.artifact_digest) {
+            artifacts.push(StoredArtifact {
+                artifact: a,
+                recorded_at: now,
+            });
+        }
+        if let Err(refused) = run
+            .evidence
+            .iter()
+            .try_for_each(|e| check_evidence(&contracts, &attempts, &artifacts, e))
+        {
+            attempts.truncate(had_attempts);
+            artifacts.truncate(had_artifacts);
+            return Err(refused);
+        }
+        let stored: Vec<StoredEvidence> = run
+            .evidence
+            .into_iter()
+            .zip(ids)
+            .map(|(e, id)| StoredEvidence {
+                id,
+                evidence: e,
+                collected_at: now,
+            })
+            .collect();
+        evidence.extend(stored.iter().cloned());
+        let verdict = StoredVerdict {
+            id: verdicts.len() as i64 + 1,
+            verdict,
+            issued_at: now,
+        };
+        verdicts.push(verdict.clone());
+        Ok(StoredRun {
+            attempt,
+            evidence: stored,
+            verdict,
+        })
+    }
+
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
         self.up()?;
-        if !self.contract_in_org(v.contract_id, &v.tenant_id) {
-            return Err(StoreError::Conflict(
-                "verdict references a contract outside its organization".into(),
-            ));
-        }
-        if v.environment_id.is_empty() {
-            return Err(StoreError::Conflict(
-                "a verdict must name the environment it was judged in".into(),
-            ));
-        }
-        // The rules the databases enforce with CHECK constraints.
-        let decisions = [
-            "accept",
-            "reject",
-            "gather_evidence",
-            "needs_clarification",
-            "blocked",
-        ];
-        let states = ["supported", "contradicted", "unknown", "inconclusive"];
-        if !decisions.contains(&v.decision.as_str())
-            || v.obligations
-                .iter()
-                .any(|o| !states.contains(&o.state.as_str()))
-            || v.accepted() != v.accepted_scope.is_some()
-        {
-            return Err(StoreError::Conflict(
-                "a verdict needs a known decision and states, and a scope exactly on accept".into(),
-            ));
-        }
+        let contracts = self.contracts.lock().expect("lock");
         let mut all = self.verdicts.lock().expect("lock");
-        if all.iter().any(|s| {
-            s.verdict.contract_id == v.contract_id
-                && s.verdict.contract_version == v.contract_version
-                && s.verdict.artifact_digest == v.artifact_digest
-                && s.verdict.environment_id == v.environment_id
-                && s.verdict.evaluator_version == v.evaluator_version
-        }) {
-            return Err(StoreError::Conflict("verdict identity exists".into()));
-        }
+        check_verdict(&contracts, &all, &v)?;
         let s = StoredVerdict {
             id: all.len() as i64 + 1,
             verdict: v,

@@ -8,9 +8,10 @@ use crate::fact::{
 };
 use crate::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract,
-    NewEvidence, NewOutcome, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
+    NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel,
     OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredOutcome, StoredVerdict, TraceAccept, VerdictObligationRow, ACCEPT,
+    StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept, VerdictObligationRow,
+    ACCEPT, VERDICT_EXISTS,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -197,6 +198,140 @@ impl PgStore {
     }
 }
 
+async fn insert_attempt_row<'c>(
+    ex: impl sqlx::PgExecutor<'c>,
+    a: &NewAttempt,
+) -> Result<StoredAttempt, StoreError> {
+    let row = sqlx::query(
+        "INSERT INTO oss_verdict.attempts
+             (id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
+              principal_subject, model_provider, model_version, generation_settings,
+              toolset_version, shim_policy_version, active_shims, environment_id,
+              input_artifact_digest, budget)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         RETURNING id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
+                   principal_subject, model_provider, model_version, generation_settings,
+                   toolset_version, shim_policy_version, active_shims, environment_id,
+                   input_artifact_digest, budget, started_at",
+    )
+    .bind(&a.id)
+    .bind(&a.thread_id)
+    .bind(a.contract_id)
+    .bind(&a.tenant_id)
+    .bind(&a.project_id)
+    .bind(&a.principal_issuer)
+    .bind(&a.principal_subject)
+    .bind(&a.model_provider)
+    .bind(&a.model_version)
+    .bind(&a.generation_settings)
+    .bind(&a.toolset_version)
+    .bind(&a.shim_policy_version)
+    .bind(&a.active_shims)
+    .bind(&a.environment_id)
+    .bind(&a.input_artifact_digest)
+    .bind(&a.budget)
+    .fetch_one(ex)
+    .await
+    .map_err(write_err)?;
+    attempt_from_row(&row)
+}
+
+/// Register an artifact unless its organization already has; the first
+/// descriptor is kept.
+async fn register_artifact<'c>(
+    ex: impl sqlx::PgExecutor<'c>,
+    a: &NewArtifact,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO oss_verdict.artifacts
+             (artifact_digest, kind, ref, thread_id, tenant_id, principal_issuer, principal_subject)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (tenant_id, artifact_digest) DO NOTHING",
+    )
+    .bind(&a.artifact_digest)
+    .bind(&a.kind)
+    .bind(&a.reference)
+    .bind(&a.thread_id)
+    .bind(&a.tenant_id)
+    .bind(&a.principal_issuer)
+    .bind(&a.principal_subject)
+    .execute(ex)
+    .await
+    .map_err(write_err)?;
+    Ok(())
+}
+
+/// Insert a verdict and its per-obligation rows, in the caller's transaction.
+async fn insert_verdict_rows(
+    tx: &mut sqlx::PgConnection,
+    v: NewVerdict,
+) -> Result<StoredVerdict, StoreError> {
+    let header = sqlx::query(
+        "INSERT INTO oss_verdict.verdicts
+             (contract_id, contract_version, artifact_digest, environment_id,
+              evaluator_version, decision, accepted_scope, limitations, next_action,
+              runner_id, tenant_id, principal_issuer, principal_subject)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         RETURNING id, issued_at",
+    )
+    .bind(v.contract_id)
+    .bind(v.contract_version)
+    .bind(&v.artifact_digest)
+    .bind(&v.environment_id)
+    .bind(&v.evaluator_version)
+    .bind(&v.decision)
+    .bind(&v.accepted_scope)
+    .bind(&v.limitations)
+    .bind(&v.next_action)
+    .bind(&v.runner_id)
+    .bind(&v.tenant_id)
+    .bind(&v.principal_issuer)
+    .bind(&v.principal_subject)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(write_err)?;
+    let id: i64 = header.try_get("id").map_err(decode)?;
+    let issued_at: chrono::DateTime<chrono::Utc> = header.try_get("issued_at").map_err(decode)?;
+    for o in &v.obligations {
+        sqlx::query(
+            "INSERT INTO oss_verdict.verdict_obligations
+                 (verdict_id, tenant_id, obligation_id, state, evidence_ids, reason)
+             VALUES ($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(&v.tenant_id)
+        .bind(&o.obligation_id)
+        .bind(&o.state)
+        .bind(&o.evidence_ids)
+        .bind(&o.reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+    }
+    Ok(StoredVerdict {
+        id,
+        verdict: v,
+        issued_at,
+    })
+}
+
+/// Insert a run's records, in the caller's transaction.
+async fn insert_run(tx: &mut sqlx::PgConnection, run: NewRun) -> Result<StoredRun, StoreError> {
+    let attempt = insert_attempt_row(&mut *tx, &run.attempt).await?;
+    register_artifact(&mut *tx, &run.artifact).await?;
+    let mut evidence = Vec::with_capacity(run.evidence.len());
+    for e in &run.evidence {
+        evidence.push(insert_evidence_row(&mut *tx, e).await?);
+    }
+    let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
+    let verdict = insert_verdict_rows(tx, run.verdict_citing(&ids)?).await?;
+    Ok(StoredRun {
+        attempt,
+        evidence,
+        verdict,
+    })
+}
+
 const VERDICT_COLUMNS: &str = "v.id, v.contract_id, v.contract_version, v.artifact_digest, \
      v.environment_id, v.evaluator_version, v.decision, v.accepted_scope, v.limitations, \
      v.next_action, v.runner_id, v.tenant_id, v.principal_issuer, v.principal_subject, v.issued_at";
@@ -351,38 +486,7 @@ impl Store for PgStore {
     }
 
     async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
-        let row = sqlx::query(
-            "INSERT INTO oss_verdict.attempts
-                 (id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
-                  principal_subject, model_provider, model_version, generation_settings,
-                  toolset_version, shim_policy_version, active_shims, environment_id,
-                  input_artifact_digest, budget)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-             RETURNING id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
-                       principal_subject, model_provider, model_version, generation_settings,
-                       toolset_version, shim_policy_version, active_shims, environment_id,
-                       input_artifact_digest, budget, started_at",
-        )
-        .bind(&a.id)
-        .bind(&a.thread_id)
-        .bind(a.contract_id)
-        .bind(&a.tenant_id)
-        .bind(&a.project_id)
-        .bind(&a.principal_issuer)
-        .bind(&a.principal_subject)
-        .bind(&a.model_provider)
-        .bind(&a.model_version)
-        .bind(&a.generation_settings)
-        .bind(&a.toolset_version)
-        .bind(&a.shim_policy_version)
-        .bind(&a.active_shims)
-        .bind(&a.environment_id)
-        .bind(&a.input_artifact_digest)
-        .bind(&a.budget)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(write_err)?;
-        attempt_from_row(&row)
+        insert_attempt_row(&self.pool, &a).await
     }
 
     async fn get_attempt(
@@ -439,22 +543,7 @@ impl Store for PgStore {
         e: NewEvidence,
     ) -> Result<StoredEvidence, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        sqlx::query(
-            "INSERT INTO oss_verdict.artifacts
-                 (artifact_digest, kind, ref, thread_id, tenant_id, principal_issuer, principal_subject)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)
-             ON CONFLICT (tenant_id, artifact_digest) DO NOTHING",
-        )
-        .bind(&a.artifact_digest)
-        .bind(&a.kind)
-        .bind(&a.reference)
-        .bind(&a.thread_id)
-        .bind(&a.tenant_id)
-        .bind(&a.principal_issuer)
-        .bind(&a.principal_subject)
-        .execute(&mut *tx)
-        .await
-        .map_err(write_err)?;
+        register_artifact(&mut *tx, &a).await?;
         let stored = insert_evidence_row(&mut *tx, &e).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(stored)
@@ -482,57 +571,74 @@ impl Store for PgStore {
         rows.iter().map(evidence_from_row).collect()
     }
 
-    async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
+    async fn latest_evidence_per_procedure(
+        &self,
+        tenant_id: &str,
+        contract_id: i64,
+    ) -> Result<Vec<StoredEvidence>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, contract_id, obligation_id, attempt_id, artifact_digest, environment_id,
+                    procedure_id, procedure_version, producer_identity, tenant_id,
+                    principal_issuer, principal_subject, check_run_id, observation, limitations,
+                    collection_status, artifact_match, collected_at
+             FROM oss_verdict.evidence
+             WHERE id IN (SELECT MAX(id) FROM oss_verdict.evidence
+                          WHERE tenant_id=$1 AND contract_id=$2 AND procedure_id IS NOT NULL
+                          GROUP BY procedure_id)
+             ORDER BY id",
+        )
+        .bind(tenant_id)
+        .bind(contract_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.iter().map(evidence_from_row).collect()
+    }
+
+    async fn record_run(&self, run: NewRun) -> Result<StoredRun, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let header = sqlx::query(
-            "INSERT INTO oss_verdict.verdicts
-                 (contract_id, contract_version, artifact_digest, environment_id,
-                  evaluator_version, decision, accepted_scope, limitations, next_action,
-                  runner_id, tenant_id, principal_issuer, principal_subject)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-             RETURNING id, issued_at",
+        // Two runs can both find no verdict here. The verdict's unique key
+        // then lets only one commit: the other waits for it at its own
+        // verdict insert, is refused there and rolls back whole.
+        let v = &run.verdict;
+        let exists = sqlx::query(
+            "SELECT 1 FROM oss_verdict.verdicts
+             WHERE contract_id=$1 AND contract_version=$2 AND artifact_digest=$3
+               AND evaluator_version=$4 AND environment_id=$5",
         )
         .bind(v.contract_id)
         .bind(v.contract_version)
         .bind(&v.artifact_digest)
-        .bind(&v.environment_id)
         .bind(&v.evaluator_version)
-        .bind(&v.decision)
-        .bind(&v.accepted_scope)
-        .bind(&v.limitations)
-        .bind(&v.next_action)
-        .bind(&v.runner_id)
-        .bind(&v.tenant_id)
-        .bind(&v.principal_issuer)
-        .bind(&v.principal_subject)
-        .fetch_one(&mut *tx)
+        .bind(&v.environment_id)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(write_err)?;
-        let id: i64 = header.try_get("id").map_err(decode)?;
-        let issued_at: chrono::DateTime<chrono::Utc> =
-            header.try_get("issued_at").map_err(decode)?;
-        for o in &v.obligations {
-            sqlx::query(
-                "INSERT INTO oss_verdict.verdict_obligations
-                     (verdict_id, tenant_id, obligation_id, state, evidence_ids, reason)
-                 VALUES ($1,$2,$3,$4,$5,$6)",
-            )
-            .bind(id)
-            .bind(&v.tenant_id)
-            .bind(&o.obligation_id)
-            .bind(&o.state)
-            .bind(&o.evidence_ids)
-            .bind(&o.reason)
-            .execute(&mut *tx)
-            .await
-            .map_err(write_err)?;
+        .map_err(read_err)
+        .map(|found| found.is_some());
+        let stored = match exists {
+            Ok(false) => insert_run(&mut tx, run).await,
+            Ok(true) => Err(StoreError::Conflict(VERDICT_EXISTS.into())),
+            Err(e) => Err(e),
+        };
+        // A refused run is taken back now, not when the connection is next
+        // used, so it holds nothing another writer waits for.
+        match stored {
+            Ok(stored) => {
+                tx.commit().await.map_err(unavailable)?;
+                Ok(stored)
+            }
+            Err(refused) => {
+                let _ = tx.rollback().await;
+                Err(refused)
+            }
         }
+    }
+
+    async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let stored = insert_verdict_rows(&mut tx, v).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(StoredVerdict {
-            id,
-            verdict: v,
-            issued_at,
-        })
+        Ok(stored)
     }
 
     async fn get_verdict(

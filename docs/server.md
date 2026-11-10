@@ -75,10 +75,12 @@ In an env file (systemd's `EnvironmentFile`, `docker run --env-file`), write it 
 | `read` | Every `GET` route but `/health`, `/v1/whoami` and the trace routes |
 | `traces:read` | Every `GET /v1/traces/...` route. Traces carry no organization, so this reads every organization's traces, whatever the credential's `tenant_id` |
 | `contract:freeze` | `POST /v1/contracts` |
-| `attempt:write` | `POST /v1/attempts` |
-| `evidence:write` | `POST /v1/evidence` |
-| `verdict:issue` | `POST /v1/verdicts` |
+| `attempt:write` | `POST /v1/attempts`; with the next two, `POST /v1/runs` |
+| `evidence:write` | `POST /v1/evidence`; with the other two, `POST /v1/runs` |
+| `verdict:issue` | `POST /v1/verdicts`; with the other two, `POST /v1/runs` |
 | `outcome:write` | `POST /v1/outcomes` |
+
+`oss-verdict run` records in one request, `POST /v1/runs`, which writes an attempt, evidence and a verdict and so needs `attempt:write`, `evidence:write` and `verdict:issue` together: lacking any one is a 403 that names it. A credential that could run before can still run, with nothing new to grant.
 
 `oss-verdict run` needs `read`, `attempt:write`, `evidence:write` and `verdict:issue`; `freeze` needs `read` and `contract:freeze`; `show` and `rate` need `read`; `traces` needs `traces:read`; `outcome` needs `outcome:write`. `run` and `freeze` first ask `GET /v1/whoami`, and stop with exit 3, before running any check and with nothing recorded, when the credential lacks one of those operations, is for another organization, or is bound to other environments.
 
@@ -116,7 +118,7 @@ With credentials:
 
 | Method | Path | Does |
 |---|---|---|
-| `GET` | `/health` | Reports the store and its migration version |
+| `GET` | `/health` | Reports the store, its migration version and, in `features`, what this service can do that an earlier one could not: `runs` means it has `POST /v1/runs` |
 | `GET` | `/v1/whoami` | The credential the token belongs to ([authentication](#authentication)) |
 | `POST` | `/v1/contracts` | Freeze a contract with its obligations |
 | `GET` | `/v1/contracts/{tenant}/{project}/{thread}/{version}` | Read a frozen contract |
@@ -124,7 +126,9 @@ With credentials:
 | `GET` | `/v1/attempts/{tenant}/{id}` | Read an attempt |
 | `POST` | `/v1/evidence` | Attach evidence to an obligation |
 | `GET` | `/v1/evidence?tenant=&contract=` | List evidence, optionally narrowed by `obligation=` and `artifact=` |
-| `POST` | `/v1/verdicts` | Issue a verdict for an artifact |
+| `GET` | `/v1/evidence/latest?tenant=&contract=` | The latest piece of evidence each check (`procedure_id`) produced for the contract, for any files in any environment: at most one per check, however many runs recorded evidence |
+| `POST` | `/v1/verdicts` | Issue a verdict for an artifact. It weighs every piece of evidence stored for the artifact |
+| `POST` | `/v1/runs` | [Record a run](#recording-a-run): its attempt, its evidence and its verdict, in one transaction |
 | `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read a verdict |
 | `GET` | `/v1/verdicts?tenant=&decision_ref=` | [List the verdicts that weighed a decision](how-it-works.md#verdicts-by-decision) |
 | `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and `principal_issuer` and `principal_subject` (with credentials, the credential's are recorded instead, and they may be left out). A verdict the organization does not have is a 404, and one that did not accept is a 400 |
@@ -137,3 +141,22 @@ With credentials:
 - Records are insert-only.
 - A malformed body is a 400 that says what is wrong ([details](how-it-works.md#requests)).
 - A 503 means the store is unavailable (`store_unavailable`), or that the service is not reading traces right now (`traces_unavailable`); retry.
+
+### Recording a run
+
+`POST /v1/runs` records a whole run in one request, and the service stores it in one transaction: the attempt, the evidence and the verdict are all stored, or none of them is. It is how `oss-verdict run` records.
+
+- What the three records share is given once, at the top of the body, so they cannot disagree: `tenant`, `project`, `thread` and `version` (the frozen contract), `artifact_digest`, `environment_id`, and `principal_issuer` and `principal_subject` (with credentials, the credential's are recorded instead).
+- `attempt` holds the attempt's own fields: `id`, and optionally `thread_id` (the contract's thread when left out) and the model and tool fields `POST /v1/attempts` takes.
+- `evidence` is a list, stored in the order given. Each piece holds `obligation_id`, `collection_status`, `artifact_match` and `observation`, and optionally `procedure_id`, `procedure_version`, `producer_identity`, `check_run_id` and `limitations`.
+- `runner_id` and optional `limitations` are the verdict's. `artifact_kind` and `artifact_ref` describe the artifact, which is registered on first reference as `POST /v1/evidence` does.
+- A field in `attempt` or in a piece of evidence other than those is a 400, so neither can name another contract, artifact, environment or principal.
+- The verdict weighs only the evidence in the request, by [the same rules](how-it-works.md#verdicts) as `POST /v1/verdicts`. Evidence stored earlier for the same artifact, such as what a run that stopped part way left through the separate routes, is not weighed, and stays stored.
+- The reply holds the stored `attempt`, `evidence` and `verdict`. Each of the verdict's obligations cites the ids its evidence was just stored under.
+- If a verdict already exists for that contract, artifact and environment, nothing is stored and the reply is the 409 `conflict` that `POST /v1/verdicts` gives. Any other refusal (a taken attempt id, malformed evidence, an obligation the contract does not have) stores nothing either.
+
+`POST /v1/attempts`, `POST /v1/evidence` and `POST /v1/verdicts` stay for API callers that record piece by piece.
+
+### Upgrading
+
+Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps working with a newer service, because the routes it uses stay. A newer `oss-verdict run` needs a service that has `POST /v1/runs`: it reads `features` from `GET /health` first, and against an older service it stops with exit 3 before any check runs, records nothing and says to upgrade the service.

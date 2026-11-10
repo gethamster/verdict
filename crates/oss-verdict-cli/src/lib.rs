@@ -39,6 +39,13 @@ pub enum Error {
          --server and unset $OSS_VERDICT_SERVER to keep records locally."
     )]
     NoService(String),
+    /// The `--server` service predates recording a run in one request.
+    #[error(
+        "the oss-verdict service at {0} is too old for this oss-verdict: it cannot record a run \
+         in one request. Upgrade the service (oss-verdict-server) to this version or newer, then \
+         run again. No check ran and nothing was recorded."
+    )]
+    OldService(String),
     /// The chosen store does not answer. Retrying may work.
     #[error("{0}")]
     StoreUnreachable(String),
