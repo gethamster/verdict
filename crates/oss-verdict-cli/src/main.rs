@@ -70,8 +70,9 @@ enum Command {
     /// Run the frozen checks on these files and get a verdict
     ///
     /// If these files already have a verdict in this environment, it is shown
-    /// and nothing runs. Checks run at the same time, so they must not share
-    /// ports, temporary files or other state; otherwise pass --jobs 1. If a
+    /// and nothing runs. Checks run one at a time unless the contract says
+    /// `parallel = true`, its promise that they share no ports, temporary
+    /// files or other state; then they run at the same time. If a
     /// check cannot run, the others are stopped and nothing is recorded: fix
     /// the cause and run again. With --fail-fast, the first fail of a check
     /// behind a mandatory obligation stops the others too, and the run
@@ -79,8 +80,8 @@ enum Command {
     /// contract and environment, so the stopped checks never run on them: to
     /// see every failure, run without --fail-fast first, or change the files.
     /// On Linux, if the kernel killed a process because memory ran out while
-    /// the checks ran, nothing is recorded either: run again with --jobs 1,
-    /// or with more memory.
+    /// the checks ran, nothing is recorded either: run again with --jobs 1
+    /// (when they ran at the same time), or with more memory.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
@@ -88,8 +89,9 @@ enum Command {
         /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
-        /// How many checks to run at once. Default: $OSS_VERDICT_JOBS, else
-        /// the number of CPUs, but no more than one per 2 GiB of memory
+        /// How many checks to run at once, when the contract says
+        /// `parallel = true`. Default: $OSS_VERDICT_JOBS, else the number of
+        /// CPUs, but no more than one per 2 GiB of memory
         #[arg(long, short, value_name = "N")]
         jobs: Option<String>,
         /// Stop at the first fail of a check behind a mandatory obligation:

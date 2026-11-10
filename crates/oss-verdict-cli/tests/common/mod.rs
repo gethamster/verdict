@@ -120,6 +120,11 @@ pub fn checks_text(checks: &[(&str, &str)]) -> String {
     text
 }
 
+/// [`checks_text`] with `parallel = true`: its checks may run at once.
+pub fn parallel_text(checks: &[(&str, &str)]) -> String {
+    checks_text(checks).replace("version = 1\n", "version = 1\nparallel = true\n")
+}
+
 /// `path` as a check's `run` can name it on every platform: with `/`, which
 /// TOML and Git for Windows' sh both read as is.
 pub fn sh_path(path: &Path) -> String {

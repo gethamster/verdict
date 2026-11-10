@@ -108,6 +108,7 @@ The frozen contract record:
 - `checks`: each check, with:
   - `id`, `run` and `timeout_secs`: its name, its `sh -c` command, and its timeout (always present).
   - `expect`: the text a pass needs in the output, when set.
+  - `parallel`: `true` on every check when the contract file says `parallel = true`, so `run` may run them at once; absent otherwise.
 - `obligations`: as frozen, each with:
   - `id`, `claim`, `kind`, `mandatory`, `applicability` and `scope`: what it promises.
   - `evidence_requirement`: what counts, with:

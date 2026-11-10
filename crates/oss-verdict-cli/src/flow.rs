@@ -8,7 +8,8 @@
 //! `run` digests the files first. Files that already have a verdict in this
 //! environment are not run again, because a verdict is final for its contract,
 //! files and environment.
-//! Otherwise every check runs once, several at once (see [`Options::jobs`]).
+//! Otherwise every check runs once: one at a time, or, when the contract
+//! froze `parallel = true`, several at once (see [`Options::jobs`]).
 //! If any check could not run, the others are stopped and nothing about the
 //! files is recorded, so fixing the cause and running again works. The same
 //! goes, on Linux, when the kernel killed a process for lack of memory while
@@ -31,7 +32,7 @@ use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
 use crate::contract::{frozen_checks, Check, Project, FILE};
 use crate::memory::{self, OomKills};
-use crate::progress::{Ending, Progress};
+use crate::progress::{Ending, Limit, Progress};
 use crate::tools::Tools;
 use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -139,8 +140,10 @@ pub struct Options {
     /// Show the checks' progress on stderr (see [`crate::progress`]) and
     /// their output as it comes, each line tagged with its check's id.
     pub echo: bool,
-    /// The most checks to run at once. They start in the order the
-    /// obligations name them; with 1, each ends before the next starts.
+    /// The most checks to run at once, for a contract frozen with
+    /// `parallel = true`; any other runs them one at a time whatever this
+    /// says. They start in the order the obligations name them; with 1, each
+    /// ends before the next starts.
     pub jobs: NonZeroUsize,
     /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`; otherwise it is
     /// [`default_jobs`], which only memory holds below the CPUs.
@@ -376,10 +379,8 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
 
     // Each frozen check runs once, however many obligations it proves, in the
     // order the obligations first name them.
-    let checks: BTreeMap<String, Check> = frozen_checks(&contract)?
-        .into_iter()
-        .map(|c| (c.id.clone(), c))
-        .collect();
+    let (checks, parallel) = frozen_checks(&contract)?;
+    let checks: BTreeMap<String, Check> = checks.into_iter().map(|c| (c.id.clone(), c)).collect();
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     // One view of PATH for the whole run: the sh, the checks' PATH and the
     // limitation naming the folders inside the files all come from it.
@@ -409,18 +410,19 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     // On Linux, the kernel's count of OOM kills in this process's cgroup,
     // before the first check starts and after the last one ends.
     let oom = OomKills::start();
-    let ran = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, opts).await;
+    let (at_once, _) = at_once(parallel, opts);
+    let ran = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, parallel, opts).await;
     // A process killed for lack of memory can turn any check's result into a
     // fail (a wrapper such as cargo or make reports the kill as its own exit
     // status) or a pass (a pipeline can hide it), so this comes first:
     // whatever the checks found, and before the files are read again.
     if let Some(kills) = oom.as_ref().and_then(OomKills::since) {
-        return Err(out_of_memory(kills, ran.err().as_ref()));
+        return Err(out_of_memory(kills, ran.err().as_ref(), at_once.get()));
     }
     let (outcomes, failed) = ran?;
     // How many checks the run allowed at once: checks that share files or
     // other state can decide differently run one at a time.
-    let jobs = opts.jobs.get().min(to_run.len());
+    let jobs = at_once.get().min(to_run.len());
     let together = (jobs > 1).then(|| {
         format!(
             "the checks ran up to {jobs} at a time, so one that shares files or other state \
@@ -603,8 +605,8 @@ impl From<Stopped<'_>> for Error {
 
 /// The error of a run during whose checks the kernel killed `kills`
 /// processes for lack of memory, and `stopped` names the check that could
-/// not run, if one stopped the run.
-fn out_of_memory(kills: u64, stopped: Option<&Stopped>) -> Error {
+/// not run, if one stopped the run. The checks ran up to `jobs` at once.
+fn out_of_memory(kills: u64, stopped: Option<&Stopped>, jobs: usize) -> Error {
     let processes = if kills == 1 {
         "1 process".to_owned()
     } else {
@@ -613,15 +615,30 @@ fn out_of_memory(kills: u64, stopped: Option<&Stopped>) -> Error {
     let check = stopped
         .map(|s| format!(", and check `{}` could not run ({})", s.id, s.why.reason))
         .unwrap_or_default();
+    let fewer = if jobs > 1 { "with --jobs 1, or " } else { "" };
     Error::Local(format!(
         "the machine ran out of memory while the checks ran: the kernel killed {processes} to \
          free memory (OOM){check}. A kill can turn a check's result into a fail or a pass, so \
-         nothing about the files was recorded. Run again with --jobs 1, or on a machine with \
-         more memory."
+         nothing about the files was recorded. Run again {fewer}on a machine with more memory."
     ))
 }
 
-/// Run `checks` in `dir`, at most `opts.jobs` at once, starting them in
+/// The most checks to run at once, and what holds it there. Running checks at
+/// once is the contract's promise that they share no state (`parallel`),
+/// never this machine's choice: without it they run one at a time, whatever
+/// `opts.jobs` says.
+fn at_once(parallel: bool, opts: &Options) -> (NonZeroUsize, Limit) {
+    if !parallel {
+        let asked = opts.jobs_given.then_some(opts.jobs.get());
+        (NonZeroUsize::MIN, Limit::Contract { asked })
+    } else if opts.jobs_given {
+        (opts.jobs, Limit::Given)
+    } else {
+        (opts.jobs, Limit::Default)
+    }
+}
+
+/// Run `checks` in `dir`, at most [`at_once`] at once, starting them in
 /// order, with their progress on stderr when `opts.echo` (see
 /// [`crate::progress`]). When one could not run, the ones still running are
 /// killed (with their process groups), no more start, and it is returned as
@@ -635,14 +652,16 @@ async fn run_checks<'a>(
     checks: &[&'a Check],
     decisive: &BTreeSet<&str>,
     dir: &Path,
+    parallel: bool,
     opts: &Options,
 ) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
-    let mut progress = Progress::begin(opts.echo, checks.len(), opts.jobs, opts.jobs_given).await;
+    let (jobs, limit) = at_once(parallel, opts);
+    let mut progress = Progress::begin(opts.echo, checks.len(), jobs, limit).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
     let mut outcomes = BTreeMap::new();
     loop {
-        while running.len() < opts.jobs.get() {
+        while running.len() < jobs.get() {
             let Some(&c) = waiting.next() else { break };
             progress.started(&c.id).await;
             running.push(async move { (c, check::run(tools, sh, c, dir, opts.echo).await) });
@@ -896,7 +915,7 @@ mod tests {
 
     #[test]
     fn running_out_of_memory_says_how_many_were_killed_and_what_to_try() {
-        let text = out_of_memory(2, None).to_string();
+        let text = out_of_memory(2, None, 2).to_string();
         assert!(text.starts_with("the machine ran out of memory while the checks ran"));
         assert!(text.contains("killed 2 processes"), "{text}");
         assert!(text.contains("--jobs 1"), "{text}");
@@ -908,7 +927,12 @@ mod tests {
             },
             others_left: false,
         };
-        let text = out_of_memory(1, Some(&stopped)).to_string();
+        // One at a time already: only more memory helps.
+        let text = out_of_memory(1, Some(&stopped), 1).to_string();
+        assert!(
+            text.ends_with("Run again on a machine with more memory."),
+            "{text}"
+        );
         assert!(
             text.contains("killed 1 process to free memory (OOM), and check `tests` could not run (stopped by SIGKILL (exit 137))"),
             "{text}"
