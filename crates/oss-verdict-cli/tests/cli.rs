@@ -779,6 +779,7 @@ async fn the_verdict_binds_the_files_as_they_were_before_the_checks() {
 }
 
 /// Every file under `dir`, at any depth.
+#[cfg(unix)]
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
