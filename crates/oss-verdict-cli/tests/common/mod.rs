@@ -143,6 +143,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         source,
         cache: None,
         echo: false,
+        brief: false,
         jobs: oss_verdict_cli::flow::default_jobs(),
         jobs_given: false,
         fail_fast: false,

@@ -32,15 +32,17 @@
 //! keys from it waits until the check's timeout), and when sh exits the rest
 //! of the job is killed.
 //!
-//! Output is scanned for `expect` as it arrives and is never kept. When it is
-//! shown, it goes to stderr a whole line at a time, each line tagged with the
-//! check's id, so the lines of checks running together never mix.
+//! Output is scanned for `expect` as it arrives, and only its last lines are
+//! kept ([`TAIL_LINES`], within [`TAIL_BYTES`]): a check that fails has them
+//! in its observation, as `output_tail`. When output is shown, it goes to
+//! stderr a whole line at a time, each line tagged with the check's id, so
+//! the lines of checks running together never mix.
 
 use crate::contract::Check;
 use crate::tools::Tools;
 use oss_verdict_schema::verdict::Observation;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -59,6 +61,26 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 /// size, so a line without an end never fills memory.
 const LINE_MAX: usize = 64 * 1024;
 
+/// How many of the last lines of a check's output are kept.
+pub const TAIL_LINES: usize = 50;
+
+/// The most bytes of output kept, newlines between the lines included. Lines
+/// are dropped from the start until the rest fits, and a single line longer
+/// than this loses its start.
+pub const TAIL_BYTES: usize = 16 * 1024;
+
+/// Which of a check's output goes to stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// None of it.
+    Nothing,
+    /// Every line, as it ends.
+    All,
+    /// Only the last lines of a check that failed or could not run, once it
+    /// has ended.
+    Failed,
+}
+
 /// An observation of the files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -71,6 +93,9 @@ pub enum Outcome {
         duration_ms: u64,
         /// Why it failed, when the exit status alone does not say.
         note: Option<String>,
+        /// The last lines it printed (see [`TAIL_LINES`]); `None` when it
+        /// printed nothing.
+        output_tail: Option<String>,
     },
 }
 
@@ -98,12 +123,16 @@ impl Outcome {
                 exit_code,
                 duration_ms,
                 note,
+                output_tail,
             } => {
                 let mut v = json!({
                     "result": Observation::Fail, "exit_code": exit_code, "duration_ms": duration_ms,
                 });
                 if let Some(n) = note {
                     v["note"] = n.as_str().into();
+                }
+                if let Some(t) = output_tail {
+                    v["output_tail"] = t.as_str().into();
                 }
                 v
             }
@@ -188,14 +217,37 @@ fn is_own_var(name: &std::ffi::OsStr) -> bool {
 
 /// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
 /// checks (see [`Tools::check_path`]) and without oss-verdict's own
-/// variables ([`OWN_VARS`]). With `echo`, each line of its output is shown on
-/// stderr as it ends, tagged with the check's id.
+/// variables ([`OWN_VARS`]). Its output goes to stderr as `show` says, each
+/// line tagged with the check's id. A fail carries the last lines of its
+/// output.
 pub async fn run(
     tools: &Tools,
     sh: &Path,
     check: &Check,
     dir: &Path,
+    show: Show,
+) -> Result<Outcome, CouldNotRun> {
+    let tail = Mutex::new(Tail::default());
+    let mut ran = run_keeping(tools, sh, check, dir, show == Show::All, &tail).await;
+    let tail = tail.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Ok(Outcome::Fail { output_tail, .. }) = &mut ran {
+        *output_tail = tail.text();
+    }
+    if show == Show::Failed && !matches!(ran, Ok(Outcome::Pass { .. })) {
+        self::show(tail.shown(&check.id)).await;
+    }
+    ran
+}
+
+/// [`run`], with every line of the output shown as it ends when `echo`, and
+/// the last of them kept in `tail`.
+async fn run_keeping(
+    tools: &Tools,
+    sh: &Path,
+    check: &Check,
+    dir: &Path,
     echo: bool,
+    tail: &Mutex<Tail>,
 ) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
@@ -271,9 +323,9 @@ pub async fn run(
         return could_not_run("its output could not be captured".into());
     };
     let needle = check.expect.as_deref().map(str::as_bytes);
-    let echo = echo.then_some(check.id.as_str());
+    let lines = || Some(Lines::new(&check.id, echo, tail));
     let mut reading = std::pin::pin!(async {
-        let (out, err) = tokio::join!(scan(stdout, needle, echo), scan(stderr, needle, echo));
+        let (out, err) = tokio::join!(scan(stdout, needle, lines()), scan(stderr, needle, lines()));
         Ok::<bool, std::io::Error>(out? || err?)
     });
 
@@ -347,6 +399,7 @@ fn classify(
             exit_code,
             duration_ms,
             note,
+            output_tail: None,
         })
     };
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
@@ -436,17 +489,16 @@ fn stopped_from_outside(signal: i32) -> Option<&'static str> {
 }
 
 /// Read to the end, reporting whether `needle` appeared. Keeps at most
-/// `needle.len() - 1` bytes, plus the line being shown when `echo` names
-/// the check, so output size never matters.
+/// `needle.len() - 1` bytes, plus the line being read when the output is cut
+/// into `lines`, so output size never matters.
 async fn scan(
     mut r: impl AsyncRead + Unpin,
     needle: Option<&[u8]>,
-    echo: Option<&str>,
+    mut lines: Option<Lines<'_>>,
 ) -> std::io::Result<bool> {
     let mut found = needle.is_none();
     let mut window: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
-    let mut lines = echo.map(Lines::new);
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
@@ -471,24 +523,90 @@ async fn scan(
     }
 }
 
-/// One stream of a check's output, cut into lines that are shown each on a
-/// line of its own, after the check's id in brackets.
+/// The last lines of a check's output, from both of its streams in the order
+/// their lines were read: at most [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes.
+#[derive(Debug, Default)]
+struct Tail {
+    lines: VecDeque<String>,
+    /// The bytes of `lines`, with a newline after each.
+    bytes: usize,
+    /// How many lines the check printed.
+    printed: u64,
+}
+
+impl Tail {
+    /// The check printed `line`. Bytes that are not UTF-8 are kept as U+FFFD.
+    fn push(&mut self, line: &[u8]) {
+        self.printed += 1;
+        let line = String::from_utf8_lossy(line);
+        // Room for the line and its newline; never cut inside a character.
+        let mut start = line.len().saturating_sub(TAIL_BYTES - 1);
+        while !line.is_char_boundary(start) {
+            start += 1;
+        }
+        let line = line[start..].to_owned();
+        self.bytes += line.len() + 1;
+        self.lines.push_back(line);
+        while self.lines.len() > TAIL_LINES || self.bytes > TAIL_BYTES {
+            let Some(dropped) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= dropped.len() + 1;
+        }
+    }
+
+    /// The kept lines as one text, with a newline between them; `None` when
+    /// the check printed nothing.
+    fn text(&self) -> Option<String> {
+        (self.printed > 0).then(|| Vec::from_iter(self.lines.iter().map(String::as_str)).join("\n"))
+    }
+
+    /// What is shown of check `id` that did not pass: its kept lines, each
+    /// after the id in brackets, under a line saying how many earlier ones
+    /// were left out, if any were.
+    fn shown(&self, id: &str) -> Vec<u8> {
+        let mut out = String::new();
+        let left_out = self.printed - self.lines.len() as u64;
+        if self.printed == 0 {
+            out = format!("oss-verdict: {id} printed nothing\n");
+        } else if left_out > 0 {
+            let kept = self.lines.len();
+            out = format!(
+                "oss-verdict: {id}: {left_out} earlier {} of its output not shown; the last \
+                 {kept} follow\n",
+                if left_out == 1 { "line" } else { "lines" },
+            );
+        }
+        for line in &self.lines {
+            out += &format!("[{id}] {line}\n");
+        }
+        out.into_bytes()
+    }
+}
+
+/// One stream of a check's output, cut into lines. Each is kept in `tail`
+/// and, when `shown`, shown on a line of its own, after the check's id in
+/// brackets.
 struct Lines<'a> {
     id: &'a str,
+    shown: bool,
+    tail: &'a Mutex<Tail>,
     /// The line so far: at most [`LINE_MAX`] bytes.
     part: Vec<u8>,
 }
 
 impl<'a> Lines<'a> {
-    fn new(id: &'a str) -> Self {
+    fn new(id: &'a str, shown: bool, tail: &'a Mutex<Tail>) -> Self {
         Self {
             id,
+            shown,
+            tail,
             part: Vec::new(),
         }
     }
 
     /// Take the next `bytes` of output; returns the lines they end, ready
-    /// to show.
+    /// to show, when they are shown.
     fn add(&mut self, mut bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         while !bytes.is_empty() {
@@ -523,8 +641,17 @@ impl<'a> Lines<'a> {
         out
     }
 
-    /// Move the line so far to `out`, tagged.
+    /// Keep the line so far in the tail and, when shown, move it to `out`,
+    /// tagged.
     fn line(&mut self, out: &mut Vec<u8>) {
+        self.tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(&self.part);
+        if !self.shown {
+            self.part.clear();
+            return;
+        }
         out.push(b'[');
         out.extend_from_slice(self.id.as_bytes());
         out.extend_from_slice(b"] ");
@@ -753,7 +880,7 @@ mod tests {
             &sh,
             &check(run, expect, timeout_secs),
             Path::new("."),
-            false,
+            Show::Nothing,
         )
         .await
     }
@@ -830,6 +957,122 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_last_lines_are_kept() {
+        let mut t = Tail::default();
+        assert_eq!(t.text(), None);
+        assert_eq!(t.shown("c"), b"oss-verdict: c printed nothing\n");
+        for i in 1..=TAIL_LINES {
+            t.push(format!("l{i}").as_bytes());
+        }
+        let all = t.text().unwrap();
+        assert_eq!(all.lines().count(), TAIL_LINES);
+        assert!(
+            all.starts_with("l1\nl2\n") && all.ends_with("\nl50"),
+            "{all}"
+        );
+        assert!(t.shown("c").starts_with(b"[c] l1\n[c] l2\n"));
+        // One more line drops the first, and what is shown says so.
+        t.push(b"l51");
+        let kept = t.text().unwrap();
+        assert!(
+            kept.starts_with("l2\n") && kept.ends_with("\nl51"),
+            "{kept}"
+        );
+        let shown = String::from_utf8(t.shown("c")).unwrap();
+        assert!(
+            shown.starts_with(
+                "oss-verdict: c: 1 earlier line of its output not shown; the last 50 follow\n\
+                 [c] l2\n"
+            ),
+            "{shown}"
+        );
+        assert!(shown.ends_with("[c] l51\n"), "{shown}");
+        // An empty line is a line, and bytes that are not UTF-8 are kept as
+        // U+FFFD.
+        let mut t = Tail::default();
+        t.push(b"");
+        t.push(b"a\xffb");
+        assert_eq!(t.text().unwrap(), "\na\u{fffd}b");
+    }
+
+    #[test]
+    fn the_kept_lines_fit_in_the_byte_limit() {
+        // Earlier lines go until the rest fits.
+        let mut t = Tail::default();
+        let line = "x".repeat(1023);
+        for _ in 0..40 {
+            t.push(line.as_bytes());
+        }
+        assert_eq!(t.lines.len(), 16);
+        assert_eq!(t.text().unwrap().len(), TAIL_BYTES - 1);
+        assert!(String::from_utf8(t.shown("c"))
+            .unwrap()
+            .starts_with("oss-verdict: c: 24 earlier lines of its output not shown; the last 16 "));
+        // A line longer than the limit loses its start, never part of a
+        // character, and is then the only one kept.
+        t.push(format!("{}end", "\u{e9}".repeat(TAIL_BYTES)).as_bytes());
+        let kept = t.text().unwrap();
+        assert_eq!(t.lines.len(), 1);
+        assert!(kept.len() < TAIL_BYTES && kept.len() + 2 >= TAIL_BYTES);
+        assert!(kept.starts_with('\u{e9}') && kept.ends_with("\u{e9}end"));
+        t.push(b"next");
+        assert_eq!(
+            t.lines.len(),
+            1,
+            "the long line no longer fits beside another"
+        );
+        assert_eq!(t.text().unwrap(), "next");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_carries_its_last_lines_and_a_passing_one_none() {
+        let print = "i=1; while [ $i -le 60 ]; do echo o$i; i=$((i + 1)); done";
+        let failed = outcome(&format!("{print}; exit 1"), None, 10).await;
+        let Ok(Outcome::Fail {
+            output_tail: Some(tail),
+            ..
+        }) = &failed
+        else {
+            panic!("{failed:?}");
+        };
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), TAIL_LINES);
+        assert_eq!((lines[0], lines[49]), ("o11", "o60"));
+        let observed = failed.as_ref().unwrap().observation(1);
+        assert_eq!(observed["output_tail"], tail.as_str());
+        // Both streams, and a last line without a newline.
+        let both = outcome("echo out; echo err >&2; printf last; exit 1", None, 10).await;
+        let Ok(Outcome::Fail {
+            output_tail: Some(tail),
+            ..
+        }) = &both
+        else {
+            panic!("{both:?}");
+        };
+        let mut lines: Vec<&str> = tail.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["err", "last", "out"]);
+
+        let silent = outcome("exit 1", None, 10).await.unwrap();
+        assert!(matches!(
+            silent,
+            Outcome::Fail {
+                output_tail: None,
+                ..
+            }
+        ));
+        assert!(silent.observation(1).get("output_tail").is_none());
+        let missing = outcome("echo 'running 0 tests'", Some("1 passed"), 10).await;
+        assert!(matches!(
+            &missing,
+            Ok(Outcome::Fail { output_tail: Some(t), .. }) if t == "running 0 tests"
+        ));
+        let passed = outcome(print, None, 10).await.unwrap();
+        assert!(matches!(passed, Outcome::Pass { .. }));
+        assert!(passed.observation(1).get("output_tail").is_none());
+    }
+
     #[tokio::test]
     async fn output_is_scanned_not_kept() {
         // A needle split across reads is found.
@@ -849,7 +1092,8 @@ mod tests {
     fn output_is_shown_a_whole_line_at_a_time() {
         // A line that arrives in pieces is shown once it ends, an empty one
         // too, and a last one without a newline at the end.
-        let mut l = Lines::new("c");
+        let tail = Mutex::new(Tail::default());
+        let mut l = Lines::new("c", true, &tail);
         assert_eq!(l.add(b"one\ntw"), b"[c] one\n");
         assert_eq!(l.add(b""), b"");
         assert_eq!(l.add(b"o\n\nthr"), b"[c] two\n[c] \n");
@@ -870,6 +1114,16 @@ mod tests {
         let shown = l.add(&long);
         assert_eq!(shown.len(), 2 * (LINE_MAX + 5), "two whole pieces");
         assert_eq!(l.end(), b"[c] w\n");
+    }
+
+    #[test]
+    fn lines_that_are_not_shown_are_still_kept() {
+        let tail = Mutex::new(Tail::default());
+        let mut l = Lines::new("c", false, &tail);
+        assert_eq!(l.add(b"one\ntw"), b"");
+        assert_eq!(l.add(b"o\nthr"), b"");
+        assert_eq!(l.end(), b"");
+        assert_eq!(tail.lock().unwrap().text().unwrap(), "one\ntwo\nthr");
     }
 
     #[tokio::test]
@@ -899,7 +1153,14 @@ mod tests {
         std::fs::write(dir.path().join("t2"), "").unwrap();
         let tools = Tools::for_files(dir.path()).unwrap();
         let sh = sh(&tools).unwrap();
-        let o = super::run(&tools, &sh, &check("./t*", None, 10), dir.path(), false).await;
+        let o = super::run(
+            &tools,
+            &sh,
+            &check("./t*", None, 10),
+            dir.path(),
+            Show::Nothing,
+        )
+        .await;
         assert_eq!(kind(&o), "pass", "{o:?}");
     }
 
@@ -921,8 +1182,8 @@ mod tests {
         let exits = check(&format!("{} echo done", beating("exits")), Some("done"), 20);
         let hangs = check(&format!("{} sleep 30", beating("hangs")), None, 3);
         let (exits, hangs) = tokio::join!(
-            super::run(&tools, &sh, &exits, dir.path(), false),
-            super::run(&tools, &sh, &hangs, dir.path(), false),
+            super::run(&tools, &sh, &exits, dir.path(), Show::Nothing),
+            super::run(&tools, &sh, &hangs, dir.path(), Show::Nothing),
         );
         assert_eq!(kind(&exits), "pass", "{exits:?}");
         assert!(

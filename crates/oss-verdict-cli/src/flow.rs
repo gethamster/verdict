@@ -149,23 +149,38 @@ fn jobs_for(cpus: NonZeroUsize, memory: Option<u64>) -> NonZeroUsize {
 /// given, else `$OSS_VERDICT_FAIL_FAST` if set, else off. The flag takes
 /// `true` or `false`; the variable `1` or `true`, `0` or `false`.
 pub fn fail_fast_or_default(fail_fast: Option<String>) -> Result<bool> {
-    if let Some(value) = fail_fast {
+    on_or_off("--fail-fast", "OSS_VERDICT_FAIL_FAST", fail_fast)
+}
+
+/// Whether to show only the output of checks that did not pass: `brief`
+/// (from `--brief`, `true` when given without a value) if given, else
+/// `$OSS_VERDICT_BRIEF` if set, else off. They take what `--fail-fast` and
+/// its variable take.
+pub fn brief_or_default(brief: Option<String>) -> Result<bool> {
+    on_or_off("--brief", "OSS_VERDICT_BRIEF", brief)
+}
+
+/// A switch that is off unless `flag` or the variable `var` turns it on:
+/// `given` (the flag's value, `true` when it had none) if given, else the
+/// variable if set.
+fn on_or_off(flag: &str, var: &str, given: Option<String>) -> Result<bool> {
+    if let Some(value) = given {
         return match value.as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(Error::Usage(format!(
-                "--fail-fast takes no value or =true (on), or =false (off), not {value:?}"
+                "{flag} takes no value or =true (on), or =false (off), not {value:?}"
             ))),
         };
     }
-    let Some(value) = std::env::var_os("OSS_VERDICT_FAIL_FAST") else {
+    let Some(value) = std::env::var_os(var) else {
         return Ok(false);
     };
     match value.to_string_lossy().as_ref() {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         value => Err(Error::Usage(format!(
-            "$OSS_VERDICT_FAIL_FAST is 1 or true (on), or 0 or false (off), not {value:?}"
+            "${var} is 1 or true (on), or 0 or false (off), not {value:?}"
         ))),
     }
 }
@@ -182,6 +197,11 @@ pub struct Options {
     /// Show the checks' progress on stderr (see [`crate::progress`]) and
     /// their output as it comes, each line tagged with its check's id.
     pub echo: bool,
+    /// With `echo`, show none of the output of a check that passed, and of
+    /// one that failed or could not run only its last lines, once it has
+    /// ended (see [`check::Show::Failed`]). Without `echo` nothing is shown
+    /// either way.
+    pub brief: bool,
     /// The most checks to run at once, for a contract frozen with
     /// `parallel = true`; any other runs them one at a time whatever this
     /// says. Those start longest first ([`longest_first`]), the others in
@@ -1285,6 +1305,11 @@ async fn run_checks<'a>(
     if checks.is_empty() {
         return Ok((BTreeMap::new(), None));
     }
+    let show = match (opts.echo, opts.brief) {
+        (false, _) => check::Show::Nothing,
+        (true, false) => check::Show::All,
+        (true, true) => check::Show::Failed,
+    };
     let mut progress = Progress::begin(opts.echo, checks.len(), jobs, limit).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
@@ -1293,7 +1318,7 @@ async fn run_checks<'a>(
         while running.len() < jobs.get() {
             let Some(&c) = waiting.next() else { break };
             progress.started(&c.id).await;
-            running.push(async move { (c, check::run(tools, sh, c, dir, opts.echo).await) });
+            running.push(async move { (c, check::run(tools, sh, c, dir, show).await) });
         }
         let beat = tokio::time::sleep_until(progress.next_beat());
         let next = tokio::select! {

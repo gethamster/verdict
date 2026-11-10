@@ -28,7 +28,20 @@ pub fn output(r: &Report, format: Format) -> String {
     }
 }
 
+/// What `show` prints: [`output`], and in Markdown also the last lines kept
+/// for each check that failed, under the obligations.
+pub fn shown(r: &Report, format: Format) -> String {
+    match format {
+        Format::Markdown => markdown_with(r, true),
+        _ => output(r, format),
+    }
+}
+
 pub fn markdown(r: &Report) -> String {
+    markdown_with(r, false)
+}
+
+fn markdown_with(r: &Report, tails: bool) -> String {
     let v = &r.verdict;
     let key = &r.contract.contract.key;
     let mut s = String::new();
@@ -86,11 +99,41 @@ pub fn markdown(r: &Report) -> String {
             j.state.as_str(),
         );
     }
+    if tails {
+        s += &output_tails(r);
+    }
     if let Some(next) = &v.verdict.next_action {
         let _ = writeln!(s, "\nNext: {}", next.replace('_', " "));
     }
     for l in &v.verdict.limitations {
         let _ = writeln!(s, "\nLimitation: {}", cell(l));
+    }
+    s
+}
+
+/// The last lines kept for each failed check the verdict weighed, each
+/// check once, in a fenced block.
+fn output_tails(r: &Report) -> String {
+    let mut s = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let weighed = r.judged.iter().flat_map(|j| &j.evidence_ids);
+    for e in weighed.filter_map(|id| r.evidence(*id)) {
+        let o = &e.evidence.observation;
+        let (Some("fail"), Some(tail)) = (o["result"].as_str(), o["output_tail"].as_str()) else {
+            continue;
+        };
+        let check = e.evidence.procedure_id.as_deref().unwrap_or("?");
+        if !seen.insert(check) {
+            continue;
+        }
+        // Longer than any run of backticks in the lines, so none ends it.
+        let fence = "`".repeat(longest_run(tail, '`').max(2) + 1);
+        let _ = writeln!(
+            s,
+            "\nThe last lines {} printed (#{}):\n\n{fence}text\n{tail}\n{fence}",
+            code(check),
+            e.id
+        );
     }
     s
 }
