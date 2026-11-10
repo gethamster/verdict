@@ -9,11 +9,13 @@
 //! environment are not run again, because a verdict is final for its contract,
 //! files and environment.
 //! Otherwise every check runs once: one at a time, or, when the contract
-//! froze `parallel = true`, several at once (see [`Options::jobs`]).
+//! froze `parallel = true`, several at once (see [`Options::jobs`]), the
+//! ones that took longest when last recorded for the contract first.
 //! If any check could not run, the others are stopped and nothing about the
 //! files is recorded, so fixing the cause and running again works. The same
 //! goes, on Linux, when the kernel killed a process for lack of memory while
-//! the checks ran (see [`crate::memory`]), whatever they found. Then it
+//! the checks ran (see [`crate::memory`]), whatever they found; when they ran
+//! at once, they first all run again, once, one at a time. Then it
 //! records a fresh attempt and one piece of evidence per obligation, in the
 //! contract's order, and asks the service for the verdict. How many checks
 //! ran at once is recorded with the evidence and, above one, as a limitation
@@ -146,8 +148,9 @@ pub struct Options {
     pub echo: bool,
     /// The most checks to run at once, for a contract frozen with
     /// `parallel = true`; any other runs them one at a time whatever this
-    /// says. They start in the order the obligations name them; with 1, each
-    /// ends before the next starts.
+    /// says. Those start longest first ([`longest_first`]), the others in
+    /// the order the obligations name them; with 1, each ends before the
+    /// next starts.
     pub jobs: NonZeroUsize,
     /// `--jobs` or `$OSS_VERDICT_JOBS` gave `jobs`; otherwise it is
     /// [`default_jobs`], which only memory holds below the CPUs.
@@ -411,17 +414,34 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             decisive.insert(id);
         }
     }
+    // Evidence and limitations keep the contract's order; only the starts
+    // are reordered, and only for checks that may run at once.
+    let mut starting = to_run.clone();
+    if parallel {
+        longest_first(&mut starting, &last_durations(api, &contract).await?);
+    }
+    let mut at_once = at_once(parallel, opts);
     // On Linux, the kernel's count of OOM kills in this process's cgroup,
     // before the first check starts and after the last one ends.
-    let oom = OomKills::start();
-    let (at_once, _) = at_once(parallel, opts);
-    let ran = run_checks(&tools, &sh, &to_run, &decisive, &p.dir, parallel, opts).await;
+    let mut oom = OomKills::start();
+    let attempt = |at_once| run_checks(&tools, &sh, &starting, &decisive, &p.dir, at_once, opts);
+    let mut ran = attempt(at_once).await;
+    let mut kills = oom.as_ref().and_then(OomKills::since);
+    // Checks that ran out of memory together may fit one at a time. Nothing
+    // was recorded, so they all run again, once, with the count taken anew.
+    if let Some(first) = retry_one_at_a_time(kills, at_once.0.get().min(to_run.len())) {
+        at_once = (NonZeroUsize::MIN, Limit::OutOfMemory { kills: first });
+        oom = OomKills::start();
+        ran = attempt(at_once).await;
+        kills = oom.as_ref().and_then(OomKills::since);
+    }
+    let (at_once, _) = at_once;
     // A process killed for lack of memory can turn any check's result into a
     // fail (a wrapper such as cargo or make reports the kill as its own exit
     // status) or a pass (a pipeline can hide it), so this comes first:
     // whatever the checks found, and before the files are read again.
-    if let Some(kills) = oom.as_ref().and_then(OomKills::since) {
-        return Err(out_of_memory(kills, ran.err().as_ref(), at_once.get()));
+    if let Some(kills) = kills {
+        return Err(out_of_memory(kills, ran.err().as_ref()));
     }
     let (outcomes, failed) = ran?;
     // How many checks the run allowed at once: checks that share files or
@@ -609,8 +629,9 @@ impl From<Stopped<'_>> for Error {
 
 /// The error of a run during whose checks the kernel killed `kills`
 /// processes for lack of memory, and `stopped` names the check that could
-/// not run, if one stopped the run. The checks ran up to `jobs` at once.
-fn out_of_memory(kills: u64, stopped: Option<&Stopped>, jobs: usize) -> Error {
+/// not run, if one stopped the run. The checks ran one at a time, at first
+/// or again ([`retry_one_at_a_time`]), so only more memory helps.
+fn out_of_memory(kills: u64, stopped: Option<&Stopped>) -> Error {
     let processes = if kills == 1 {
         "1 process".to_owned()
     } else {
@@ -619,12 +640,59 @@ fn out_of_memory(kills: u64, stopped: Option<&Stopped>, jobs: usize) -> Error {
     let check = stopped
         .map(|s| format!(", and check `{}` could not run ({})", s.id, s.why.reason))
         .unwrap_or_default();
-    let fewer = if jobs > 1 { "with --jobs 1, or " } else { "" };
     Error::Local(format!(
         "the machine ran out of memory while the checks ran: the kernel killed {processes} to \
          free memory (OOM){check}. A kill can turn a check's result into a fail or a pass, so \
-         nothing about the files was recorded. Run again {fewer}on a machine with more memory."
+         nothing about the files was recorded. Run again on a machine with more memory."
     ))
+}
+
+/// The kills of a first attempt to run again one at a time, when there is
+/// one to make: `kills` processes were killed for lack of memory while the
+/// checks ran up to `jobs` at once, and `jobs` is above one. Checks that
+/// already ran one at a time have nothing left to try.
+fn retry_one_at_a_time(kills: Option<u64>, jobs: usize) -> Option<u64> {
+    kills.filter(|_| jobs > 1)
+}
+
+/// How long each check took when last recorded for `contract`, in
+/// milliseconds: the `duration_ms` of the latest evidence each check
+/// (`procedure_id`) produced for it, for any files in any environment. A
+/// check never recorded, or whose latest evidence gives no time, has none.
+async fn last_durations(api: &Api, contract: &StoredContract) -> Result<BTreeMap<String, u64>> {
+    let what = "listing evidence";
+    let path = format!(
+        "/v1/evidence?tenant={}&contract={}",
+        segment(&contract.contract.key.tenant),
+        contract.id
+    );
+    let listed: Vec<StoredEvidence> = match api.get(&path, what).await? {
+        Some(listed) => parse(&listed, what)?,
+        None => Vec::new(),
+    };
+    let mut latest: BTreeMap<String, &StoredEvidence> = BTreeMap::new();
+    for e in &listed {
+        let Some(check) = &e.evidence.procedure_id else {
+            continue;
+        };
+        if latest.get(check).is_none_or(|l| l.id < e.id) {
+            latest.insert(check.clone(), e);
+        }
+    }
+    Ok(latest
+        .into_iter()
+        .filter_map(|(check, e)| Some((check, e.evidence.observation["duration_ms"].as_u64()?)))
+        .collect())
+}
+
+/// Order `checks`, given in the contract's order, to start: first the ones
+/// `took` has no time for (in milliseconds), then the others, longest first,
+/// so the longest check never waits behind shorter ones for a free slot.
+/// Times count in whole seconds, since less is how one run differs from the
+/// next. Checks without a time, or with the same one, keep the contract's
+/// order.
+fn longest_first(checks: &mut [&Check], took: &BTreeMap<String, u64>) {
+    checks.sort_by_key(|c| took.get(&c.id).map(|ms| std::cmp::Reverse(ms / 1000)));
 }
 
 /// The most checks to run at once, and what holds it there. Running checks at
@@ -642,24 +710,23 @@ fn at_once(parallel: bool, opts: &Options) -> (NonZeroUsize, Limit) {
     }
 }
 
-/// Run `checks` in `dir`, at most [`at_once`] at once, starting them in
-/// order, with their progress on stderr when `opts.echo` (see
-/// [`crate::progress`]). When one could not run, the ones still running are
-/// killed (with their process groups), no more start, and it is returned as
-/// the error. With `opts.fail_fast` the same happens, without an error, when
-/// a check in `decisive` fails while others are left: the outcomes are then
-/// only those of the checks that ended, and the one that failed is returned
-/// too.
+/// Run `checks` in `dir`, at most `jobs` at once (held there by `limit`),
+/// starting them in order, with their progress on stderr when `opts.echo`
+/// (see [`crate::progress`]). When one could not run, the ones still running
+/// are killed (with their process groups), no more start, and it is returned
+/// as the error. With `opts.fail_fast` the same happens, without an error,
+/// when a check in `decisive` fails while others are left: the outcomes are
+/// then only those of the checks that ended, and the one that failed is
+/// returned too.
 async fn run_checks<'a>(
     tools: &Tools,
     sh: &Path,
     checks: &[&'a Check],
     decisive: &BTreeSet<&str>,
     dir: &Path,
-    parallel: bool,
+    (jobs, limit): (NonZeroUsize, Limit),
     opts: &Options,
 ) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
-    let (jobs, limit) = at_once(parallel, opts);
     let mut progress = Progress::begin(opts.echo, checks.len(), jobs, limit).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
@@ -924,11 +991,64 @@ mod tests {
     }
 
     #[test]
+    fn checks_start_longest_first_and_unrecorded_ones_before_them() {
+        let checks: Vec<Check> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|id| Check {
+                id: (*id).into(),
+                run: "true".into(),
+                expect: None,
+                timeout_secs: 1.try_into().unwrap(),
+            })
+            .collect();
+        let order = |took: &[(&str, u64)]| {
+            let took = took.iter().map(|(id, ms)| ((*id).into(), *ms)).collect();
+            let mut checks: Vec<&Check> = checks.iter().collect();
+            longest_first(&mut checks, &took);
+            checks
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        // No history: the contract's order.
+        assert_eq!(order(&[]), "abcde");
+        // Whole seconds count: the three of about a second keep the
+        // contract's order, whichever was a little slower.
+        assert_eq!(
+            order(&[
+                ("a", 1_020),
+                ("b", 1_090),
+                ("c", 1_004),
+                ("d", 3_050),
+                ("e", 2_999)
+            ]),
+            "deabc"
+        );
+        // The ones never recorded first, in the contract's order; a time of
+        // nothing is still a time; a check no longer in the contract is
+        // ignored.
+        assert_eq!(order(&[("a", 1_500), ("c", 0), ("x", 9_000)]), "bdeac");
+    }
+
+    #[test]
+    fn only_checks_that_ran_out_of_memory_at_once_run_again_one_at_a_time() {
+        assert_eq!(retry_one_at_a_time(Some(1), 2), Some(1));
+        assert_eq!(retry_one_at_a_time(Some(3), 16), Some(3));
+        // One at a time already: there is nothing left to try.
+        assert_eq!(retry_one_at_a_time(Some(1), 1), None);
+        // No kill: the checks' results stand.
+        assert_eq!(retry_one_at_a_time(None, 2), None);
+        assert_eq!(retry_one_at_a_time(None, 1), None);
+    }
+
+    #[test]
     fn running_out_of_memory_says_how_many_were_killed_and_what_to_try() {
-        let text = out_of_memory(2, None, 2).to_string();
+        let text = out_of_memory(2, None).to_string();
         assert!(text.starts_with("the machine ran out of memory while the checks ran"));
         assert!(text.contains("killed 2 processes"), "{text}");
-        assert!(text.contains("--jobs 1"), "{text}");
+        // The checks ran one at a time, so fewer at once is nothing to try.
+        assert!(!text.contains("--jobs"), "{text}");
         assert!(!text.contains('\n'), "{text}");
         let stopped = Stopped {
             id: "tests",
@@ -937,8 +1057,7 @@ mod tests {
             },
             others_left: false,
         };
-        // One at a time already: only more memory helps.
-        let text = out_of_memory(1, Some(&stopped), 1).to_string();
+        let text = out_of_memory(1, Some(&stopped)).to_string();
         assert!(
             text.ends_with("Run again on a machine with more memory."),
             "{text}"

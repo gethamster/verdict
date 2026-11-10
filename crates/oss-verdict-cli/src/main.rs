@@ -80,8 +80,9 @@ enum Command {
     /// contract and environment, so the stopped checks never run on them: to
     /// see every failure, run without --fail-fast first, or change the files.
     /// On Linux, if the kernel killed a process because memory ran out while
-    /// the checks ran, nothing is recorded either: run again with --jobs 1
-    /// (when they ran at the same time), or with more memory.
+    /// the checks ran at the same time, they all run again, once, one at a
+    /// time. If memory ran out with one check at a time, nothing is recorded
+    /// either: run again with more memory.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]

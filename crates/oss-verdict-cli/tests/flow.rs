@@ -553,6 +553,73 @@ async fn checks_run_together_up_to_jobs_and_are_recorded_in_order() {
     assert!(records.windows(2).all(|w| w[0] == w[1]), "{records:?}");
 }
 
+#[tokio::test]
+async fn checks_that_may_run_at_once_start_longest_first_by_their_last_record() {
+    // Each check appends its id to a file outside the files as it starts.
+    let scratch = temp("longest-seen");
+    let seen = scratch.join("seen");
+    let run = |id: &str| format!("echo {id} >> {}", sh_path(&seen));
+    let checks = [("a", &*run("a")), ("b", &*run("b")), ("c", &*run("c"))];
+    let dir = temp("longest");
+    std::fs::write(dir.join(FILE), parallel_text(&checks)).unwrap();
+    let parallel = Project::load(&dir, "local").unwrap();
+    let dir = temp("longest-serial");
+    std::fs::write(dir.join(FILE), checks_text(&checks)).unwrap();
+    let serial = Project::load(&dir, "local").unwrap();
+    for (p, want) in [(&parallel, "c b a"), (&serial, "a b c")] {
+        let api = Api::memory();
+        let started = |env: &'static str| {
+            let api = &api;
+            let seen = &seen;
+            async move {
+                std::fs::write(seen, "").unwrap();
+                // One at a time, so the file holds the order they started in.
+                let o = flow::Options {
+                    jobs: 1.try_into().unwrap(),
+                    jobs_given: true,
+                    ..opts(env, Source::Manifest)
+                };
+                let r = flow::run(api, p, &o).await.unwrap();
+                assert_eq!(r.decision, Decision::Accept, "{env}");
+                // The evidence follows the contract, whatever started first.
+                let order: Vec<&str> = r
+                    .evidence
+                    .iter()
+                    .map(|e| e.evidence.obligation_id.as_str())
+                    .collect();
+                assert_eq!(order, ["a", "b", "c"], "{env}");
+                let seen = std::fs::read_to_string(seen).unwrap();
+                (r, seen.split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+        };
+        // Nothing recorded yet: the contract's order.
+        let (first, order) = started("env-a").await;
+        assert_eq!(order, "a b c");
+        // Later records, from another environment, say `c` took longest and
+        // `b` longer than `a` did in env-a.
+        let attempt = serde_json::json!({
+            "id": "att-slow", "thread_id": "t", "contract_id": first.contract.id,
+            "tenant_id": "local", "project_id": "p", "principal_issuer": "x",
+            "principal_subject": "x", "environment_id": "env-b",
+        });
+        let _ = api.post("/v1/attempts", &attempt, "test").await.unwrap();
+        for (id, ms) in [("c", 900_000), ("b", 600_000)] {
+            let evidence = serde_json::json!({
+                "contract_id": first.contract.id, "obligation_id": id,
+                "attempt_id": "att-slow", "artifact_digest": first.artifact.digest(),
+                "environment_id": "env-b", "procedure_id": id, "tenant_id": "local",
+                "principal_issuer": "x", "principal_subject": "x",
+                "observation": {"result": "pass", "duration_ms": ms},
+                "collection_status": "complete", "artifact_match": true,
+            });
+            let _ = api.post("/v1/evidence", &evidence, "test").await.unwrap();
+        }
+        // Only a contract whose checks may run at once reorders them.
+        let (_, order) = started("env-c").await;
+        assert_eq!(order, want);
+    }
+}
+
 /// Record env-b evidence for the same files directly, as another producer
 /// might.
 async fn foreign_evidence(api: &Api, contract_id: i64, digest: &str) {

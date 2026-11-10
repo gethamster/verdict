@@ -1,5 +1,7 @@
 //! What `run` shows on stderr while its checks run, unless `-q`.
 //!
+//! - When the checks run again one at a time because they ran out of memory
+//!   at once, a line saying so.
 //! - Before the first check starts, a header: how many checks will run, how
 //!   many at once, and the CPUs and memory this process sees. Then, when the
 //!   contract holds more than one check, or a request for more than one at
@@ -48,6 +50,9 @@ pub enum Limit {
     Given,
     /// The default, which only memory holds below the CPUs.
     Default,
+    /// The checks ran out of memory at once (the kernel killed `kills`
+    /// processes), so they run again one at a time.
+    OutOfMemory { kills: u64 },
 }
 
 /// The progress of one run's checks.
@@ -88,6 +93,9 @@ impl<'a> Progress<'a> {
             cpus,
         };
         if shown {
+            if let Some(note) = retry_note(limit) {
+                p.line(note).await;
+            }
             let memory = crate::memory::limit()
                 .map(|m| format!(", {}", size(m)))
                 .unwrap_or_default();
@@ -204,12 +212,26 @@ fn serial_note(checks: usize, limit: Limit) -> Option<String> {
     ))
 }
 
+/// The line before the header of checks that run again one at a time,
+/// because they ran out of memory at once.
+fn retry_note(limit: Limit) -> Option<String> {
+    let Limit::OutOfMemory { kills } = limit else {
+        return None;
+    };
+    let processes = if kills == 1 { "process" } else { "processes" };
+    Some(format!(
+        "the machine ran out of memory while the checks ran at once (the kernel killed {kills} \
+         {processes}), so nothing was recorded and they all run again, one at a time"
+    ))
+}
+
 /// The summary: how the checks ended after `wall`, and how long they
 /// `waited` for a free slot in all. When they waited, it says what would run
 /// more of them at once, by what holds `jobs` where it is (`limit`): the
-/// contract saying `parallel = true`; else, with `jobs` below the `cpus`, a
-/// higher `--jobs` when it was given, or more memory, since only memory
-/// holds the default below the CPUs; otherwise more CPUs.
+/// contract saying `parallel = true`; more memory after they ran out of it
+/// at once; else, with `jobs` below the `cpus`, a higher `--jobs` when it was
+/// given, or more memory, since only memory holds the default below the
+/// CPUs; otherwise more CPUs.
 fn summary_line(
     ending: Ending,
     wall: Duration,
@@ -232,6 +254,7 @@ fn summary_line(
             "`parallel = true` in the contract would run more of them at once, which is for \
              checks that share no files, ports or other state"
         }
+        Limit::OutOfMemory { .. } => "a machine with more memory would run them at once",
         _ if jobs >= cpus => "more CPUs would run more of them at once",
         Limit::Given => "a higher --jobs (or more CPUs) would run more of them at once",
         Limit::Default => {
@@ -364,6 +387,44 @@ mod tests {
         // A contract that opted in is never told to.
         assert_eq!(serial_note(4, Limit::Given), None);
         assert_eq!(serial_note(4, Limit::Default), None);
+    }
+
+    #[test]
+    fn checks_run_again_for_lack_of_memory_say_so_and_never_suggest_jobs() {
+        assert_eq!(
+            retry_note(Limit::OutOfMemory { kills: 1 }).as_deref(),
+            Some(
+                "the machine ran out of memory while the checks ran at once (the kernel killed 1 \
+                 process), so nothing was recorded and they all run again, one at a time"
+            )
+        );
+        let two = retry_note(Limit::OutOfMemory { kills: 2 }).unwrap();
+        assert!(two.contains("killed 2 processes"), "{two}");
+        for limit in [
+            Limit::Given,
+            Limit::Default,
+            Limit::Contract { asked: Some(2) },
+        ] {
+            assert_eq!(retry_note(limit), None);
+        }
+        // They are not told how the contract opts in, and whatever the CPUs,
+        // only memory would run them at once.
+        let limit = Limit::OutOfMemory { kills: 1 };
+        assert_eq!(serial_note(2, limit), None);
+        for cpus in [1, 16] {
+            assert_eq!(
+                summary_line(
+                    Ending::Done,
+                    Duration::from_secs(9),
+                    Duration::from_secs(6),
+                    1,
+                    limit,
+                    cpus
+                ),
+                "done in 9.0s; checks waited 6.0s in all for a free slot; a machine with more \
+                 memory would run them at once"
+            );
+        }
     }
 
     #[test]
