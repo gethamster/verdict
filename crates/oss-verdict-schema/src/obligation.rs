@@ -460,8 +460,11 @@ mod tests {
             assert!(crate::digest::contract_digest(&contract_with(o)).is_err());
         }
         let longest = "d".repeat(MAX_DECISION_REF_LEN);
+        // A decision_ref is an opaque label: a decision record's id, such as
+        // a UUID, a path or a URL all do.
         for good in [
             "D-1",
+            "0190f3a2-7c1e-7b4d-9f6a-2b8c4d5e6f70",
             "docs/adr/0007 redact logs.md",
             "https://x.example/i/1?a=b#c",
             longest.as_str(),

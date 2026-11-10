@@ -31,6 +31,16 @@
 //! stops the others too; the checks that ended are recorded, and the
 //! obligations of the ones that did not have no evidence.
 //!
+//! A frozen contract holds the SHA-256 of every file its checks list
+//! (`files`). `run` compares them with the project's files before any check
+//! runs, and refuses when one differs, so a script a check calls is as fixed
+//! as the contract.
+//!
+//! [`run_all`] judges the files against several contracts, the standing one
+//! and the change contracts, one after another: each as `run` does, with its
+//! own verdict, after all of them were found frozen and the files digested
+//! once.
+//!
 //! A [`Report`] holds the service's records as it returned them, plus this
 //! run's notes. A run *settles* its verdict only when the verdict weighed the
 //! evidence this run stored; otherwise (another run issued it first, so this
@@ -40,11 +50,14 @@
 use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
 use crate::check::{self, Outcome, PROCEDURE_VERSION};
-use crate::contract::{frozen_checks, Check, Project, FILE};
+use crate::contract::{frozen_checks, Check, Project, Unpinned};
 use crate::memory::{self, OomKills};
 use crate::progress::{Ending, Limit, Progress};
 use crate::tools::Tools;
-use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
+use crate::{
+    exit_code, Error, Result, EXIT_ACCEPT, EXIT_ERROR, EXIT_REJECT, EXIT_UNAVAILABLE,
+    EXIT_UNDECIDED,
+};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
@@ -310,24 +323,37 @@ async fn preflight(
 /// Freeze the contract file, or confirm the frozen one is identical. Returns
 /// the stored contract.
 pub async fn freeze(api: &Api, p: &Project) -> Result<StoredContract> {
+    // The files the checks list are read here, before anything is asked of
+    // the service.
+    let request = p.freeze_request()?;
     preflight(api, p, "freeze", &FREEZE_NEEDS, None).await?;
     // A conflict means another contract holds this key; it is compared below.
     let _ = api
-        .post(
-            "/v1/contracts",
-            &p.freeze_request(),
-            "freezing the contract",
-        )
+        .post("/v1/contracts", &request, "freezing the contract")
         .await?;
     let (stored, _) = get_contract(api, p).await?.ok_or_else(|| Error::Protocol {
         what: "freezing the contract",
         detail: "the service accepted the contract but cannot find it".into(),
     })?;
-    if !p.matches(&stored)? {
+    if stored.contract.digest != p.digest_of(&request.input)? {
+        // The same contract file, with a listed file that changed since.
+        if let (true, Some(file)) = (p.matches(&stored)?, p.unpinned(&stored)?.first()) {
+            return Err(Error::Usage(format!(
+                "{} is already frozen, and `{}`, which its check `{}` lists, {}. A frozen \
+                 contract never changes: restore the file, or bump `version` in {} and freeze \
+                 again.",
+                p.label(),
+                file.path,
+                file.check,
+                file.how,
+                p.file
+            )));
+        }
         return Err(Error::Usage(format!(
             "{} is already frozen with different content. A frozen contract never changes: \
-             bump `version` in {FILE} and freeze again.",
-            p.label()
+             bump `version` in {} and freeze again.",
+            p.label(),
+            p.file
         )));
     }
     Ok(stored)
@@ -349,17 +375,43 @@ async fn frozen(api: &Api, p: &Project, opts: &Options) -> Result<(StoredContrac
     })?;
     if !p.matches(&stored)? {
         return Err(Error::Usage(format!(
-            "{FILE} differs from the frozen {}. Restore it, or bump `version` and run \
+            "{} differs from the frozen {}. Restore it, or bump `version` and run \
              `oss-verdict freeze` for the new contract.",
+            p.file,
             p.label()
         )));
+    }
+    if let Some(e) = unpinned(p, &p.unpinned(&stored)?) {
+        return Err(e);
     }
     Ok((stored, raw))
 }
 
+/// The error of a run whose contract froze `files` that the project folder
+/// no longer holds as they were frozen, if there are any.
+fn unpinned(p: &Project, files: &[Unpinned]) -> Option<Error> {
+    let list: Vec<String> = files
+        .iter()
+        .map(|f| format!("`{}` (check `{}`) {}", f.path, f.check, f.how))
+        .collect();
+    let (it, file) = match files {
+        [] => return None,
+        [_] => ("it", "the file"),
+        _ => ("them", "the files"),
+    };
+    Some(Error::Usage(format!(
+        "{} froze the files its checks list, and {}. No check ran and nothing was recorded. \
+         Restore {file}, or to judge with {it} as now, bump `version` in {} and run `oss-verdict \
+         freeze` for the new contract.",
+        p.label(),
+        list.join("; "),
+        p.file
+    )))
+}
+
 /// The artifact, digested off the async runtime so a long walk cannot block
 /// signal handling.
-async fn digest(p: &Project, source: Source, cache: Option<&Path>) -> Result<Artifact> {
+pub async fn digest(p: &Project, source: Source, cache: Option<&Path>) -> Result<Artifact> {
     let (dir, cache) = (p.dir.clone(), cache.map(Path::to_owned));
     tokio::task::spawn_blocking(move || artifact::digest_with(&dir, source, cache.as_deref()))
         .await
@@ -395,15 +447,39 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
 }
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
+    can_run(api, p, opts).await?;
+    let ready = frozen(api, p, opts).await?;
+    let artifact = files(p, opts).await?;
+    judge(api, p, opts, ready, artifact).await
+}
+
+/// Refuse, before any check runs, a run the service could not record or the
+/// token's credential does not allow.
+async fn can_run(api: &Api, p: &Project, opts: &Options) -> Result<()> {
     api.can_record_runs().await?;
     match &opts.redo {
-        None => preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?,
-        Some(_) => preflight(api, p, "redo a verdict", &REDO_NEEDS, Some(&opts.env)).await?,
+        None => preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await,
+        Some(_) => preflight(api, p, "redo a verdict", &REDO_NEEDS, Some(&opts.env)).await,
     }
-    let (contract, contract_raw) = frozen(api, p, opts).await?;
-    let artifact = digest(p, opts.source, opts.cache.as_deref())
+}
+
+/// The files a run judges, digested before its checks.
+async fn files(p: &Project, opts: &Options) -> Result<Artifact> {
+    digest(p, opts.source, opts.cache.as_deref())
         .await
-        .map_err(|e| nothing_recorded(e, false))?;
+        .map_err(|e| nothing_recorded(e, false))
+}
+
+/// Judge `artifact`, the project's files as [`files`] digested them, against
+/// the frozen contract [`frozen`] found: show the verdict they have, or run
+/// the checks and record one.
+async fn judge(
+    api: &Api,
+    p: &Project,
+    opts: &Options,
+    (contract, contract_raw): (StoredContract, Value),
+    artifact: Artifact,
+) -> Result<Report> {
     let judged = get_verdict(api, p, artifact.digest(), &opts.env).await?;
     // A redo replaces the verdict that counts now: the newest revision.
     let redo = match (&opts.redo, &judged) {
@@ -665,6 +741,117 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     Ok(r)
 }
 
+/// How one contract of `run --all` or `show --all` ended.
+#[derive(Debug)]
+pub enum Ended {
+    /// It has a verdict, which a run may not have settled.
+    Judged(Box<Report>),
+    /// `show --all`: the files have no verdict for it, for the reason given.
+    NoVerdict(String),
+    /// It could not be judged or shown.
+    Failed(Error),
+    /// `run --all --fail-fast`: an earlier contract did not accept, so this
+    /// one's checks never ran.
+    NotJudged,
+}
+
+impl Ended {
+    /// What the contract's line says after its name: the decision (`accept`,
+    /// `reject`, `gather_evidence`, `needs_clarification` or `blocked`),
+    /// `undecided` for a verdict the run did not settle, `no verdict`,
+    /// `error`, `unavailable` or `not judged`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Judged(r) if r.settled => r.decision.as_str(),
+            Self::Judged(_) => "undecided",
+            Self::NoVerdict(_) => "no verdict",
+            Self::Failed(e) if e.exit_code() == EXIT_UNAVAILABLE => "unavailable",
+            Self::Failed(_) => "error",
+            Self::NotJudged => "not judged",
+        }
+    }
+
+    /// What the contract alone would exit with.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Judged(r) => r.exit_code(),
+            Self::NoVerdict(_) | Self::NotJudged => EXIT_UNDECIDED,
+            Self::Failed(e) => e.exit_code(),
+        }
+    }
+}
+
+/// The exit code of a command over several contracts, from each one's own:
+/// 0 only when every one accepts; 1 when any rejects; otherwise the worst of
+/// the others, where an error (3) is worse than unavailable (4), which is
+/// worse than undecided (2). No contracts is an error.
+pub fn exit_code_of_all(codes: impl IntoIterator<Item = i32>) -> i32 {
+    let codes: BTreeSet<i32> = codes.into_iter().collect();
+    if codes.iter().eq([&EXIT_ACCEPT]) {
+        return EXIT_ACCEPT;
+    }
+    [EXIT_REJECT, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_UNDECIDED]
+        .into_iter()
+        .find(|code| codes.contains(code))
+        .unwrap_or(EXIT_ERROR)
+}
+
+/// `run --all`: judge the project's files against each of `projects`, its
+/// contracts, in order, each as [`run`] does and with a verdict of its own.
+///
+/// Before any check of any contract runs, every contract must be frozen as
+/// its file says, with the files its checks list unchanged; an error then is
+/// returned, and nothing ran or was recorded. The files are digested once,
+/// for all the contracts: a contract whose checks change them stops as an
+/// error, as in [`run`], so the digest holds for the next. `each` is told
+/// how every contract ended, as soon as it has; a contract that could not be
+/// judged does not stop the others. With [`Options::fail_fast`], the
+/// contracts after the first that does not accept are not judged. Returns
+/// [`exit_code_of_all`] of them.
+pub async fn run_all(
+    api: &Api,
+    projects: &[Project],
+    opts: &Options,
+    each: &mut dyn FnMut(&Project, &Ended) -> Result<()>,
+) -> Result<i32> {
+    let Some(first) = projects.first() else {
+        return Err(Error::Usage("there is no contract to judge".into()));
+    };
+    if opts.redo.is_some() {
+        return Err(Error::Usage(
+            "a redo is of one contract's verdict: pass that contract, not all of them. No \
+             check ran and nothing was recorded."
+                .into(),
+        ));
+    }
+    // One token, organization and environment for them all.
+    can_run(api, first, opts).await?;
+    let mut ready = Vec::with_capacity(projects.len());
+    for p in projects {
+        ready.push(frozen(api, p, opts).await?);
+    }
+    let artifact = files(first, opts).await?;
+    let mut codes = Vec::with_capacity(projects.len());
+    let mut stopped = false;
+    for (p, ready) in projects.iter().zip(ready) {
+        let ended = if stopped {
+            Ended::NotJudged
+        } else {
+            if opts.echo {
+                eprintln!("oss-verdict: judging {}", p.label());
+            }
+            match judge(api, p, opts, ready, artifact.clone()).await {
+                Ok(report) => Ended::Judged(Box::new(report)),
+                Err(e) => Ended::Failed(e),
+            }
+        };
+        stopped |= opts.fail_fast && ended.exit_code() != EXIT_ACCEPT;
+        each(p, &ended)?;
+        codes.push(ended.exit_code());
+    }
+    Ok(exit_code_of_all(codes))
+}
+
 /// A check that could not run, which stopped the run.
 struct Stopped<'a> {
     id: &'a str,
@@ -890,7 +1077,8 @@ pub async fn show_artifact(
     r.settled = true;
     if !p.matches(&r.contract)? {
         r.notes.push(format!(
-            "{FILE} differs from the frozen {}; this shows what was judged.",
+            "{} differs from the frozen {}; this shows what was judged.",
+            p.file,
             p.label()
         ));
     }
@@ -1058,6 +1246,7 @@ mod tests {
                 run: "true".into(),
                 expect: None,
                 timeout_secs: 1.try_into().unwrap(),
+                files: Vec::new(),
             })
             .collect();
         let order = |took: &[(&str, u64)]| {

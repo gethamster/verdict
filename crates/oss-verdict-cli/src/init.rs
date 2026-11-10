@@ -204,6 +204,7 @@ mod tests {
             dir: PathBuf::from("."),
             tenant: "local".into(),
             contract: ContractFile::parse(&template(kind, "my-project")).unwrap(),
+            file: FILE.into(),
         }
         .digest()
         .unwrap()

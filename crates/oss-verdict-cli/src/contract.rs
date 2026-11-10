@@ -1,6 +1,10 @@
 //! The contract file, `.oss-verdict/contract.toml`: checks (commands that
 //! produce evidence) and the obligations they prove.
 //!
+//! A project has one standing contract, and may hold a contract for each
+//! change beside it, at `.oss-verdict/changes/<name>/contract.toml`
+//! ([`Project::load_all`]).
+//!
 //! The file names a contract by project, thread and version; the tenant comes
 //! from the connection (`--tenant`). Defaults are part of the file format and
 //! never change, so the same file always freezes to the same contract.
@@ -14,11 +18,18 @@ use oss_verdict_server::contracts::FreezeRequest;
 use oss_verdict_store::StoredContract;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
+/// The standing contract, from the project folder.
 pub const FILE: &str = ".oss-verdict/contract.toml";
+/// The folder of change contracts, from the project folder: one folder per
+/// change, each holding a [`CHANGE_FILE`].
+pub const CHANGES: &str = ".oss-verdict/changes";
+/// A change contract's file name in its folder.
+pub const CHANGE_FILE: &str = "contract.toml";
 
 /// A parsed and validated contract file. [`ContractFile::parse`] is the only
 /// way to make one.
@@ -60,7 +71,7 @@ struct Raw {
 
 /// A command whose result is evidence. It runs with `sh -c` in the project
 /// directory. Serialized as it is frozen with the contract (see
-/// [`Project::input`] for what `parallel = true` adds).
+/// [`Project::input`] for what `parallel = true` and `files` add).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
@@ -75,6 +86,23 @@ pub struct Check {
     /// contract.
     #[serde(default = "default_timeout")]
     pub timeout_secs: NonZeroU64,
+    /// Files the check depends on, such as a script it runs: paths from the
+    /// project folder, with `/`. `freeze` stores each one's SHA-256 with the
+    /// contract, and `run` refuses when one no longer has it. Left out when
+    /// empty, so a contract without any freezes as it did before `files`
+    /// existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+/// A file a check lists, as it is frozen with the contract.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenFile {
+    /// As the check lists it.
+    pub path: String,
+    /// Of the file's bytes, in hex.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +171,24 @@ fn segment_ok(what: &str, v: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Why a check may not list `path` in `files`, if it may not: only a path
+/// that stays in the project folder, whatever is on disk.
+fn listed_path_problem(path: &str) -> Option<&'static str> {
+    use std::path::Component;
+    let p = Path::new(path);
+    if path.is_empty() {
+        Some("is empty")
+    } else if path.contains('\\') || path.chars().any(char::is_control) {
+        Some("holds a `\\` or a control character; write it with `/`")
+    } else if p.is_absolute() || path.starts_with('/') {
+        Some("is absolute; list files by their path from the project folder")
+    } else if !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        Some("holds `.`, `..` or a drive; list files by their path from the project folder")
+    } else {
+        None
+    }
+}
+
 impl ContractFile {
     /// Parse and validate.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
@@ -177,6 +223,15 @@ impl ContractFile {
                     "check `{}`: `expect` must not be empty; leave it out instead",
                     c.id
                 ));
+            }
+            let mut files = HashSet::new();
+            for f in &c.files {
+                if let Some(problem) = listed_path_problem(f) {
+                    return Err(format!("check `{}`: the file {f:?} {problem}", c.id));
+                }
+                if !files.insert(f.as_str()) {
+                    return Err(format!("check `{}` lists the file `{f}` twice", c.id));
+                }
             }
         }
         let mut obligations = HashSet::new();
@@ -238,11 +293,26 @@ pub struct Project {
     pub dir: PathBuf,
     pub tenant: String,
     pub contract: ContractFile,
+    /// The contract file, as messages name it: from the project folder for
+    /// the standing contract and the change contracts.
+    pub file: String,
+}
+
+/// A listed file that no longer is the one frozen with its contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unpinned {
+    pub check: String,
+    pub path: String,
+    /// What it is now: `differs from the file frozen with the contract`,
+    /// or why it cannot be read.
+    pub how: String,
 }
 
 impl Project {
     pub fn load(dir: &Path, tenant: &str) -> Result<Self> {
-        Self::load_from(dir, &dir.join(FILE), tenant)
+        let mut p = Self::load_from(dir, &dir.join(FILE), tenant)?;
+        p.file = FILE.into();
+        Ok(p)
     }
 
     /// A project whose contract file lives elsewhere.
@@ -257,6 +327,47 @@ impl Project {
         Self::from_text(dir, &text, &path.display().to_string(), tenant)
     }
 
+    /// The standing contract, then every change contract in the order of
+    /// their folders' names: each `.oss-verdict/changes/<name>/contract.toml`.
+    /// A folder there without a contract is refused, so a contract cannot be
+    /// set aside by renaming it, as are two contracts for one project and
+    /// thread.
+    pub fn load_all(dir: &Path, tenant: &str) -> Result<Vec<Self>> {
+        let mut all = vec![Self::load(dir, tenant)?];
+        for file in change_files(dir)? {
+            let mut p = Self::load_from(dir, &dir.join(&file), tenant)?;
+            p.file = file;
+            all.push(p);
+        }
+        distinct(&all)?;
+        Ok(all)
+    }
+
+    /// [`Project::load_all`] from contract files already read, for example
+    /// from a commit: `(path from the project folder, text)` each, in any
+    /// order. `origin` says where they came from in errors (` in REV`).
+    pub fn all_from_texts(
+        dir: &Path,
+        files: &[(String, String)],
+        origin: &str,
+        tenant: &str,
+    ) -> Result<Vec<Self>> {
+        let mut files: Vec<&(String, String)> = files.iter().collect();
+        // The standing contract first, then the changes by name.
+        files.sort_by_key(|(path, _)| (path != FILE, path.clone()));
+        if files.first().map(|(path, _)| path.as_str()) != Some(FILE) {
+            return Err(Error::Usage(format!("there is no {FILE}{origin}")));
+        }
+        let mut all = Vec::with_capacity(files.len());
+        for (path, text) in files {
+            let mut p = Self::from_text(dir, text, &format!("{path}{origin}"), tenant)?;
+            p.file = path.clone();
+            all.push(p);
+        }
+        distinct(&all)?;
+        Ok(all)
+    }
+
     /// A project whose contract file's text is already read, for example from
     /// a commit. `name` says where it came from in errors.
     pub fn from_text(dir: &Path, text: &str, name: &str, tenant: &str) -> Result<Self> {
@@ -267,23 +378,57 @@ impl Project {
             dir: dir.to_owned(),
             tenant: tenant.to_owned(),
             contract,
+            file: name.to_owned(),
         })
     }
 
-    /// The contract as the schema digests it. The service keeps the checks
-    /// as it is given them, so `parallel = true` is frozen there: as
-    /// `"parallel": true` on every check (a contract has at least one).
-    /// Without it nothing is added, so the contract freezes as it did before
-    /// `parallel` existed.
-    pub fn input(&self) -> ContractInput {
+    /// The contract as the schema digests it, with the files its checks list
+    /// read from the project folder now. The service keeps the checks as it
+    /// is given them, so two things are frozen there:
+    ///
+    /// - `parallel = true`, as `"parallel": true` on every check (a contract
+    ///   has at least one);
+    /// - a check's `files`, as `"files": [{"path", "sha256"}, …]` on that
+    ///   check, in the order it lists them.
+    ///
+    /// Without either nothing is added, so the contract freezes as it did
+    /// before they existed. A listed file that is missing, is not a regular
+    /// file or leaves the project folder is refused.
+    pub fn input(&self) -> Result<ContractInput> {
+        self.input_with(|check, path| {
+            hash_listed(&self.dir, path).map_err(|why| {
+                Error::Usage(format!(
+                    "{}: check `{}` lists the file `{path}`, which {why}. Nothing was frozen.",
+                    self.file, check.id
+                ))
+            })
+        })
+    }
+
+    /// [`Project::input`], with each listed file's SHA-256 from `sha256`.
+    fn input_with(&self, sha256: impl Fn(&Check, &str) -> Result<String>) -> Result<ContractInput> {
         let c = &self.contract;
         let mut checks = serde_json::to_value(&c.checks).expect("checks serialize");
-        if c.parallel {
-            for check in checks.as_array_mut().into_iter().flatten() {
-                check[PARALLEL] = true.into();
+        for (check, frozen) in c
+            .checks
+            .iter()
+            .zip(checks.as_array_mut().into_iter().flatten())
+        {
+            if c.parallel {
+                frozen[PARALLEL] = true.into();
+            }
+            if !check.files.is_empty() {
+                let mut files = Vec::with_capacity(check.files.len());
+                for path in &check.files {
+                    files.push(FrozenFile {
+                        path: path.clone(),
+                        sha256: sha256(check, path)?,
+                    });
+                }
+                frozen[FILES] = serde_json::to_value(files).expect("files serialize");
             }
         }
-        ContractInput {
+        Ok(ContractInput {
             tenant: self.tenant.clone(),
             project: c.project.clone(),
             thread: c.thread.clone(),
@@ -292,25 +437,64 @@ impl Project {
             obligations: c.obligations(),
             decision_refs: c.decision_refs.clone(),
             content_hashes: BTreeMap::new(),
-        }
+        })
     }
 
     /// The body of `POST /v1/contracts`.
-    pub fn freeze_request(&self) -> FreezeRequest {
-        FreezeRequest {
-            input: self.input(),
+    pub fn freeze_request(&self) -> Result<FreezeRequest> {
+        Ok(FreezeRequest {
+            input: self.input()?,
             author_model: self.contract.author.clone(),
-        }
+        })
     }
 
-    /// The digest this file freezes to.
+    /// The digest this file freezes to, with the listed files as they are
+    /// now.
     pub fn digest(&self) -> Result<String> {
-        contract_digest(&self.input()).map_err(|e| Error::Usage(format!("{FILE}: {e}")))
+        self.digest_of(&self.input()?)
     }
 
-    /// Whether `stored` is exactly the contract this file freezes to.
+    /// The digest `input`, made from this file, freezes to.
+    pub fn digest_of(&self, input: &ContractInput) -> Result<String> {
+        contract_digest(input).map_err(|e| Error::Usage(format!("{}: {e}", self.file)))
+    }
+
+    /// Whether `stored` is the contract this file froze to: the same file,
+    /// listing the same files. It reads nothing from disk, so it says
+    /// nothing about what the listed files hold now; that is
+    /// [`Project::unpinned`].
     pub fn matches(&self, stored: &StoredContract) -> Result<bool> {
-        Ok(stored.contract.digest == self.digest()?)
+        let frozen = frozen_files(stored)?;
+        let input = self.input_with(|check, path| {
+            // A file the frozen check does not list has no hash to take, so
+            // the digests differ.
+            Ok(frozen
+                .iter()
+                .find(|(id, f)| *id == check.id && f.path == path)
+                .map(|(_, f)| f.sha256.clone())
+                .unwrap_or_default())
+        })?;
+        Ok(stored.contract.digest == self.digest_of(&input)?)
+    }
+
+    /// The files `stored` froze that the project folder no longer holds as
+    /// they were frozen: changed, missing or unreadable.
+    pub fn unpinned(&self, stored: &StoredContract) -> Result<Vec<Unpinned>> {
+        Ok(frozen_files(stored)?
+            .into_iter()
+            .filter_map(|(check, f)| {
+                let how = match hash_listed(&self.dir, &f.path) {
+                    Ok(now) if now == f.sha256 => return None,
+                    Ok(_) => "differs from the file frozen with the contract".to_owned(),
+                    Err(why) => format!("was frozen with the contract and now {why}"),
+                };
+                Some(Unpinned {
+                    check,
+                    path: f.path,
+                    how,
+                })
+            })
+            .collect())
     }
 
     /// `/{tenant}/{project}/{thread}/{version}`, encoded.
@@ -334,15 +518,40 @@ impl Project {
 
 /// The key a frozen check carries when its contract says `parallel = true`.
 const PARALLEL: &str = "parallel";
+/// The key a frozen check carries when it lists files.
+const FILES: &str = "files";
 
 /// The checks a stored contract froze, and whether it froze them with
 /// `parallel = true`: every one of them says so.
 pub fn frozen_checks(stored: &StoredContract) -> Result<(Vec<Check>, bool)> {
+    let frozen = read_frozen(stored)?;
+    Ok((frozen.checks, frozen.parallel))
+}
+
+/// The files a stored contract froze, each with the id of the check that
+/// lists it, in the contract's order.
+pub fn frozen_files(stored: &StoredContract) -> Result<Vec<(String, FrozenFile)>> {
+    Ok(read_frozen(stored)?.files)
+}
+
+/// What a stored contract's checks say.
+struct Frozen {
+    checks: Vec<Check>,
+    parallel: bool,
+    files: Vec<(String, FrozenFile)>,
+}
+
+fn read_frozen(stored: &StoredContract) -> Result<Frozen> {
     let what = "reading the frozen checks";
     let mut checks = stored.contract.checks.clone();
     let mut parallel = true;
+    let mut files = Vec::new();
     for check in checks.as_array_mut().into_iter().flatten() {
-        match check.as_object_mut().and_then(|c| c.remove(PARALLEL)) {
+        let id = check["id"].as_str().unwrap_or_default().to_owned();
+        let Some(check) = check.as_object_mut() else {
+            continue;
+        };
+        match check.remove(PARALLEL) {
             None => parallel = false,
             Some(Value::Bool(p)) => parallel &= p,
             Some(other) => {
@@ -352,8 +561,180 @@ pub fn frozen_checks(stored: &StoredContract) -> Result<(Vec<Check>, bool)> {
                 })
             }
         }
+        // A frozen check holds each file with its hash; a [`Check`] only
+        // lists the paths.
+        if let Some(frozen) = check.remove(FILES) {
+            let frozen: Vec<FrozenFile> = crate::api::parse(&frozen, what)?;
+            let paths: Vec<&str> = frozen.iter().map(|f| f.path.as_str()).collect();
+            check.insert(FILES.into(), paths.into());
+            files.extend(frozen.into_iter().map(|f| (id.clone(), f)));
+        }
     }
-    Ok((crate::api::parse(&checks, what)?, parallel))
+    Ok(Frozen {
+        checks: crate::api::parse(&checks, what)?,
+        parallel,
+        files,
+    })
+}
+
+/// The SHA-256, in hex, of the file a check lists as `path`, or why it has
+/// none: it must be a regular file in the project folder `dir`, also after
+/// every symbolic link on the way is followed.
+fn hash_listed(dir: &Path, path: &str) -> std::result::Result<String, String> {
+    use std::io::ErrorKind::NotFound;
+    if let Some(problem) = listed_path_problem(path) {
+        return Err(problem.into());
+    }
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot be found: the project folder cannot be read ({e})"))?;
+    let real = dir.join(path).canonicalize().map_err(|e| match e.kind() {
+        NotFound => "does not exist".to_owned(),
+        _ => format!("cannot be read ({e})"),
+    })?;
+    if !real.starts_with(&root) {
+        return Err("leaves the project folder through a symbolic link".into());
+    }
+    let mut file = std::fs::File::open(&real).map_err(|e| format!("cannot be read ({e})"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot be read ({e})"))?;
+    if !meta.is_file() {
+        return Err("is not a regular file".into());
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("cannot be read ({e})"))?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// The change contracts in the project folder `dir`, as paths from it, in
+/// the order of their folders' names. Files beside the folders are not
+/// contracts; a folder without a contract is refused.
+pub fn change_files(dir: &Path) -> Result<Vec<String>> {
+    let changes = dir.join(CHANGES);
+    let unreadable =
+        |e: std::io::Error| Error::Local(format!("reading {}: {e}", changes.display()));
+    let entries = match std::fs::read_dir(&changes) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(unreadable)?;
+        // A link to a folder counts as one.
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().into_string().map_err(|name| {
+            Error::Usage(format!(
+                "the change folder {CHANGES}/{} is not named in UTF-8",
+                name.to_string_lossy()
+            ))
+        })?;
+        names.insert(name);
+    }
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        let file = format!("{CHANGES}/{name}/{CHANGE_FILE}");
+        if !dir.join(&file).is_file() {
+            return Err(Error::Usage(format!(
+                "{CHANGES}/{name} holds no {CHANGE_FILE}. Every folder there is one change's \
+                 contract: add its contract, or remove the folder."
+            )));
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Whether `path`, from the project folder with `/`, is where a contract
+/// lives: the standing one, or a change's.
+pub fn is_contract_path(path: &str) -> bool {
+    path == FILE
+        || path
+            .strip_prefix(CHANGES)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix(CHANGE_FILE))
+            .and_then(|name| name.strip_suffix('/'))
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
+/// Refuse two contracts for one project and thread: they would be versions
+/// of each other, and only one could be frozen under a version.
+fn distinct(all: &[Project]) -> Result<()> {
+    let mut seen: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for p in all {
+        let key = (p.contract.project.as_str(), p.contract.thread.as_str());
+        if let Some(first) = seen.insert(key, &p.file) {
+            return Err(Error::Usage(format!(
+                "{first} and {} are both for project `{}`, thread `{}`. Give each contract a \
+                 thread of its own.",
+                p.file, key.0, key.1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// With `--base REV`: every contract REV holds must still be judged. `base`
+/// is REV's contract files, `(path from the project folder, text)` each.
+/// The project folder `dir` must hold each one byte for byte, or as a higher
+/// `version` of the same project and thread (which `run` then requires to be
+/// frozen, as it does every contract). Otherwise the work could delete or
+/// weaken a contract it is judged by.
+pub fn still_judged(dir: &Path, rev: &str, base: &[(String, String)]) -> Result<()> {
+    let refuse = |path: &str, why: String| {
+        Error::Usage(format!(
+            "{path} {why}. With --base, every contract {rev} holds is still judged: restore it \
+             as it is in {rev}, or bump its `version` and freeze the new contract (`oss-verdict \
+             freeze --all`). No check ran and nothing was recorded."
+        ))
+    };
+    for (path, was) in base {
+        let now = match std::fs::read(dir.join(path)) {
+            Ok(now) => now,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(refuse(path, format!("is in {rev} and is missing here")))
+            }
+            Err(e) => return Err(refuse(path, format!("cannot be read ({e})"))),
+        };
+        if now == was.as_bytes() {
+            continue;
+        }
+        let differs = format!("differs from the one in {rev}");
+        let now = std::str::from_utf8(&now)
+            .map_err(|_| "is not UTF-8".to_owned())
+            .and_then(ContractFile::parse)
+            .map_err(|e| refuse(path, format!("{differs} and cannot be read: {e}")))?;
+        // A contract REV holds that cannot be read has no version to rise
+        // above.
+        let was = ContractFile::parse(was).map_err(|e| {
+            refuse(
+                path,
+                format!("{differs}, whose contract cannot be read: {e}"),
+            )
+        })?;
+        if (&now.project, &now.thread) != (&was.project, &was.thread) {
+            return Err(refuse(
+                path,
+                format!(
+                    "{differs} and names another contract ({}/{}, not {}/{})",
+                    now.project, now.thread, was.project, was.thread
+                ),
+            ));
+        }
+        if now.version <= was.version {
+            return Err(refuse(
+                path,
+                format!(
+                    "{differs} without a higher `version` (it is {}, and {} there)",
+                    now.version, was.version
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -369,6 +750,7 @@ mod tests {
             dir: PathBuf::from("."),
             tenant: "local".into(),
             contract: ContractFile::parse(&rust_template()).unwrap(),
+            file: FILE.into(),
         }
     }
 
@@ -465,6 +847,137 @@ mod tests {
     }
 
     #[test]
+    fn listed_files_are_frozen_with_their_hashes_and_only_when_listed() {
+        let dir = crate::private_temp_dir("ov-contract-files-").unwrap();
+        std::fs::write(dir.path().join("s.sh"), "abc").unwrap();
+        std::fs::write(dir.path().join("t.sh"), "").unwrap();
+        let text = |on_check: &str| {
+            format!(
+                "project = \"flag\"\nthread = \"main\"\nversion = 1\n\n[[check]]\nid = \"a\"\n\
+                 run = \"true\"\n{on_check}\n[[obligation]]\nid = \"a\"\nclaim = \"a passes\"\n\
+                 falsifier = \"a fails\"\ncheck = \"a\"\nkind = \"outcome\"\n\
+                 origin = \"maintainer_request\"\n"
+            )
+        };
+        let project = |on_check: &str| {
+            Project::from_text(dir.path(), &text(on_check), FILE, "local").unwrap()
+        };
+        let stored = |p: &Project| StoredContract {
+            id: 1,
+            contract: oss_verdict_store::NewContract {
+                key: oss_verdict_store::ContractKey {
+                    tenant: p.tenant.clone(),
+                    project: p.contract.project.clone(),
+                    thread: p.contract.thread.clone(),
+                    version: p.contract.version,
+                },
+                digest: p.digest().unwrap(),
+                author_model: p.contract.author.clone(),
+                checks: p.input().unwrap().checks,
+                decision_refs: Vec::new(),
+                content_hashes: serde_json::json!({}),
+            },
+            obligations: serde_json::json!([]),
+            frozen_at: Default::default(),
+        };
+
+        // No files, or an empty list: the digest of before `files` existed
+        // (the one `parallel_is_frozen_only_when_true` pins).
+        let before = "sha256:b33dd7cfef8c8d870ac0e86a38556531aa47680fde0139cd07bc65a86b90e6f7";
+        for on_check in ["", "files = []\n"] {
+            let p = project(on_check);
+            assert_eq!(p.digest().unwrap(), before, "{on_check:?}");
+            assert!(frozen_files(&stored(&p)).unwrap().is_empty());
+        }
+
+        // Listed: each path with its SHA-256, in the order listed.
+        let p = project("files = [\"t.sh\", \"s.sh\"]\n");
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let nothing = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(
+            p.input().unwrap().checks,
+            serde_json::json!([{
+                "id": "a", "run": "true", "timeout_secs": 600,
+                "files": [
+                    {"path": "t.sh", "sha256": nothing},
+                    {"path": "s.sh", "sha256": abc},
+                ],
+            }])
+        );
+        assert_ne!(p.digest().unwrap(), before);
+        let frozen = stored(&p);
+        let (checks, parallel) = frozen_checks(&frozen).unwrap();
+        assert_eq!((checks, parallel), (p.contract.checks.clone(), false));
+        assert!(p.matches(&frozen).unwrap());
+        assert_eq!(p.unpinned(&frozen).unwrap(), []);
+
+        // A changed file changes the digest the file freezes to. The
+        // contract file is still the one frozen; the file is what differs.
+        std::fs::write(dir.path().join("s.sh"), "abd").unwrap();
+        assert_ne!(p.digest().unwrap(), frozen.contract.digest);
+        assert!(p.matches(&frozen).unwrap());
+        let unpinned = p.unpinned(&frozen).unwrap();
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(
+            (unpinned[0].check.as_str(), unpinned[0].path.as_str()),
+            ("a", "s.sh")
+        );
+        std::fs::remove_file(dir.path().join("s.sh")).unwrap();
+        assert!(p.unpinned(&frozen).unwrap()[0]
+            .how
+            .contains("does not exist"));
+        assert!(p.input().is_err() && p.digest().is_err());
+
+        // Listing other files, or none, is another contract file.
+        for on_check in ["", "files = [\"t.sh\"]\n", "files = [\"s.sh\", \"t.sh\"]\n"] {
+            assert!(!project(on_check).matches(&frozen).unwrap(), "{on_check:?}");
+        }
+        assert!(!p.matches(&stored(&project(""))).unwrap());
+
+        // A frozen record that says something else about its files is not read.
+        let mut odd = frozen.clone();
+        odd.contract.checks[0]["files"] = serde_json::json!(["s.sh"]);
+        assert!(frozen_checks(&odd).is_err() && frozen_files(&odd).is_err());
+    }
+
+    #[test]
+    fn contracts_live_at_the_standing_path_and_one_folder_per_change() {
+        for path in [FILE, ".oss-verdict/changes/one/contract.toml"] {
+            assert!(is_contract_path(path), "{path}");
+        }
+        for path in [
+            ".oss-verdict/changes/contract.toml",
+            ".oss-verdict/changes//contract.toml",
+            ".oss-verdict/changes/one/two/contract.toml",
+            ".oss-verdict/changes/one/check.sh",
+            ".oss-verdict/changesone/contract.toml",
+            ".oss-verdict/other.toml",
+            "contract.toml",
+        ] {
+            assert!(!is_contract_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_decision_ref_is_an_opaque_label() {
+        // A decision record's id (such as a UUID), an ADR path or a URL: each
+        // is frozen as written.
+        for decision in [
+            "0190f3a2-7c1e-7b4d-9f6a-2b8c4d5e6f70",
+            "docs/adr/0007-redact-logs.md",
+            "https://example.com/decisions/7",
+        ] {
+            let text = format!(
+                "project = \"p\"\nthread = \"t\"\nversion = 1\n[[check]]\nid = \"c\"\n\
+                 run = \"true\"\n[[obligation]]\nid = \"o\"\nclaim = \"x\"\nfalsifier = \"y\"\n\
+                 check = \"c\"\ndecision_ref = \"{decision}\"\n"
+            );
+            let c = ContractFile::parse(&text).unwrap();
+            assert_eq!(c.obligations()[0].decision_ref.as_deref(), Some(decision));
+        }
+    }
+
+    #[test]
     fn parallel_is_frozen_only_when_true() {
         let text = |top: &str| {
             format!(
@@ -487,7 +1000,7 @@ mod tests {
                 },
                 digest: p.digest().unwrap(),
                 author_model: p.contract.author.clone(),
-                checks: p.input().checks,
+                checks: p.input().unwrap().checks,
                 decision_refs: Vec::new(),
                 content_hashes: serde_json::json!({}),
             },
@@ -503,7 +1016,7 @@ mod tests {
             assert!(!p.contract.parallel);
             assert_eq!(p.digest().unwrap(), before, "{top:?}");
             assert_eq!(
-                p.input().checks,
+                p.input().unwrap().checks,
                 serde_json::json!([{"id": "a", "run": "true", "timeout_secs": 600}])
             );
             let (checks, parallel) = frozen_checks(&stored(&p)).unwrap();
@@ -516,7 +1029,7 @@ mod tests {
         assert!(p.contract.parallel);
         assert_ne!(p.digest().unwrap(), before);
         assert_eq!(
-            p.input().checks,
+            p.input().unwrap().checks,
             serde_json::json!([
                 {"id": "a", "run": "true", "timeout_secs": 600, "parallel": true}
             ])

@@ -1,7 +1,7 @@
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use oss_verdict_cli::artifact::{self, Source};
-use oss_verdict_cli::contract::{Project, FILE};
-use oss_verdict_cli::flow::{self, Options, Report};
+use oss_verdict_cli::contract::{self, Project, FILE};
+use oss_verdict_cli::flow::{self, Ended, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
 use oss_verdict_cli::{cache, check, demo, init, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
@@ -62,7 +62,9 @@ enum Command {
     /// Freeze the contract, before the work
     ///
     /// A frozen contract never changes. To change it, bump `version` in the
-    /// file and freeze again.
+    /// file and freeze again. The files a check lists (`files`) are frozen
+    /// with it, by their SHA-256. With --all, freezes the standing contract
+    /// and every change contract, and prints a line for each.
     Freeze {
         #[command(flatten)]
         at: At,
@@ -86,10 +88,28 @@ enum Command {
     /// the checks ran at the same time, they all run again, once, one at a
     /// time. If memory ran out with one check at a time, nothing is recorded
     /// either: run again with more memory.
+    ///
+    /// With --all, judges the files against the standing contract and then
+    /// every change contract (.oss-verdict/changes/<name>/contract.toml, in
+    /// the order of the names), each with a verdict of its own. Every one
+    /// must be frozen, or no check of any runs. Prints one line per contract,
+    /// `TENANT/PROJECT/THREAD vN` and its decision; the verdicts themselves
+    /// go to stderr unless --quiet. Exits 0 only when every contract accepts
+    /// and 1 when any rejects; otherwise 3 if one could not be judged, else
+    /// 4 if the service was unavailable for one, else 2. With --fail-fast,
+    /// also stops at the first contract that does not accept: the later ones
+    /// are not judged.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
         at: At,
+        /// With --all: also require every contract the commit REV holds
+        /// (such as the branch the work started from) to be among the ones
+        /// judged, unchanged or with a higher `version`. A contract that was
+        /// deleted, or changed without a higher version, stops the run
+        /// before any check, with exit 3
+        #[arg(long, value_name = "REV", requires = "all")]
+        base: Option<String>,
         /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
@@ -149,13 +169,16 @@ enum Command {
             long,
             value_name = "REASON",
             hide_short_help = true,
-            help_heading = "Advanced"
+            help_heading = "Advanced",
+            conflicts_with = "all"
         )]
         redo: Option<String>,
     },
     /// Show the verdict for these files
     ///
-    /// Exits like `run`, and 2 when these files have no verdict yet.
+    /// Exits like `run`, and 2 when these files have no verdict yet. With
+    /// --all, prints one line per contract as `run --all` does, the
+    /// verdicts themselves on stderr, and exits as it does.
     #[command(after_help = EXIT_CODES)]
     Show {
         #[command(flatten)]
@@ -393,6 +416,10 @@ struct At {
         help_heading = "Advanced"
     )]
     contract: Option<PathBuf>,
+    /// Every contract of the project: .oss-verdict/contract.toml, then each
+    /// .oss-verdict/changes/<name>/contract.toml in the order of the names
+    #[arg(long, conflicts_with = "contract")]
+    all: bool,
 }
 
 impl At {
@@ -400,6 +427,16 @@ impl At {
         match &self.contract {
             Some(path) => Project::load_from(&self.dir, path, &self.tenant),
             None => Project::load(&self.dir, &self.tenant),
+        }
+    }
+
+    /// The contracts the command is about: the one [`At::project`] names,
+    /// or with --all the standing contract, then the change contracts.
+    fn projects(&self) -> Result<Vec<Project>> {
+        if self.all {
+            Project::load_all(&self.dir, &self.tenant)
+        } else {
+            Ok(vec![self.project()?])
         }
     }
 
@@ -495,12 +532,23 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Freeze { at } => {
-            let p = at.project()?;
-            let api = at.connect(&p).await?;
-            let stored = flow::freeze(&api, &p).await;
+            let projects = at.projects()?;
+            let api = at.connect(&projects[0]).await?;
+            let mut frozen = Ok(());
+            for p in &projects {
+                frozen = match flow::freeze(&api, p).await {
+                    Ok(stored) => {
+                        let line = format!("{} {}\n", p.label(), stored.contract.digest);
+                        emit(line.as_bytes(), "the frozen digest")
+                    }
+                    Err(e) => Err(e),
+                };
+                if frozen.is_err() {
+                    break;
+                }
+            }
             close(&api).await;
-            let line = format!("{} {}\n", p.label(), stored?.contract.digest);
-            emit(line.as_bytes(), "the frozen digest")?;
+            frozen?;
             Ok(0)
         }
         Command::Run {
@@ -513,14 +561,22 @@ async fn run(command: Command) -> Result<i32> {
             env,
             trace_thread,
             redo,
+            base,
         } => {
             Place::no_password_in_flag(at.store.as_deref())?;
             let redo = flow::redo_reason(redo)?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
-            let p = at.project()?;
+            if let Some(rev) = &base {
+                // Read from git's objects: the work tree is not touched.
+                let tree = artifact::commit_tree(&at.dir, rev)?;
+                let held = artifact::contracts_in_tree(&at.dir, &tree, rev)?;
+                contract::still_judged(&at.dir, rev, &held)?;
+            }
+            let projects = at.projects()?;
+            let p = &projects[0];
             let env = flow::env_or_default(env)?;
-            let api = at.connect(&p).await?;
+            let api = at.connect(p).await?;
             let opts = Options {
                 env,
                 source: Source::Auto,
@@ -534,7 +590,15 @@ async fn run(command: Command) -> Result<i32> {
                 trace_thread: trace_thread_of(trace_thread)?,
                 redo,
             };
-            let report = flow::run(&api, &p, &opts).await;
+            if at.all {
+                let code = flow::run_all(&api, &projects, &opts, &mut |p, ended| {
+                    print_one_of_all(p, ended, (!quiet).then_some(format))
+                })
+                .await;
+                close(&api).await;
+                return code;
+            }
+            let report = flow::run(&api, p, &opts).await;
             close(&api).await;
             print(&report?, format)
         }
@@ -548,56 +612,67 @@ async fn run(command: Command) -> Result<i32> {
         } => {
             let env = flow::env_or_default(env)?;
             let issued_by = issued_by.filter(|c| !c.trim().is_empty());
-            let (p, artifact) = match &commit {
-                None => (at.project()?, None),
+            let (projects, artifact) = match &commit {
+                None => (at.projects()?, None),
                 Some(rev) => {
-                    // Resolved once, so the contract and the files are the same commit's.
+                    // Resolved once, so the contracts and the files are the same commit's.
                     let tree = artifact::commit_tree(&at.dir, rev)?;
-                    let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
-                    let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
-                    let name = format!("{} in {rev}", path.display());
-                    let p = Project::from_text(&at.dir, &text, &name, &at.tenant)?;
+                    let projects = if at.all {
+                        let held = artifact::contracts_in_tree(&at.dir, &tree, rev)?;
+                        let origin = format!(" in {rev}");
+                        Project::all_from_texts(&at.dir, &held, &origin, &at.tenant)?
+                    } else {
+                        let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
+                        let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
+                        let name = format!("{} in {rev}", path.display());
+                        vec![Project::from_text(&at.dir, &text, &name, &at.tenant)?]
+                    };
                     // Off the async runtime, so a stop signal is still heard.
                     let (dir, rev) = (at.dir.clone(), rev.clone());
                     let exported =
                         tokio::task::spawn_blocking(move || artifact::at_commit(&dir, &tree, &rev))
                             .await
                             .map_err(|e| Error::Local(format!("exporting the commit: {e}")))??;
-                    (p, Some(exported))
+                    (projects, Some(exported))
                 }
             };
-            let api = at.connect(&p).await?;
+            let p = &projects[0];
+            let api = at.connect(p).await?;
+            if at.all {
+                let code = show_all(&api, &projects, artifact, &hashes.folder(&at)?, &env)
+                    .await
+                    .and_then(|shown| {
+                        let mut codes = Vec::with_capacity(shown.len());
+                        for (p, shown) in projects.iter().zip(shown) {
+                            let ended = match shown {
+                                Err(e) => Ended::Failed(e),
+                                Ok(report) => {
+                                    match issued_or_not(report, issued_by.as_deref(), &env) {
+                                        Ok(report) => Ended::Judged(Box::new(report)),
+                                        Err(why) => Ended::NoVerdict(why),
+                                    }
+                                }
+                            };
+                            print_one_of_all(p, &ended, Some(format))?;
+                            codes.push(ended.exit_code());
+                        }
+                        Ok(flow::exit_code_of_all(codes))
+                    });
+                close(&api).await;
+                return code;
+            }
             let shown = match artifact {
                 None => {
                     let cache = hashes.folder(&at)?;
-                    flow::show(&api, &p, Source::Auto, cache.as_deref(), &env).await
+                    flow::show(&api, p, Source::Auto, cache.as_deref(), &env).await
                 }
-                Some(a) => flow::show_artifact(&api, &p, a, &env).await,
+                Some(a) => flow::show_artifact(&api, p, a, &env).await,
             };
             close(&api).await;
-            match (shown?, issued_by) {
-                (Some(report), Some(caller)) if !issued(&report, &caller) => {
-                    let by = |k: &str| report.record[k].as_str().unwrap_or("?").to_owned();
-                    eprintln!(
-                        "oss-verdict: no verdict issued by {caller} for these files in {env}: the \
-                         one there was issued by {}/{}.",
-                        by("principal_issuer"),
-                        by("principal_subject")
-                    );
-                    Ok(EXIT_UNDECIDED)
-                }
-                (Some(report), _) => print(&report, format),
-                (None, Some(caller)) => {
-                    eprintln!(
-                        "oss-verdict: no verdict issued by {caller} for these files in {env} yet."
-                    );
-                    Ok(EXIT_UNDECIDED)
-                }
-                (None, None) => {
-                    eprintln!(
-                        "oss-verdict: no verdict for these files in {env} yet. Run `oss-verdict \
-                         run`, or pass --env to show another environment's verdict."
-                    );
+            match issued_or_not(shown?, issued_by.as_deref(), &env) {
+                Ok(report) => print(&report, format),
+                Err(why) => {
+                    eprintln!("oss-verdict: {why}");
                     Ok(EXIT_UNDECIDED)
                 }
             }
@@ -720,6 +795,76 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// `show --all`: the verdict each of `projects` has for the files, which
+/// are digested once: `artifact`, a commit's, or else the ones on disk.
+async fn show_all(
+    api: &oss_verdict_cli::api::Api,
+    projects: &[Project],
+    artifact: Option<artifact::Artifact>,
+    cache: &Option<PathBuf>,
+    env: &str,
+) -> Result<Vec<Result<Option<Report>>>> {
+    let artifact = match artifact {
+        Some(artifact) => artifact,
+        None => flow::digest(&projects[0], Source::Auto, cache.as_deref()).await?,
+    };
+    let mut shown = Vec::with_capacity(projects.len());
+    for p in projects {
+        shown.push(flow::show_artifact(api, p, artifact.clone(), env).await);
+    }
+    Ok(shown)
+}
+
+/// The verdict `show` found, if it counts: there is one, and `caller`, when
+/// given, issued it. Otherwise what to say instead.
+fn issued_or_not(
+    report: Option<Report>,
+    caller: Option<&str>,
+    env: &str,
+) -> std::result::Result<Report, String> {
+    match (report, caller) {
+        (Some(report), Some(caller)) if !issued(&report, caller) => {
+            let by = |k: &str| report.record[k].as_str().unwrap_or("?").to_owned();
+            Err(format!(
+                "no verdict issued by {caller} for these files in {env}: the one there was \
+                 issued by {}/{}.",
+                by("principal_issuer"),
+                by("principal_subject")
+            ))
+        }
+        (Some(report), _) => Ok(report),
+        (None, Some(caller)) => Err(format!(
+            "no verdict issued by {caller} for these files in {env} yet."
+        )),
+        (None, None) => Err(format!(
+            "no verdict for these files in {env} yet. Run `oss-verdict run`, or pass --env to \
+             show another environment's verdict."
+        )),
+    }
+}
+
+/// One contract of `run --all` or `show --all`: its line on stdout, and on
+/// stderr its notes, what stopped it, and its verdict in `details`' format
+/// if that is wanted.
+fn print_one_of_all(p: &Project, ended: &Ended, details: Option<Format>) -> Result<()> {
+    let label = p.label();
+    match ended {
+        Ended::Judged(r) => {
+            for note in &r.notes {
+                eprintln!("oss-verdict: note: {label}: {note}");
+            }
+            if let Some(format) = details {
+                eprint!("{}", render::output(r, format));
+            }
+        }
+        Ended::NoVerdict(why) => eprintln!("oss-verdict: {label}: {why}"),
+        Ended::Failed(e) => eprintln!("oss-verdict: {label}: {e}"),
+        Ended::NotJudged => {}
+    }
+    let line = format!("{label} {}\n", ended.word());
+    emit(line.as_bytes(), "the contract's line")
 }
 
 /// Whether `caller` issued the verdict in `report` with its credential: the
