@@ -20,6 +20,13 @@
 //! hashed ([`changed_since`]), asking git only whether new paths are ignored.
 //! An empty folder a check made is its output, as an ignored file is.
 //!
+//! A file is read again only when it may have changed: when its status
+//! (device, inode, size, mode, and modification and change times) is not
+//! what it was when its bytes were hashed, or its times are too close to
+//! that reading to tell (see [`crate::cache`]). That spares the second read
+//! after the checks, and, with a cache folder ([`digest_with`]), the first
+//! read in a later run. The status never comes from git's index.
+//!
 //! Outside a work tree, or with [`Source::Manifest`], git is not used: nothing
 //! is ignored, and nested repositories' `.git` folders are left out and named.
 //!
@@ -27,17 +34,18 @@
 //! canonical JSON (RFC 8785) of the manifest. See `docs/verdict-predicate-v1.md`
 //! for how to recompute it.
 
+use crate::cache::{self, Hashed, Hashes, Stamp};
 use crate::tools::Tools;
 use crate::{Error, Result};
 use oss_verdict_schema::jcs;
+use ring::digest::{Context, SHA256};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Hashed into every artifact digest: never change it (rename:keep).
 const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
@@ -232,11 +240,25 @@ fn listed(paths: &[String]) -> String {
 /// what git ignores, or (outside one, or with [`Source::Manifest`]) of `dir`
 /// itself.
 pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
+    digest_with(dir, source, None)
+}
+
+/// [`digest`], not reading the files whose hashes the folder `cache` keeps
+/// and whose status says they cannot have changed, and keeping there the
+/// hashes of the files it reads (see [`crate::cache`]). The digest is the
+/// same with any `cache`, or none.
+pub fn digest_with(dir: &Path, source: Source, cache: Option<&Path>) -> Result<Artifact> {
     if source == Source::Manifest || !in_work_tree(dir) {
-        return Walk::new(dir, None)?.artifact(None);
+        return Walk::new(dir, None, cache)?.artifact(None);
     }
     let tools = Tools::for_files(dir)?;
-    let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"])?);
+    // What `root` just asked git for the same folder, if it did.
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let (top, commit) = match asked {
+        Some((asked_dir, answer)) if asked_dir == dir => answer,
+        _ => top_and_commit(dir)?,
+    };
+    let top = PathBuf::from(top);
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
     if !(real(dir).starts_with(real(&top)) && top.join(".git").symlink_metadata().is_ok()) {
         return Err(Error::Usage(format!(
@@ -258,18 +280,21 @@ pub fn digest(dir: &Path, source: Source) -> Result<Artifact> {
             tools.real_root().display()
         )));
     }
-    let commit = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
     // The project directory must be among the files: not ignored.
-    let artifact = Walk::new(&top, Some(&tools))?.artifact(commit)?;
+    let artifact = Walk::new(&top, Some(&tools), cache)?.artifact(commit)?;
     if let Ok(rel) = real(dir).strip_prefix(real(&top)) {
         let rel = rel.to_string_lossy().replace('\\', "/");
         let b = &artifact.binding;
         // The folder itself, or one it is in.
-        let ignored = rel
+        let mut ignored = false;
+        for p in rel
             .match_indices('/')
             .map(|(i, _)| &rel[..i])
             .chain([rel.as_str()])
-            .any(|p| !p.is_empty() && b.skip.covers(&b.keys.key(p)));
+            .filter(|p| !p.is_empty())
+        {
+            ignored |= b.skip.covers(&b.key(p)?);
+        }
         if ignored {
             return Err(Error::Usage(format!(
                 "{} is ignored by the git repository at {}, so no digest would cover it. Judge \
@@ -319,11 +344,11 @@ impl std::fmt::Display for Change {
 
 fn wrap(body: &Value) -> String {
     let canon = jcs::canonicalize(body).expect("digest bodies hold only strings and integers");
-    let mut h = Sha256::new();
+    let mut h = Context::new(&SHA256);
     h.update(DOMAIN.as_bytes());
-    h.update([0]);
+    h.update(&[0]);
     h.update(canon.as_bytes());
-    format!("sha256:{}", hex::encode(h.finalize()))
+    format!("sha256:{}", hex::encode(h.finish()))
 }
 
 /// The files of commit `rev` (whose tree is `tree`, from [`commit_tree`]) as
@@ -389,7 +414,7 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
     }
     // The walk comes first: it names a path that is not UTF-8, which the
     // listing below can't print.
-    let artifact = Walk::new(&files, None)?
+    let artifact = Walk::new(&files, None, None)?
         .artifact(commit)
         .map_err(|e| match e {
             Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
@@ -550,10 +575,49 @@ pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<St
 /// holding `dir`, or `dir` itself.
 pub fn root(dir: &Path) -> Result<PathBuf> {
     if in_work_tree(dir) {
-        let top = git_out(dir, &["rev-parse", "--show-toplevel"])?;
-        return Ok(PathBuf::from(top));
+        let answer = top_and_commit(dir)?;
+        let top = PathBuf::from(&answer.0);
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.to_owned(), answer));
+        return Ok(top);
     }
     Ok(dir.to_owned())
+}
+
+/// The top of a work tree and the commit checked out there, if any.
+type TopAndCommit = (String, Option<String>);
+
+/// What [`root`] last learned from git, and for which folder, for the
+/// [`digest_with`] that follows it to take: git starts once for both.
+static ASKED: Mutex<Option<(PathBuf, TopAndCommit)>> = Mutex::new(None);
+
+/// The top of the work tree holding `dir`, and the commit checked out there
+/// (none before the first commit), from one git: it prints the top, then
+/// HEAD's commit, or fails there when HEAD names none.
+fn top_and_commit(dir: &Path) -> Result<TopAndCommit> {
+    top_and_commit_of(run_git(dir, &TOP_AND_COMMIT)?)
+}
+
+const TOP_AND_COMMIT: [&str; 5] = [
+    "rev-parse",
+    "--show-toplevel",
+    "--verify",
+    "--quiet",
+    "HEAD",
+];
+
+/// [`top_and_commit`], from what its git printed.
+fn top_and_commit_of(out: Output) -> Result<TopAndCommit> {
+    if out.stdout.is_empty() {
+        // Not a work tree git can use: its own words.
+        return finish(out, &TOP_AND_COMMIT).map(|top| (top, None));
+    }
+    let head = out.status.success();
+    let text = utf8(out.stdout, &TOP_AND_COMMIT)?;
+    let text = text.trim();
+    Ok(match text.rsplit_once('\n').filter(|_| head) {
+        Some((top, commit)) => (top.trim().to_owned(), Some(commit.to_owned())),
+        None => (text.to_owned(), None),
+    })
 }
 
 /// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has a `.git`
@@ -752,7 +816,12 @@ fn finish(out: Output, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    String::from_utf8(out.stdout).map_err(|_| {
+    utf8(out.stdout, args)
+}
+
+/// What git printed, as text.
+fn utf8(stdout: Vec<u8>, args: &[&str]) -> Result<String> {
+    String::from_utf8(stdout).map_err(|_| {
         Error::Local(format!(
             "git {} printed something that is not UTF-8",
             args.first().copied().unwrap_or("")
@@ -763,26 +832,44 @@ fn finish(out: Output, args: &[&str]) -> Result<String> {
 /// How a repository's git spells a path, so its output can be matched to
 /// the names on disk: case-folded where the file system ignores case, and
 /// composed where git composes names (`core.precomposeUnicode`, on macOS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Keys {
     fold: bool,
-    precompose: bool,
+    /// Learned at the first name that is not ASCII: composing changes no
+    /// other, so most repositories never start a git to ask.
+    precompose: OnceLock<bool>,
 }
 
 impl Keys {
-    fn key(&self, path: &str) -> String {
+    /// The key of `path`; `ask` says whether git composes names, if a name
+    /// that is not ASCII needs to know and none has asked yet.
+    fn key(&self, path: &str, ask: impl FnOnce() -> Result<bool>) -> Result<String> {
         use unicode_normalization::UnicodeNormalization;
-        let path: String = if self.precompose {
+        let precompose = !path.is_ascii()
+            && match self.precompose.get() {
+                Some(known) => *known,
+                None => {
+                    let asked = ask()?;
+                    *self.precompose.get_or_init(|| asked)
+                }
+            };
+        let path: String = if precompose {
             path.nfc().collect()
         } else {
             path.to_owned()
         };
-        if self.fold {
-            path.to_lowercase()
-        } else {
-            path
-        }
+        Ok(if self.fold { path.to_lowercase() } else { path })
     }
+}
+
+/// Whether the git of the repository at `root` composes names
+/// (`core.precomposeUnicode`, on macOS); never without git.
+fn precomposes(tools: Option<&Tools>, root: &Path, fold: bool) -> Result<bool> {
+    let Some(tools) = tools.filter(|_| cfg!(target_os = "macos")) else {
+        return Ok(false);
+    };
+    let args = ["config", "--type=bool", "--get", "core.precomposeUnicode"];
+    Ok(repo_git(tools, root, "", fold, &args, None, &[0, 1])?.trim() == "true")
 }
 
 /// Paths git ignores, each with everything under it, by [`Keys::key`]. A
@@ -801,6 +888,8 @@ impl Skip {
 struct Walk<'t> {
     root: PathBuf,
     tools: Option<&'t Tools>,
+    /// The folder that keeps file hashes between runs, if one may be used.
+    cache: Option<&'t Path>,
     keys: Keys,
     skip: Skip,
     /// Left out by path: the repositories' `.git` folders.
@@ -813,10 +902,11 @@ struct Walk<'t> {
 }
 
 impl<'t> Walk<'t> {
-    fn new(root: &Path, tools: Option<&'t Tools>) -> Result<Self> {
+    fn new(root: &Path, tools: Option<&'t Tools>, cache: Option<&'t Path>) -> Result<Self> {
         let mut walk = Self {
             root: root.to_owned(),
             tools,
+            cache,
             keys: Keys::default(),
             skip: Skip::default(),
             gits: BTreeSet::new(),
@@ -827,17 +917,15 @@ impl<'t> Walk<'t> {
         };
         if tools.is_some() {
             walk.keys.fold = case_insensitive(root);
-            if cfg!(target_os = "macos") {
-                let set = walk.git_in_repo(
-                    "",
-                    &["config", "--type=bool", "--get", "core.precomposeUnicode"],
-                    &[0, 1],
-                )?;
-                walk.keys.precompose = set.trim() == "true";
-            }
             walk.enter_repo("")?;
         }
         Ok(walk)
+    }
+
+    /// How git spells `path` (see [`Keys`]).
+    fn key(&self, path: &str) -> Result<String> {
+        self.keys
+            .key(path, || precomposes(self.tools, &self.root, self.keys.fold))
     }
 
     /// git in the repository at `rel` (from the root), as [`git_in`] runs
@@ -849,7 +937,7 @@ impl<'t> Walk<'t> {
             self.tools.expect("git is used with tools"),
             &self.root,
             rel,
-            self.keys,
+            self.keys.fold,
             args,
             None,
             ok,
@@ -878,9 +966,8 @@ impl<'t> Walk<'t> {
             .filter(|p| !p.is_empty())
         {
             let full = format!("{prefix}{path}");
-            self.skip
-                .0
-                .insert(self.keys.key(full.trim_end_matches('/')));
+            let key = self.key(full.trim_end_matches('/'))?;
+            self.skip.0.insert(key);
             self.seen.ignored.push(full);
         }
         let top = self.root.join(rel);
@@ -962,7 +1049,7 @@ impl<'t> Walk<'t> {
                 self.gits.insert(child);
                 continue;
             }
-            if self.skip.covers(&self.keys.key(&child)) {
+            if self.skip.covers(&self.key(&child)?) {
                 continue;
             }
             if os_name.to_str().is_none() {
@@ -989,19 +1076,33 @@ impl<'t> Walk<'t> {
         Ok(())
     }
 
-    /// Walk, hash every file on the machine's threads, and make the digest.
+    /// Walk, hash every file on the machine's threads (but those whose kept
+    /// hash still stands), and make the digest.
     fn artifact(mut self, commit: Option<String>) -> Result<Artifact> {
         self.dir("")?;
         let root = self.root.clone();
-        let found = in_parallel(&self.files, |rel| read_entry(&root.join(rel), rel));
+        // Before any file's status is read: a status vouches for bytes only
+        // when its times are safely older than this.
+        let started = cache::now();
+        let kept = self.cache.and_then(|folder| Hashes::open(folder, &root));
+        let found = in_parallel(&self.files, |rel| {
+            read_entry(&root.join(rel), rel, started, kept.as_ref())
+        });
         let mut entries = Vec::with_capacity(self.files.len() + self.empty.len());
         let mut left = self.gits;
+        let mut stamps = HashMap::new();
+        // How many kept hashes stood in for a read.
+        let mut spared = 0;
         for (rel, found) in self.files.into_iter().zip(found) {
             match found? {
-                Found::Entry(e, pointer) => {
-                    if pointer {
-                        self.seen.pointers.push(rel);
+                Found::Entry(e, read) => {
+                    if read.pointer {
+                        self.seen.pointers.push(rel.clone());
                     }
+                    if let Some(stamp) = read.stamp {
+                        stamps.insert(rel, (stamp, read.pointer));
+                    }
+                    spared += usize::from(read.spared);
                     entries.push(e);
                 }
                 Found::Special => {
@@ -1043,6 +1144,24 @@ impl<'t> Walk<'t> {
             sha256: None,
         }));
         entries.sort_by(|a, b| a.path.cmp(&b.path));
+        // Written unless it would be the same: every kept hash stood, and
+        // there is none to add.
+        if let Some(kept) = kept.filter(|k| spared != k.len() || spared != stamps.len()) {
+            let hashes: Vec<(&str, Hashed)> = entries
+                .iter()
+                .filter_map(|e| {
+                    let (stamp, pointer) = *stamps.get(&e.path)?;
+                    let sha256 = hex::decode(e.sha256.as_deref()?).ok()?.try_into().ok()?;
+                    let hashed = Hashed {
+                        stamp,
+                        sha256,
+                        pointer,
+                    };
+                    Some((e.path.as_str(), hashed))
+                })
+                .collect();
+            kept.save(started, &hashes);
+        }
         let body =
             json!({"digest_version": DIGEST_VERSION, "kind": "manifest", "entries": entries});
         let binding = Binding {
@@ -1050,6 +1169,11 @@ impl<'t> Walk<'t> {
             entries: entries
                 .iter()
                 .map(|e| (e.path.clone(), e.clone()))
+                .collect(),
+            stamps: stamps
+                .into_iter()
+                .filter(|(_, (stamp, _))| stamp.settled(started))
+                .map(|(path, (stamp, _))| (path, stamp))
                 .collect(),
             skip: self.skip,
             left,
@@ -1073,13 +1197,13 @@ fn repo_git(
     tools: &Tools,
     root: &Path,
     rel: &str,
-    keys: Keys,
+    fold: bool,
     args: &[&str],
     input: Option<&[u8]>,
     ok: &[i32],
 ) -> Result<String> {
     let top = root.join(rel);
-    let case = format!("core.ignoreCase={}", keys.fold);
+    let case = format!("core.ignoreCase={fold}");
     let all: Vec<&str> = ["-c", case.as_str()]
         .into_iter()
         .chain(args.iter().copied())
@@ -1101,15 +1225,30 @@ fn repo_git(
 
 /// A walked path, read.
 enum Found {
-    /// With whether it is a Git LFS pointer file.
-    Entry(Entry, bool),
+    Entry(Entry, Read),
     /// Not a file or link any more.
     Special,
     Unreadable,
 }
 
-/// The file or link at `path` (named `rel`), read once.
-fn read_entry(path: &Path, rel: &str) -> Result<Found> {
+/// What was learned of a file beside its entry.
+#[derive(Default)]
+struct Read {
+    /// Whether it is a Git LFS pointer file.
+    pointer: bool,
+    /// The status of the file whose bytes were hashed, the same before and
+    /// after the reading. Where its times are safely older than the reading
+    /// ([`Stamp::settled`]), the file need not be read again until it
+    /// differs.
+    stamp: Option<Stamp>,
+    /// Whether a kept hash stood in for reading it.
+    spared: bool,
+}
+
+/// The file or link at `path` (named `rel`), read once, or not at all when
+/// `kept` has its hash and its status says it cannot have changed. `started`
+/// is when this reading of the files began (see [`Stamp::settled`]).
+fn read_entry(path: &Path, rel: &str, started: i128, kept: Option<&Hashes>) -> Result<Found> {
     let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1126,19 +1265,33 @@ fn read_entry(path: &Path, rel: &str) -> Result<Found> {
         let e = Entry {
             path: rel.to_owned(),
             mode: "120000",
-            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            sha256: Some(hex::encode(ring::digest::digest(&SHA256, &bytes))),
         };
-        return Ok(Found::Entry(e, false));
+        return Ok(Found::Entry(e, Read::default()));
     }
     if !ft.is_file() {
         return Ok(Found::Special);
+    }
+    let stamp = Stamp::of(&meta);
+    if let Some((stamp, hashed)) = stamp.and_then(|s| Some((s, kept?.get(rel, &s, started)?))) {
+        let e = Entry {
+            path: rel.to_owned(),
+            mode: file_mode(&meta),
+            sha256: Some(hex::encode(hashed.sha256)),
+        };
+        let read = Read {
+            pointer: hashed.pointer,
+            stamp: Some(stamp),
+            spared: true,
+        };
+        return Ok(Found::Entry(e, read));
     }
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if denied(&e) => return Ok(Found::Unreadable),
         Err(e) => return Err(io_error(path, &e)),
     };
-    let (mut h, mut head) = (Sha256::new(), Vec::new());
+    let (mut h, mut head) = (Context::new(&SHA256), Vec::new());
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
     loop {
@@ -1158,9 +1311,18 @@ fn read_entry(path: &Path, rel: &str) -> Result<Found> {
     let e = Entry {
         path: rel.to_owned(),
         mode: file_mode(&meta),
-        sha256: Some(hex::encode(h.finalize())),
+        sha256: Some(hex::encode(h.finish())),
     };
-    Ok(Found::Entry(e, pointer))
+    // The status is of these bytes if the file read is the one it describes,
+    // unchanged while it was read.
+    let after = file.metadata().ok().and_then(|m| Stamp::of(&m));
+    let stamp = stamp.filter(|s| after == Some(*s));
+    let read = Read {
+        pointer,
+        stamp,
+        spared: false,
+    };
+    Ok(Found::Entry(e, read))
 }
 
 /// Whether `bytes` are a Git LFS pointer, whole, as git-lfs writes one.
@@ -1187,6 +1349,9 @@ fn is_lfs_pointer(bytes: &[u8]) -> bool {
 struct Binding {
     root: PathBuf,
     entries: BTreeMap<String, Entry>,
+    /// The status of each file whose times were safely older than its
+    /// reading: while it is the same, the file has not changed.
+    stamps: HashMap<String, Stamp>,
     skip: Skip,
     /// Left out by path: `.git` folders, and what could not be hashed.
     left: BTreeSet<String>,
@@ -1197,8 +1362,20 @@ struct Binding {
 }
 
 impl Binding {
+    /// How git spells `path` (see [`Keys`]).
+    fn key(&self, path: &str) -> Result<String> {
+        self.keys.key(path, || {
+            let tools = match self.git {
+                true => Some(Tools::for_files(&self.root)?),
+                false => None,
+            };
+            precomposes(tools.as_ref(), &self.root, self.keys.fold)
+        })
+    }
+
     /// What differs on disk from this record: entries changed or deleted,
-    /// and new paths git does not ignore.
+    /// and new paths git does not ignore. A file is read only if its status
+    /// is not the one that vouched for its bytes.
     fn changes(&self) -> Result<Vec<Change>> {
         // Folders that held recorded entries: walked, not new.
         let held: BTreeSet<&str> = self
@@ -1249,10 +1426,21 @@ impl Binding {
             mut changes,
             ..
         } = again;
-        let now = in_parallel(&reads, |rel| read_entry(&self.root.join(rel), rel));
-        for (rel, now) in reads.into_iter().zip(now) {
-            let same = matches!(now?, Found::Entry(e, _) if Some(&e) == self.entries.get(&rel));
-            if !same {
+        let same = in_parallel(&reads, |rel| -> Result<bool> {
+            let path = self.root.join(rel);
+            let status = || Stamp::of(&std::fs::symlink_metadata(&path).ok()?);
+            if self
+                .stamps
+                .get(rel)
+                .is_some_and(|was| status() == Some(*was))
+            {
+                return Ok(true);
+            }
+            let now = read_entry(&path, rel, i128::MIN, None)?;
+            Ok(matches!(now, Found::Entry(e, _) if Some(&e) == self.entries.get(rel)))
+        });
+        for (rel, same) in reads.into_iter().zip(same) {
+            if !same? {
                 changes.push(Change {
                     path: rel,
                     how: How::Changed,
@@ -1318,7 +1506,7 @@ impl Binding {
                 &tools,
                 &self.root,
                 repo,
-                self.keys,
+                self.keys.fold,
                 &args,
                 Some(&input),
                 &[1],
@@ -1373,7 +1561,7 @@ impl Rewalk<'_> {
             } else {
                 format!("{rel}/{name}")
             };
-            if self.b.left.contains(&child) || self.b.skip.covers(&self.b.keys.key(&child)) {
+            if self.b.left.contains(&child) || self.b.skip.covers(&self.b.key(&child)?) {
                 continue;
             }
             if os_name.to_str().is_none() {
@@ -1478,8 +1666,9 @@ fn case_insensitive(top: &Path) -> bool {
     }
 }
 
-/// `f` of each of `items`, in order, on up to 4 threads (more only contend
-/// for the file system).
+/// `f` of each of `items`, in order, on up to 4 threads. More only contend
+/// for the file system: reading 30,000 small files on a 16-core Mac took as
+/// long on 2 to 4 threads, and twice as long on 8.
 fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
@@ -1537,4 +1726,172 @@ fn file_mode(meta: &std::fs::Metadata) -> &'static str {
 #[cfg(not(unix))]
 fn file_mode(_: &std::fs::Metadata) -> &'static str {
     "100644"
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Longer than the window in which a file's times are too close to its
+    /// reading to vouch for its bytes.
+    const SETTLED: Duration = Duration::from_millis(2100);
+
+    fn sha(bytes: &[u8]) -> Option<String> {
+        Some(hex::encode(ring::digest::digest(&SHA256, bytes)))
+    }
+
+    /// Rewrite `path` with `bytes` and put its modification time back.
+    fn rewrite_with_old_mtime(path: &Path, bytes: &[u8]) {
+        let was = std::fs::metadata(path).unwrap().modified().unwrap();
+        // Later than any file time's step, so the change time moves.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(was).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), was);
+    }
+
+    fn entry(found: Found) -> (Entry, Read) {
+        match found {
+            Found::Entry(e, read) => (e, read),
+            _ => panic!("not read as a file"),
+        }
+    }
+
+    #[test]
+    fn a_kept_hash_stands_only_while_the_status_is_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, folder) = (tmp.path().join("root"), tmp.path().join("cache"));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        // A hash no bytes have, kept for the file as it is, by a reading
+        // that began well after the file's times.
+        let later = cache::now() + 10_000_000_000;
+        let planted = Hashed {
+            stamp: Stamp::of(&std::fs::symlink_metadata(&path).unwrap()).unwrap(),
+            sha256: [7; 32],
+            pointer: false,
+        };
+        Hashes::open(&folder, &root)
+            .unwrap()
+            .save(later, &[("a.txt", planted)]);
+        let kept = Hashes::open(&folder, &root).unwrap();
+        let read = |started| entry(read_entry(&path, "a.txt", started, Some(&kept)).unwrap());
+
+        // It stands in for the read while nothing differs.
+        let (e, r) = read(later);
+        assert_eq!(e.sha256, Some(hex::encode([7; 32])));
+        assert!(r.spared);
+        // But not for a reading too close to the file's times to tell.
+        let (e, r) = read(cache::now());
+        assert_eq!(e.sha256, sha(b"one\n"));
+        assert!(!r.spared);
+        // Other bytes of the same size, with the modification time put
+        // back: the change time differs, so the file is read.
+        rewrite_with_old_mtime(&path, b"two\n");
+        let (e, r) = read(later);
+        assert_eq!(e.sha256, sha(b"two\n"));
+        assert!(!r.spared);
+    }
+
+    #[test]
+    fn a_digest_is_the_same_whatever_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, folder) = (tmp.path().join("root"), tmp.path().join("cache"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        let plain = || digest(&root, Source::Manifest).unwrap();
+        let cached = || digest_with(&root, Source::Manifest, Some(&folder)).unwrap();
+        let kept = || -> Vec<PathBuf> {
+            let listing = std::fs::read_dir(&folder).unwrap();
+            listing.map(|e| e.unwrap().path()).collect()
+        };
+        std::thread::sleep(SETTLED);
+
+        // The first digest keeps the hashes, outside the files; the second
+        // reads no file, and changes nothing kept.
+        let first = cached();
+        assert_eq!(first.digest(), plain().digest());
+        assert_eq!(first.binding.stamps.len(), 2);
+        let [file] = &kept()[..] else {
+            panic!("one file is kept: {:?}", kept());
+        };
+        let written = std::fs::read(file).unwrap();
+        assert_eq!(cached(), first);
+        assert_eq!(std::fs::read(file).unwrap(), written);
+
+        // A rewrite the size and modification time do not show is read.
+        rewrite_with_old_mtime(&root.join("src/a.txt"), b"two\n");
+        let second = cached();
+        assert_ne!(second.digest(), first.digest());
+        assert_eq!(second.digest(), plain().digest());
+        assert_eq!(cached().digest(), plain().digest());
+
+        // Garbage, or nothing, where the hashes were kept: only slower.
+        for damage in [&b"garbage"[..], &written[..written.len() - 1], b""] {
+            std::fs::write(file, damage).unwrap();
+            assert_eq!(cached().digest(), plain().digest());
+        }
+        // And an older copy put back, with the rewritten file's first hash.
+        std::fs::write(file, &written).unwrap();
+        assert_eq!(cached().digest(), plain().digest());
+    }
+
+    #[test]
+    fn after_the_checks_only_a_changed_status_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["same.txt", "touched.txt", "rewritten.txt", "grown.txt"] {
+            std::fs::write(root.join(name), "one\n").unwrap();
+        }
+        // Too fresh to tell: every file is read again, as before.
+        let fresh = digest(root, Source::Manifest).unwrap();
+        assert!(fresh.binding.stamps.is_empty());
+        assert_eq!(changed_since(&fresh).unwrap(), []);
+
+        std::thread::sleep(SETTLED);
+        let before = digest(root, Source::Manifest).unwrap();
+        assert_eq!(before.binding.stamps.len(), 4);
+        assert_eq!(changed_since(&before).unwrap(), []);
+        // Touched with the same bytes: read, and found the same.
+        let touched = std::fs::File::options()
+            .write(true)
+            .open(root.join("touched.txt"))
+            .unwrap();
+        touched.set_modified(std::time::SystemTime::now()).unwrap();
+        assert_eq!(changed_since(&before).unwrap(), []);
+        rewrite_with_old_mtime(&root.join("rewritten.txt"), b"two\n");
+        rewrite_with_old_mtime(&root.join("grown.txt"), b"longer\n");
+        let changed: Vec<String> = changed_since(&before)
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(changed, ["grown.txt (changed)", "rewritten.txt (changed)"]);
+    }
+
+    #[test]
+    fn the_top_and_the_commit_come_from_one_git() {
+        let out = |status: i32, stdout: &str| {
+            use std::os::unix::process::ExitStatusExt;
+            Output {
+                status: std::process::ExitStatus::from_raw(status << 8),
+                stdout: stdout.into(),
+                stderr: b"fatal: not a work tree".to_vec(),
+            }
+        };
+        let both = top_and_commit_of(out(0, "/work/p\nabc123\n")).unwrap();
+        assert_eq!(both, ("/work/p".into(), Some("abc123".into())));
+        // Before the first commit, git prints the top and fails at HEAD.
+        let unborn = top_and_commit_of(out(1, "/work/p\n")).unwrap();
+        assert_eq!(unborn, ("/work/p".into(), None));
+        let named_oddly = top_and_commit_of(out(1, "/work/a\nb\n")).unwrap();
+        assert_eq!(named_oddly, ("/work/a\nb".into(), None));
+        // No top: git's own reason.
+        let none = top_and_commit_of(out(128, "")).unwrap_err();
+        assert!(none.to_string().contains("not a work tree"), "{none}");
+    }
 }

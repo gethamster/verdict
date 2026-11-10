@@ -4,7 +4,7 @@ use oss_verdict_cli::contract::{Project, FILE};
 use oss_verdict_cli::flow::{self, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
-use oss_verdict_cli::{check, demo, init, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
+use oss_verdict_cli::{cache, check, demo, init, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -109,6 +109,8 @@ enum Command {
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        #[command(flatten)]
+        hashes: Hashes,
         /// The environment this run's evidence is collected in. Default:
         /// $OSS_VERDICT_ENV, else the OS and architecture (e.g. macos-aarch64)
         #[arg(
@@ -143,6 +145,8 @@ enum Command {
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        #[command(flatten)]
+        hashes: Hashes,
         /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
         /// else the OS and architecture
         #[arg(
@@ -306,6 +310,29 @@ struct Where {
     server: Option<String>,
 }
 
+/// Whether to use the file hashes kept between runs.
+#[derive(clap::Args)]
+struct Hashes {
+    /// Read every file, and keep no file hashes for later runs. Otherwise a
+    /// file whose size, times and inode are unchanged since an earlier run
+    /// hashed it is not read again; the hashes are kept in your cache
+    /// folder, never with --server
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    no_cache: bool,
+}
+
+impl Hashes {
+    /// The folder that keeps file hashes for the files judged `at`, if one
+    /// is used: never with --no-cache, and never when the records go to a
+    /// service, whose verdicts gate merges.
+    fn folder(&self, at: &At) -> Result<Option<PathBuf>> {
+        let server = matches!(at.place()?, Place::Server(_));
+        Ok((!self.no_cache && !server)
+            .then(cache::default_dir)
+            .flatten())
+    }
+}
+
 /// Which files, contract and records.
 #[derive(clap::Args)]
 struct At {
@@ -464,6 +491,7 @@ async fn run(command: Command) -> Result<i32> {
             jobs,
             fail_fast,
             format,
+            hashes,
             env,
             trace_thread,
         } => {
@@ -476,6 +504,7 @@ async fn run(command: Command) -> Result<i32> {
             let opts = Options {
                 env,
                 source: Source::Auto,
+                cache: hashes.folder(&at)?,
                 echo: !quiet,
                 jobs: jobs.unwrap_or_else(flow::default_jobs),
                 jobs_given: jobs.is_some(),
@@ -491,6 +520,7 @@ async fn run(command: Command) -> Result<i32> {
         Command::Show {
             at,
             format,
+            hashes,
             env,
             commit,
             issued_by,
@@ -517,7 +547,10 @@ async fn run(command: Command) -> Result<i32> {
             };
             let api = at.connect(&p).await?;
             let shown = match artifact {
-                None => flow::show(&api, &p, Source::Auto, &env).await,
+                None => {
+                    let cache = hashes.folder(&at)?;
+                    flow::show(&api, &p, Source::Auto, cache.as_deref(), &env).await
+                }
                 Some(a) => flow::show_artifact(&api, &p, a, &env).await,
             };
             close(&api).await;

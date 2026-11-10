@@ -1130,6 +1130,7 @@ dependencies = [
  "oss-verdict-store",
  "percent-encoding",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha1",

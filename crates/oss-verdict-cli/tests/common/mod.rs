@@ -141,6 +141,7 @@ pub fn opts(env: &str, source: Source) -> Options {
     Options {
         env: env.into(),
         source,
+        cache: None,
         echo: false,
         jobs: oss_verdict_cli::flow::default_jobs(),
         jobs_given: false,
@@ -227,6 +228,7 @@ pub fn bin() -> tokio::process::Command {
         "OSS_VERDICT_TRACE_THREAD",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
     ]
     .into_iter()
     .chain(GIT_STEERING)

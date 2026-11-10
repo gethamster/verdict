@@ -778,6 +778,101 @@ async fn the_verdict_binds_the_files_as_they_were_before_the_checks() {
     one_line_fix(&r, 3, &["answer.txt (changed)"], "hidden");
 }
 
+/// Every file under `dir`, at any depth.
+#[cfg(unix)]
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_hashes_are_kept_in_the_cache_folder_and_only_for_local_records() {
+    let dir = project_dir("kept", "true");
+    std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
+    git_repo(&dir);
+    let project = |dir: &Path| {
+        let status = git(dir, &["status", "--porcelain", "--ignored"]);
+        (status, files_under(dir))
+    };
+    let (before, digest) = (project(&dir), judged(&dir));
+    let judge = |home: &Path, args: &[&str]| {
+        let mut c = bin();
+        c.args(args).arg(&*dir).env("HOME", home);
+        ran(c)
+    };
+    let run = ["run", "--quiet", "--format", "in-toto"];
+
+    // Kept under the home's cache folder, and nowhere else; a second run
+    // and a show, which may use it, name the same files.
+    let home = empty("kept-home");
+    let cache = home.join(if cfg!(target_os = "macos") {
+        "Library/Caches/oss-verdict"
+    } else {
+        ".cache/oss-verdict"
+    });
+    for _ in 0..2 {
+        let r = judge(&home, &[&run[..], &["--store", "memory"]].concat()).await;
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        assert_eq!(subject(&r), digest);
+        let kept = files_under(&home);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with(&cache), "{kept:?}");
+    }
+    let r = judge(&home, &["show", "--store", "memory"]).await;
+    assert_eq!(r.code, 2, "{}{}", r.stdout, r.stderr);
+
+    // With --no-cache nothing is kept, or read: the damaged file stays.
+    let kept = files_under(&home).remove(0);
+    std::fs::write(&kept, "garbage").unwrap();
+    for command in [&run[..], &["show"]] {
+        let args = [command, &["--store", "memory", "--no-cache"]].concat();
+        let r = judge(&home, &args).await;
+        assert!(r.code == 0 || command == ["show"], "{}", r.stderr);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"garbage");
+    }
+    let fresh = empty("kept-no-cache");
+    let r = judge(
+        &fresh,
+        &[&run[..], &["--store", "memory", "--no-cache"]].concat(),
+    )
+    .await;
+    assert_eq!((r.code, subject(&r)), (0, digest.clone()), "{}", r.stderr);
+    assert!(is_empty(&fresh), "{:?}", files_under(&fresh));
+    // And with garbage where the hashes were, they are read from the files.
+    let r = judge(&home, &[&run[..], &["--store", "memory"]].concat()).await;
+    assert_eq!((r.code, subject(&r)), (0, digest.clone()), "{}", r.stderr);
+    assert_ne!(std::fs::read(&kept).unwrap(), b"garbage");
+
+    // Records kept by a service are never judged from kept hashes: named
+    // by the flag or by the variable, nothing is read or written.
+    let url = serve(mem_app()).await;
+    let at_service = empty("kept-server");
+    let r = judge(&at_service, &["freeze", "--server", &url]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = judge(&at_service, &[&run[..], &["--server", &url]].concat()).await;
+    assert_eq!((r.code, subject(&r)), (0, digest.clone()), "{}", r.stderr);
+    let mut c = bin();
+    c.args(["show", "--format", "in-toto"])
+        .arg(&*dir)
+        .env("HOME", &*at_service)
+        .env("OSS_VERDICT_SERVER", &url);
+    let r = ran(c).await;
+    assert_eq!((r.code, subject(&r)), (0, digest), "{}", r.stderr);
+    assert!(is_empty(&at_service), "{:?}", files_under(&at_service));
+
+    assert_eq!(project(&dir), before, "the project was written to");
+}
+
 #[tokio::test]
 async fn what_the_checks_create_counts_unless_git_ignores_it() {
     // New files are check output when git ignores them: in a new ignored

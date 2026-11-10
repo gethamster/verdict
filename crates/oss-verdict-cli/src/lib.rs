@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod artifact;
+pub mod cache;
 pub mod check;
 pub mod contract;
 pub mod demo;

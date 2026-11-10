@@ -4,7 +4,9 @@
 # anything below, bump `version` and freeze again.
 project = "oss-verdict"
 thread = "main"
-version = 2
+version = 3
+# The checks may run at the same time: each runs in containers of its own.
+parallel = true
 
 [[check]]
 id = "fmt"

@@ -168,4 +168,4 @@ dagger call test-postgres   # or one check on its own
 - A cold `dagger call check` leaves about 9.3 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
 - To cap the cache, put `{"gc": {"maxUsedSpace": "15GB"}}` in `engine.json` in Dagger's config folder (`~/.config/dagger/` on Linux, `~/Library/Application Support/dagger/` on macOS) before the CLI creates its engine container.
 - To empty it, run `dagger core engine local-cache prune`.
-- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. An optional obligation reports the cache budget.
+- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. It says `parallel = true`, so they run at the same time. An optional obligation reports the cache budget.
