@@ -9,6 +9,7 @@ pub mod health;
 pub mod idempotency;
 pub mod outcomes;
 pub mod request_id;
+pub mod runs;
 pub mod traces;
 pub mod verdicts;
 
@@ -63,6 +64,7 @@ fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Route
         .route("/v1/attempts", post(attempts::record))
         .route("/v1/evidence", post(evidence::attach))
         .route("/v1/verdicts", post(verdicts::issue))
+        .route("/v1/runs", post(runs::record))
         .route("/v1/outcomes", post(outcomes::record))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -75,6 +77,7 @@ fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Route
         )
         .route("/v1/attempts/{tenant}/{id}", get(attempts::get))
         .route("/v1/evidence", get(evidence::list))
+        .route("/v1/evidence/latest", get(evidence::latest))
         .route("/v1/verdicts", get(verdicts::by_decision))
         .route("/v1/outcomes", get(outcomes::list))
         .route("/v1/metrics/boomerang-rate", get(outcomes::boomerang_rate))

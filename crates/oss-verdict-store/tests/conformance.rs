@@ -6,8 +6,9 @@ use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewOutcome, NewVerdict, ObservedAccept, OpenError, OutcomeLabel,
-    OutcomeSource, PgStore, SqliteStore, Store, StoreError, StoreUrl, VerdictObligationRow,
+    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, OpenError,
+    OutcomeLabel, OutcomeSource, PgStore, SqliteStore, Store, StoreError, StoreUrl,
+    VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -347,6 +348,165 @@ async fn verdicts(s: &S) {
             "{what} left a record behind"
         );
     }
+}
+
+/// A run of `attempt` in `env`: evidence for `o1` (from check `c1`) and
+/// `o2` (from `c2`) on the files `sha256:a`, and a verdict that weighed one
+/// each.
+fn run(org: &str, contract_id: i64, attempt_id: &str, env: &str) -> NewRun {
+    let piece = |obligation: &str, check: &str| NewEvidence {
+        obligation_id: obligation.into(),
+        procedure_id: Some(check.into()),
+        environment_id: Some(env.into()),
+        ..evidence(org, contract_id, attempt_id, "sha256:a")
+    };
+    let mut v = verdict(org, contract_id, env, vec![]);
+    v.obligations.push(VerdictObligationRow {
+        obligation_id: "o2".into(),
+        state: "supported".into(),
+        evidence_ids: vec![],
+        reason: None,
+    });
+    NewRun {
+        attempt: NewAttempt {
+            environment_id: Some(env.into()),
+            ..attempt(org, attempt_id, contract_id)
+        },
+        artifact: artifact(org, "sha256:a", "manifest"),
+        evidence: vec![piece("o1", "c1"), piece("o2", "c2")],
+        verdict: v,
+        weighed: vec![vec![0], vec![1]],
+    }
+}
+
+async fn runs(s: &S) {
+    let c = s.insert_contract(contract("r-org", 1)).await.unwrap();
+    let all = || async {
+        s.query_evidence(&EvidenceFilter {
+            tenant_id: "r-org".into(),
+            contract_id: c.id,
+            obligation_id: None,
+            artifact_digest: None,
+        })
+        .await
+        .unwrap()
+    };
+    let verdict_in = |env: &str| {
+        let (s, env) = (s.clone(), env.to_owned());
+        async move {
+            s.get_verdict(&key("r-org", 1), "sha256:a", &env, "e1")
+                .await
+                .unwrap()
+        }
+    };
+
+    // A run is stored whole, and reads back record by record.
+    let first = s.record_run(run("r-org", c.id, "at", "env")).await.unwrap();
+    assert_eq!(
+        s.get_attempt("r-org", "at").await.unwrap(),
+        Some(first.attempt.clone())
+    );
+    assert_eq!(all().await, first.evidence, "in the order given");
+    assert_eq!(verdict_in("env").await, Some(first.verdict.clone()));
+    // Each row cites the evidence just stored for it, by its new id.
+    let (e1, e2) = (first.evidence[0].id, first.evidence[1].id);
+    assert_ne!(e1, e2);
+    let cited: Vec<&[i64]> = first
+        .verdict
+        .verdict
+        .obligations
+        .iter()
+        .map(|o| o.evidence_ids.as_slice())
+        .collect();
+    assert_eq!(cited, [&[e1][..], &[e2][..]]);
+    conflict(
+        s.insert_artifact(artifact("r-org", "sha256:a", "git_tree"))
+            .await,
+        "the artifact a run registered",
+    );
+
+    // A verdict that already exists: the second run stores nothing.
+    conflict(
+        s.record_run(run("r-org", c.id, "at-late", "env")).await,
+        "a run whose verdict exists",
+    );
+    assert_eq!(s.get_attempt("r-org", "at-late").await.unwrap(), None);
+    assert_eq!(all().await, first.evidence);
+    assert_eq!(verdict_in("env").await, Some(first.verdict.clone()));
+
+    // Whatever else is refused, the run is refused whole: a taken attempt
+    // id, evidence the store cannot take (after a piece it could), and a
+    // verdict it cannot take (after everything else).
+    conflict(
+        s.record_run(run("r-org", c.id, "at", "env-taken")).await,
+        "a run with a taken attempt id",
+    );
+    let mut bad = run("r-org", c.id, "at-bad", "env-bad");
+    bad.artifact.artifact_digest = "sha256:new".into();
+    for e in &mut bad.evidence {
+        e.artifact_digest = "sha256:new".into();
+    }
+    bad.evidence[1].observation = serde_json::json!({"result": "FAIL"});
+    conflict(s.record_run(bad).await, "a run with malformed evidence");
+    let mut bad = run("r-org", c.id, "at-bad", "env-bad");
+    bad.verdict.decision = "maybe".into();
+    conflict(s.record_run(bad).await, "a run with a malformed verdict");
+    let mut bad = run("r-org", c.id, "at-bad", "env-bad");
+    bad.weighed = vec![vec![0], vec![2]];
+    assert!(
+        matches!(s.record_run(bad).await, Err(StoreError::Internal(_))),
+        "a run citing evidence it does not carry"
+    );
+    assert_eq!(s.get_attempt("r-org", "at-bad").await.unwrap(), None);
+    assert_eq!(all().await, first.evidence);
+    for env in ["env-taken", "env-bad"] {
+        assert_eq!(verdict_in(env).await, None, "{env}");
+    }
+    s.insert_artifact(artifact("r-org", "sha256:new", "manifest"))
+        .await
+        .expect("the refused run left its artifact behind");
+
+    // Two runs at once for one verdict: one is stored, whole, and the other
+    // is a conflict that stores nothing.
+    let (a, b) = tokio::join!(
+        s.record_run(run("r-org", c.id, "at-a", "env-race")),
+        s.record_run(run("r-org", c.id, "at-b", "env-race"))
+    );
+    let (won, lost, loser) = match (a, b) {
+        (Ok(won), lost @ Err(_)) => (won, lost, "at-b"),
+        (lost @ Err(_), Ok(won)) => (won, lost, "at-a"),
+        (a, b) => panic!("one of two racing runs is stored: {a:?} {b:?}"),
+    };
+    conflict(lost, "the run that lost the race");
+    assert_eq!(s.get_attempt("r-org", loser).await.unwrap(), None);
+    assert_eq!(verdict_in("env-race").await, Some(won.verdict.clone()));
+    let stored = [first.evidence.clone(), won.evidence.clone()].concat();
+    assert_eq!(all().await, stored);
+
+    // The latest piece each check produced, whatever the files or the
+    // environment; evidence that names no check is left out.
+    s.insert_attempt(attempt("r-org", "at-api", c.id))
+        .await
+        .unwrap();
+    let mut unnamed = evidence("r-org", c.id, "at-api", "sha256:a");
+    unnamed.procedure_id = None;
+    s.insert_evidence(unnamed).await.unwrap();
+    let mut newer = evidence("r-org", c.id, "at-api", "sha256:new");
+    newer.procedure_id = Some("c1".into());
+    let newer = s.insert_evidence(newer).await.unwrap();
+    assert_eq!(
+        s.latest_evidence_per_procedure("r-org", c.id)
+            .await
+            .unwrap(),
+        vec![won.evidence[1].clone(), newer],
+        "ordered by id"
+    );
+    assert_eq!(
+        s.latest_evidence_per_procedure("r-other", c.id)
+            .await
+            .unwrap(),
+        vec![]
+    );
 }
 
 async fn decisions(s: &S) {
@@ -848,6 +1008,7 @@ async fn suite(s: S) {
     attempts(&s).await;
     evidence_rules(&s).await;
     verdicts(&s).await;
+    runs(&s).await;
     decisions(&s).await;
     outcomes(&s).await;
     idempotency(&s).await;
@@ -871,6 +1032,39 @@ async fn sqlite_file() -> (tempfile::TempDir, SqliteStore) {
 async fn sqlite() {
     let (_dir, s) = sqlite_file().await;
     suite(Arc::new(s)).await;
+}
+
+/// Two processes recording runs to one file (here, two stores opened on it)
+/// take turns: of two runs for one verdict, one is stored and the other is a
+/// conflict, never a busy or locked database.
+#[tokio::test]
+async fn sqlite_writers_on_one_file_take_turns() {
+    let (dir, a) = sqlite_file().await;
+    let b = SqliteStore::open(&dir.path().join("verdicts.db"))
+        .await
+        .unwrap();
+    let c = a.insert_contract(contract("w-org", 1)).await.unwrap();
+    for round in 0..20 {
+        let env = format!("env-{round}");
+        let (ra, rb) = tokio::join!(
+            a.record_run(run("w-org", c.id, &format!("a-{round}"), &env)),
+            b.record_run(run("w-org", c.id, &format!("b-{round}"), &env))
+        );
+        match (ra, rb) {
+            (Ok(_), Err(StoreError::Conflict(_))) | (Err(StoreError::Conflict(_)), Ok(_)) => {}
+            (ra, rb) => panic!("round {round}: {ra:?} {rb:?}"),
+        }
+    }
+    let stored = a
+        .query_evidence(&EvidenceFilter {
+            tenant_id: "w-org".into(),
+            contract_id: c.id,
+            obligation_id: None,
+            artifact_digest: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 40, "two pieces for each of the 20 verdicts");
 }
 
 /// Both databases number their schema the same, so a version names one

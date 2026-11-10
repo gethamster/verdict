@@ -2,7 +2,16 @@ use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{extract::State, Extension, Json};
 use serde_json::{json, Value};
 
-/// 200 with migration version when the store answers; 503 envelope otherwise.
+/// The feature a service has when it records a whole run in one request
+/// (`POST /v1/runs`).
+pub const RUNS: &str = "runs";
+
+/// What this service can do that an earlier one could not, for a client to
+/// check before it relies on it.
+pub const FEATURES: [&str; 1] = [RUNS];
+
+/// 200 with the migration version and [`FEATURES`] when the store answers;
+/// 503 envelope otherwise.
 pub async fn health(
     State(st): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -16,7 +25,10 @@ pub async fn health(
         .migration_version()
         .await
         .map_err(|_| ApiError::store_unavailable(&rid.0))?;
-    Ok(Json(
-        json!({ "status": "ok", "store": "up", "migration_version": v }),
-    ))
+    Ok(Json(json!({
+        "status": "ok",
+        "store": "up",
+        "migration_version": v,
+        "features": FEATURES,
+    })))
 }

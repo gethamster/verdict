@@ -102,3 +102,26 @@ pub async fn list(
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(rows))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct LatestQuery {
+    pub tenant: String,
+    pub contract: i64,
+}
+
+/// `GET /v1/evidence/latest?tenant=T&contract=ID`: the latest piece of
+/// evidence each check (`procedure_id`) produced for the contract, for any
+/// files in any environment, ordered by id. At most one piece per check,
+/// however many runs recorded evidence.
+pub async fn latest(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    Query(q): Query<LatestQuery>,
+) -> Result<Json<Vec<StoredEvidence>>, ApiError> {
+    let rows = st
+        .store
+        .latest_evidence_per_procedure(&q.tenant, q.contract)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    Ok(Json(rows))
+}

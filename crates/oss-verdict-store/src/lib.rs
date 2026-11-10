@@ -298,6 +298,57 @@ pub struct StoredVerdict {
     pub issued_at: DateTime<Utc>,
 }
 
+/// Why [`Store::record_run`] stored nothing when the run's verdict was
+/// already issued.
+pub const VERDICT_EXISTS: &str =
+    "a verdict already exists for this contract, artifact, environment and evaluator";
+
+/// One run to record whole: its attempt, the evidence its checks produced and
+/// the verdict that weighed exactly that evidence. See [`Store::record_run`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRun {
+    pub attempt: NewAttempt,
+    /// The evaluated artifact, registered if its organization has not yet.
+    pub artifact: NewArtifact,
+    /// The run's evidence, in the order it is stored.
+    pub evidence: Vec<NewEvidence>,
+    /// The verdict. Its rows' `evidence_ids` are not read: the store sets
+    /// them from `weighed`.
+    pub verdict: NewVerdict,
+    /// For each row of `verdict.obligations`, in order, the positions in
+    /// `evidence` of the evidence it weighed.
+    pub weighed: Vec<Vec<usize>>,
+}
+
+impl NewRun {
+    /// The verdict, each row citing the ids its weighed evidence was stored
+    /// under: `ids[i]` is the id of `evidence[i]`.
+    pub fn verdict_citing(&self, ids: &[i64]) -> Result<NewVerdict, StoreError> {
+        let bad = || StoreError::Internal("a run's weighed evidence does not match it".into());
+        if ids.len() != self.evidence.len() || self.weighed.len() != self.verdict.obligations.len()
+        {
+            return Err(bad());
+        }
+        let mut verdict = self.verdict.clone();
+        for (row, weighed) in verdict.obligations.iter_mut().zip(&self.weighed) {
+            row.evidence_ids = weighed
+                .iter()
+                .map(|at| ids.get(*at).copied().ok_or_else(bad))
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(verdict)
+    }
+}
+
+/// A recorded run, as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredRun {
+    pub attempt: StoredAttempt,
+    /// In the order given.
+    pub evidence: Vec<StoredEvidence>,
+    pub verdict: StoredVerdict,
+}
+
 /// What happened to accepted work afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -484,6 +535,23 @@ pub trait Store: Send + Sync + 'static {
         e: NewEvidence,
     ) -> Result<StoredEvidence, StoreError>;
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError>;
+
+    /// The latest evidence (highest id) each procedure produced for a
+    /// contract, for any artifact in any environment, ordered by id: at most
+    /// one piece per `procedure_id`, and none for evidence without one.
+    async fn latest_evidence_per_procedure(
+        &self,
+        tenant_id: &str,
+        contract_id: i64,
+    ) -> Result<Vec<StoredEvidence>, StoreError>;
+
+    /// Record a run in one transaction: its attempt, its artifact (as
+    /// [`Store::attach_evidence`] registers one), its evidence and its
+    /// verdict, whose rows cite the evidence just stored. All of it is
+    /// stored or none of it. A verdict that already exists for the same
+    /// contract, artifact, environment and evaluator is a `Conflict`, as is
+    /// anything the separate inserts would refuse.
+    async fn record_run(&self, run: NewRun) -> Result<StoredRun, StoreError>;
 
     /// Issue a Verdict with its per-obligation rows in one transaction.
     /// Insert-only; a repeated `(contract_id, contract_version, artifact_digest,

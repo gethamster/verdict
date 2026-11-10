@@ -40,6 +40,8 @@ Evidence links one observation to one obligation, one attempt and one artifact d
 
 A verdict judges one artifact in one environment. Only **fresh** evidence counts: evidence from the obligation's required producer, for the same artifact digest, whose producer reported an artifact match, collected in the same environment.
 
+A run's verdict weighs the evidence that run produced and no other: `oss-verdict run` records its attempt, its evidence and its verdict together ([`POST /v1/runs`](server.md#recording-a-run)), all of them or none. A verdict asked for through `POST /v1/verdicts` weighs every fresh piece stored for the artifact.
+
 Each obligation gets one state, by the first rule that applies:
 
 1. no fresh evidence: `unknown`;

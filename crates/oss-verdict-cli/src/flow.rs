@@ -16,8 +16,11 @@
 //! goes, on Linux, when the kernel killed a process for lack of memory while
 //! the checks ran (see [`crate::memory`]), whatever they found; when they ran
 //! at once, they first all run again, once, one at a time. Then it
-//! records a fresh attempt and one piece of evidence per obligation, in the
-//! contract's order, and asks the service for the verdict. How many checks
+//! records, in one request, a fresh attempt, one piece of evidence per
+//! obligation, in the contract's order, and the verdict, which weighs only
+//! that evidence. The service stores all of it or, when another run issued
+//! the verdict first, none of it. A service too old to record a run this way
+//! is refused before any check runs. How many checks
 //! ran at once is recorded with the evidence and, above one, as a limitation
 //! of the verdict. With
 //! [`Options::fail_fast`], a check behind a mandatory obligation that fails
@@ -25,9 +28,10 @@
 //! obligations of the ones that did not have no evidence.
 //!
 //! A [`Report`] holds the service's records as it returned them, plus this
-//! run's notes. A run *settles* its verdict only when the verdict weighed all
-//! of the evidence this run stored; otherwise (another run issued it first) it
-//! is undecided for this run, whatever the verdict says.
+//! run's notes. A run *settles* its verdict only when the verdict weighed the
+//! evidence this run stored; otherwise (another run issued it first, so this
+//! one stored nothing) it is undecided for this run, whatever the verdict
+//! says.
 
 use crate::api::{parse, segment, Api, TOKEN_VAR};
 use crate::artifact::{self, Artifact, Source};
@@ -40,9 +44,8 @@ use crate::{exit_code, Error, Result, EXIT_UNDECIDED};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
-use oss_verdict_server::evidence::AttachEvidenceRequest;
-use oss_verdict_server::verdicts::IssueVerdictRequest;
-use oss_verdict_store::{NewAttempt, NewEvidence, StoredContract, StoredEvidence, StoredVerdict};
+use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunEvidence};
+use oss_verdict_store::{StoredContract, StoredEvidence, StoredRun, StoredVerdict};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -362,6 +365,7 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
 }
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
+    api.can_record_runs().await?;
     preflight(api, p, "run", &RUN_NEEDS, Some(&opts.env)).await?;
     let (contract, contract_raw) = frozen(api, p, opts).await?;
     let artifact = digest(p, opts.source, opts.cache.as_deref())
@@ -496,78 +500,53 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
 
     let c = &p.contract;
     let attempt_id = fresh_attempt_id(artifact.digest(), &opts.env);
-    let attempt = NewAttempt {
-        id: attempt_id.clone(),
-        thread_id: opts
-            .trace_thread
-            .clone()
-            .unwrap_or_else(|| c.thread.clone()),
-        contract_id: contract.id,
-        tenant_id: p.tenant.clone(),
-        project_id: c.project.clone(),
-        principal_issuer: ISSUER.into(),
-        principal_subject: RUNNER.into(),
-        model_provider: None,
-        model_version: None,
-        generation_settings: None,
-        toolset_version: None,
-        shim_policy_version: None,
-        active_shims: Vec::new(),
-        environment_id: Some(opts.env.clone()),
-        input_artifact_digest: Some(artifact.digest().to_owned()),
-        budget: None,
-    };
-    api.post("/v1/attempts", &attempt, "recording the attempt")
-        .await?
-        .stored("recording the attempt")?;
-    let mut stored_ids = BTreeSet::new();
-    for o in &obligations {
-        let producer = o.evidence_requirement.producer.clone();
-        // A check fail-fast stopped observed nothing: its obligations stay
-        // unknown.
-        let Some(outcome) = outcomes.get(producer.as_str()) else {
-            continue;
-        };
-        let body = AttachEvidenceRequest {
-            evidence: NewEvidence {
-                contract_id: contract.id,
+    // A check fail-fast stopped observed nothing: its obligations stay
+    // unknown.
+    let evidence: Vec<RunEvidence> = obligations
+        .iter()
+        .filter_map(|o| {
+            let producer = &o.evidence_requirement.producer;
+            let outcome = outcomes.get(producer.as_str())?;
+            Some(RunEvidence {
                 obligation_id: o.id.clone(),
-                attempt_id: attempt_id.clone(),
-                artifact_digest: artifact.digest().to_owned(),
-                environment_id: Some(opts.env.clone()),
                 procedure_id: Some(producer.clone()),
                 procedure_version: Some(PROCEDURE_VERSION.into()),
                 producer_identity: Some(RUNNER.into()),
-                tenant_id: p.tenant.clone(),
-                principal_issuer: ISSUER.into(),
-                principal_subject: RUNNER.into(),
                 check_run_id: None,
                 observation: outcome.observation(jobs),
                 limitations: Vec::new(),
                 collection_status: "complete".into(),
                 artifact_match: true,
-            },
-            artifact_kind: "manifest".into(),
-            artifact_ref: None,
-        };
-        let stored = api
-            .post("/v1/evidence", &body, "attaching evidence")
-            .await?
-            .stored("attaching evidence")?;
-        let stored: StoredEvidence = parse(&stored, "attaching evidence")?;
-        stored_ids.insert(stored.id);
-    }
-    let request = IssueVerdictRequest {
+            })
+        })
+        .collect();
+    // The attempt, its evidence and the verdict, stored together or not at
+    // all. The attempt's id is new for every run, so two runs never send the
+    // same request.
+    let request = RecordRunRequest {
         tenant: p.tenant.clone(),
         project: c.project.clone(),
         thread: c.thread.clone(),
         version: c.version,
         artifact_digest: artifact.digest().to_owned(),
         environment_id: opts.env.clone(),
-        // Names the attempt that asked, so two runs never send the same request.
-        runner_id: format!("{RUNNER} {attempt_id}"),
         principal_issuer: ISSUER.into(),
         principal_subject: RUNNER.into(),
+        attempt: RunAttempt {
+            id: attempt_id.clone(),
+            thread_id: opts.trace_thread.clone(),
+            model_provider: None,
+            model_version: None,
+            generation_settings: None,
+            toolset_version: None,
+            shim_policy_version: None,
+            active_shims: Vec::new(),
+            budget: None,
+        },
+        artifact_kind: "manifest".into(),
+        artifact_ref: None,
+        evidence,
+        runner_id: format!("{RUNNER} {attempt_id}"),
         limitations: artifact
             .limitations()
             .into_iter()
@@ -577,29 +556,48 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             .chain(stopped_early)
             .collect(),
     };
+    let what = "recording the run";
     // A conflict (or a replay, which this run never sends) means another run
-    // issued the verdict for these files first.
-    let raced = match api
-        .post("/v1/verdicts", &request, "issuing the verdict")
-        .await?
-    {
-        crate::api::Written::Conflict(_) => true,
-        crate::api::Written::Done(reply) => reply["replayed"] == true,
-    };
-    let record = get_verdict(api, p, artifact.digest(), &opts.env)
-        .await?
-        .ok_or_else(|| Error::Protocol {
-            what: "issuing the verdict",
+    // issued the verdict for these files first, and nothing of this run was
+    // stored. `Err` then; otherwise the ids of the evidence stored.
+    let stored_ids: std::result::Result<BTreeSet<i64>, Error> =
+        match api.post("/v1/runs", &request, what).await? {
+            crate::api::Written::Done(reply) if reply["replayed"] != true => {
+                let run: StoredRun = parse(&reply, what)?;
+                Ok(run.evidence.iter().map(|e| e.id).collect())
+            }
+            crate::api::Written::Done(_) => Err(Error::Protocol {
+                what,
+                detail: "the run was recorded but its verdict cannot be read back".into(),
+            }),
+            crate::api::Written::Conflict(message) => Err(Error::Api {
+                what,
+                status: 409,
+                code: "conflict".into(),
+                message,
+            }),
+        };
+    let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? else {
+        // With no verdict to show, a refused run was refused for another
+        // reason, which is the error.
+        return Err(stored_ids.err().unwrap_or(Error::Protocol {
+            what,
             detail: "the verdict was issued but cannot be read back".into(),
-        })?;
+        }));
+    };
     let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
-    if raced {
-        r.notes.push(format!(
-            "another run issued the verdict for these files in {} first",
-            opts.env
-        ));
+    match stored_ids {
+        Ok(ids) => settle(&mut r, &ids),
+        Err(_) => {
+            r.settled = false;
+            r.notes.push(format!(
+                "another run issued the verdict for these files in {} first, so nothing of this \
+                 run was recorded and it does not settle the verdict shown: the run exits \
+                 {EXIT_UNDECIDED}. A verdict is final for its contract, files and environment.",
+                opts.env
+            ));
+        }
     }
-    settle(&mut r, &stored_ids);
     Ok(r)
 }
 
@@ -659,29 +657,25 @@ fn retry_one_at_a_time(kills: Option<u64>, jobs: usize) -> Option<u64> {
 /// milliseconds: the `duration_ms` of the latest evidence each check
 /// (`procedure_id`) produced for it, for any files in any environment. A
 /// check never recorded, or whose latest evidence gives no time, has none.
+/// The service picks the latest piece per check, so the reply holds at most
+/// one for each, however many runs were recorded.
 async fn last_durations(api: &Api, contract: &StoredContract) -> Result<BTreeMap<String, u64>> {
-    let what = "listing evidence";
+    let what = "reading how long the checks last took";
     let path = format!(
-        "/v1/evidence?tenant={}&contract={}",
+        "/v1/evidence/latest?tenant={}&contract={}",
         segment(&contract.contract.key.tenant),
         contract.id
     );
-    let listed: Vec<StoredEvidence> = match api.get(&path, what).await? {
-        Some(listed) => parse(&listed, what)?,
+    let latest: Vec<StoredEvidence> = match api.get(&path, what).await? {
+        Some(latest) => parse(&latest, what)?,
         None => Vec::new(),
     };
-    let mut latest: BTreeMap<String, &StoredEvidence> = BTreeMap::new();
-    for e in &listed {
-        let Some(check) = &e.evidence.procedure_id else {
-            continue;
-        };
-        if latest.get(check).is_none_or(|l| l.id < e.id) {
-            latest.insert(check.clone(), e);
-        }
-    }
     Ok(latest
         .into_iter()
-        .filter_map(|(check, e)| Some((check, e.evidence.observation["duration_ms"].as_u64()?)))
+        .filter_map(|e| {
+            let took = e.evidence.observation["duration_ms"].as_u64()?;
+            Some((e.evidence.procedure_id?, took))
+        })
         .collect())
 }
 
@@ -778,7 +772,8 @@ async fn run_checks<'a>(
 }
 
 /// Decide whether this run settles the verdict: it weighed every piece of
-/// evidence this run stored.
+/// evidence this run stored. A run that stored none (the files were already
+/// judged) settles what it shows.
 fn settle(r: &mut Report, stored: &BTreeSet<i64>) {
     let cited: BTreeSet<i64> = r
         .judged

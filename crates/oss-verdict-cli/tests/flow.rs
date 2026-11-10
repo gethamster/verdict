@@ -640,6 +640,43 @@ async fn foreign_evidence(api: &Api, contract_id: i64, digest: &str) {
 }
 
 #[tokio::test]
+async fn a_run_weighs_only_its_own_evidence() {
+    let dir = temp("own-evidence");
+    let p = project(&dir, 1, "It works.", "true");
+    let api = Api::memory();
+    let before = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+        .await
+        .unwrap();
+    // What a run that stopped part way would have left: a fail for the same
+    // files in env-b, with no verdict.
+    foreign_evidence(&api, before.contract.id, before.artifact.digest()).await;
+    let count = evidence_count(&api, before.contract.id).await;
+    let r = flow::run(&api, &p, &kept("env-b", Source::Manifest))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.decision, r.settled, r.exit_code()),
+        (Decision::Accept, true, 0),
+        "{:?}",
+        r.notes
+    );
+    // One piece per obligation, all from this run's attempt; the fail stays
+    // stored, uncited.
+    let attempts: std::collections::BTreeSet<&str> = r
+        .evidence
+        .iter()
+        .map(|e| e.evidence.attempt_id.as_str())
+        .collect();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(!attempts.contains("att-foreign"));
+    assert!(r.judged.iter().all(|j| j.evidence_ids.len() == 1));
+    assert_eq!(
+        evidence_count(&api, before.contract.id).await,
+        count + r.judged.len()
+    );
+}
+
+#[tokio::test]
 async fn each_environment_gets_its_own_verdict() {
     // The check passes only on a machine that has `ready`, which lives outside
     // the files being judged, and counts its runs in `runs`.

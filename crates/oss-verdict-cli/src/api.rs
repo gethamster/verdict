@@ -310,6 +310,28 @@ impl Api {
 }
 
 impl Api {
+    /// Refuse a running service that cannot record a run in one request
+    /// (`POST /v1/runs`), which `GET /health` says it can. A store in this
+    /// process always can.
+    pub async fn can_record_runs(&self) -> Result<()> {
+        let what = "asking the service what it can do";
+        let Transport::Remote { base, .. } = &self.0 else {
+            return Ok(());
+        };
+        let reply = self.send(Method::GET, "/health", None).await?;
+        if reply.status != 200 {
+            return Err(self.fail(&reply, what));
+        }
+        let can = reply.json(what)?["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f == oss_verdict_server::health::RUNS));
+        if can {
+            Ok(())
+        } else {
+            Err(Error::OldService(oss_verdict_store::redact_url(base)))
+        }
+    }
+
     /// Who the service says the token belongs to: `None` for a store in this
     /// process, or a service that does not authenticate (or predates
     /// `/v1/whoami`).
