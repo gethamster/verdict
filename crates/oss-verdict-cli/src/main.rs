@@ -117,6 +117,19 @@ enum Command {
         /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
+        /// Show the progress, but of the checks' output only the last 50
+        /// lines of each check that failed or could not run, once it has
+        /// ended. Nothing a check that passed printed is shown. Default:
+        /// $OSS_VERDICT_BRIEF (1 or true; 0 or false), else off. With
+        /// --quiet, nothing is shown
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        brief: Option<String>,
         /// How many checks to run at once, when the contract says
         /// `parallel = true`. Default: $OSS_VERDICT_JOBS, else the number of
         /// CPUs, but no more than one per 2 GiB of memory
@@ -579,6 +592,7 @@ async fn run(command: Command) -> Result<i32> {
         Command::Run {
             at,
             quiet,
+            brief,
             jobs,
             fail_fast,
             format,
@@ -593,6 +607,7 @@ async fn run(command: Command) -> Result<i32> {
             let redo = flow::redo_reason(redo)?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
+            let brief = flow::brief_or_default(brief)?;
             if let Some(rev) = &base {
                 // Read from git's objects: the work tree is not touched.
                 let tree = artifact::commit_tree(&at.dir, rev)?;
@@ -609,6 +624,7 @@ async fn run(command: Command) -> Result<i32> {
                 source: Source::Auto,
                 cache: hashes.folder(&at)?,
                 echo: !quiet,
+                brief,
                 jobs: jobs.unwrap_or_else(flow::default_jobs),
                 jobs_given: jobs.is_some(),
                 fail_fast,
@@ -620,7 +636,7 @@ async fn run(command: Command) -> Result<i32> {
             };
             if at.all {
                 let code = flow::run_all(&api, &projects, &opts, &mut |p, ended| {
-                    print_one_of_all(p, ended, (!quiet).then_some(format))
+                    print_one_of_all(p, ended, (!quiet).then_some(format), render::output)
                 })
                 .await;
                 close(&api).await;
@@ -628,7 +644,7 @@ async fn run(command: Command) -> Result<i32> {
             }
             let report = flow::run(&api, p, &opts).await;
             close(&api).await;
-            print(&report?, format)
+            print(&report?, format, render::output)
         }
         Command::Show {
             at,
@@ -684,7 +700,7 @@ async fn run(command: Command) -> Result<i32> {
                                 }
                             };
                             if !quiet {
-                                print_one_of_all(p, &ended, Some(format))?;
+                                print_one_of_all(p, &ended, Some(format), render::shown)?;
                             }
                             codes.push(ended.exit_code());
                         }
@@ -704,7 +720,7 @@ async fn run(command: Command) -> Result<i32> {
                         for note in &report.notes {
                             eprintln!("oss-verdict: note: {note}");
                         }
-                        eprint!("{}", render::output(&report, format));
+                        eprint!("{}", render::shown(&report, format));
                         report.exit_code()
                     }
                     Err(why) => {
@@ -730,7 +746,7 @@ async fn run(command: Command) -> Result<i32> {
             close(&api).await;
             match issued_or_not(shown?, issued_by.as_deref(), &env) {
                 Ok(report) if quiet => Ok(report.exit_code()),
-                Ok(report) => print(&report, format),
+                Ok(report) => print(&report, format, render::shown),
                 Err(_) if quiet => Ok(EXIT_UNDECIDED),
                 Err(why) => {
                     eprintln!("oss-verdict: {why}");
@@ -930,8 +946,13 @@ fn issued_or_not(
 
 /// One contract of `run --all` or `show --all`: its line on stdout, and on
 /// stderr its notes, what stopped it, and its verdict in `details`' format
-/// if that is wanted.
-fn print_one_of_all(p: &Project, ended: &Ended, details: Option<Format>) -> Result<()> {
+/// if that is wanted, as `render` renders it.
+fn print_one_of_all(
+    p: &Project,
+    ended: &Ended,
+    details: Option<Format>,
+    render: fn(&Report, Format) -> String,
+) -> Result<()> {
     let label = p.label();
     match ended {
         Ended::Judged(r) => {
@@ -939,7 +960,7 @@ fn print_one_of_all(p: &Project, ended: &Ended, details: Option<Format>) -> Resu
                 eprintln!("oss-verdict: note: {label}: {note}");
             }
             if let Some(format) = details {
-                eprint!("{}", render::output(r, format));
+                eprint!("{}", render(r, format));
             }
         }
         Ended::NoVerdict(why) => eprintln!("oss-verdict: {label}: {why}"),
@@ -987,11 +1008,11 @@ async fn close(api: &oss_verdict_cli::api::Api) {
 }
 
 /// Print the report and return its exit code.
-fn print(r: &Report, format: Format) -> Result<i32> {
+fn print(r: &Report, format: Format, render: fn(&Report, Format) -> String) -> Result<i32> {
     for note in &r.notes {
         eprintln!("oss-verdict: note: {note}");
     }
-    emit(render::output(r, format).as_bytes(), "the verdict")?;
+    emit(render(r, format).as_bytes(), "the verdict")?;
     Ok(r.exit_code())
 }
 

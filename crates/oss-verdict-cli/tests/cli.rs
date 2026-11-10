@@ -1523,6 +1523,122 @@ async fn check_output_is_shown_a_line_at_a_time_after_its_checks_id() {
 }
 
 #[tokio::test]
+async fn brief_shows_only_the_last_lines_of_checks_that_did_not_pass() {
+    // With --brief (or $OSS_VERDICT_BRIEF), stderr has the progress, nothing
+    // a passing check printed, and the last 50 lines of a failed one after a
+    // line saying how many came before. The verdict on stdout is the same,
+    // -q still shows nothing, and the failed check's last lines are kept
+    // with its evidence either way: `show` prints them.
+    let count = |word: &str, n: u32| {
+        format!("i=1; while [ $i -le {n} ]; do echo {word}-$i; i=$((i + 1)); done")
+    };
+    let dir = temp("brief");
+    let text = checks_text(&[
+        ("noisy", &count("fine", 60)),
+        ("bad", &format!("{}; exit 1", count("wrong", 70))),
+    ]);
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let records = temp("brief-store");
+    let store = format!("sqlite://{}", records.join("v.db").display());
+    let run = |args: &[&str], brief: Option<&str>| {
+        let mut c = bin();
+        c.args(["run", "--store", &store]).args(args).arg(&*dir);
+        if let Some(v) = brief {
+            c.env("OSS_VERDICT_BRIEF", v);
+        }
+        ran(c)
+    };
+    let freeze = cli(&["freeze", "--store", &store], Some(&dir)).await;
+    assert_eq!(freeze.code, 0, "{}", freeze.stderr);
+
+    let mut verdicts = Vec::new();
+    for (n, (args, var, brief)) in [
+        (&[][..], None, false),
+        (&["--brief"], None, true),
+        (&["--brief=true"], Some("0"), true),
+        (&["--brief=false"], Some("1"), false),
+        (&[], Some("1"), true),
+        (&[], Some("true"), true),
+        (&[], Some("0"), false),
+        (&[], Some("false"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{args:?} {var:?}");
+        let env = format!("env-{n}");
+        let r = run(&[args, &["--env", &env]].concat(), var).await;
+        assert_eq!(r.code, 1, "{what}: {}", r.stderr);
+        let has = |line: &str| r.stderr.lines().any(|l| l == line);
+        assert_eq!(has("[noisy] fine-1"), !brief, "{what}: {}", r.stderr);
+        assert_eq!(has("[noisy] fine-60"), !brief, "{what}");
+        assert_eq!(has("[bad] wrong-20"), !brief, "{what}");
+        assert!(has("[bad] wrong-21") && has("[bad] wrong-70"), "{what}");
+        assert_eq!(
+            has("oss-verdict: bad: 20 earlier lines of its output not shown; the last 50 follow"),
+            brief,
+            "{what}: {}",
+            r.stderr
+        );
+        assert!(r.stderr.contains("noisy passed in"), "{what}");
+        assert!(r.stderr.contains("bad failed in"), "{what}");
+        assert!(!r.stdout.contains("wrong-"), "{what}: {}", r.stdout);
+        verdicts.push(
+            r.stdout
+                .replace(&env, "env")
+                .replace(|c: char| c.is_ascii_digit(), ""),
+        );
+
+        let shown = cli(&["show", "--store", &store, "--env", &env], Some(&dir)).await;
+        assert_eq!(shown.code, 1, "{what}: {}", shown.stderr);
+        assert!(
+            shown.stdout.contains("\n```text\nwrong-21\n")
+                && shown.stdout.contains("\nwrong-70\n```\n"),
+            "{what}: {}",
+            shown.stdout
+        );
+        assert!(!shown.stdout.contains("wrong-20\n"), "{what}");
+        assert!(!shown.stdout.contains("fine-"), "{what}");
+    }
+    assert!(verdicts.iter().all(|v| *v == verdicts[0]), "{verdicts:?}");
+
+    let quiet = run(&["--brief", "-q", "--env", "quiet"], None).await;
+    assert_eq!(quiet.code, 1, "{}", quiet.stderr);
+    assert!(!quiet.stderr.contains("wrong-") && !quiet.stderr.contains("bad failed"));
+
+    // A value that is neither on nor off stops the run before any check.
+    for (args, var) in [
+        (&["--brief=maybe"][..], None),
+        (&[], Some("maybe")),
+        (&[], Some("")),
+    ] {
+        let r = run(&[args, &["--env", "refused"]].concat(), var).await;
+        let from = if args.is_empty() {
+            "$OSS_VERDICT_BRIEF"
+        } else {
+            "--brief"
+        };
+        assert_eq!(r.code, 3, "{args:?} {var:?}: {}", r.stderr);
+        assert!(r.stderr.contains(from), "{}", r.stderr);
+        assert!(!r.stderr.contains("started"), "{}", r.stderr);
+    }
+}
+
+#[tokio::test]
+async fn brief_shows_the_last_lines_of_a_check_that_could_not_run() {
+    let dir = temp("brief-could-not-run");
+    let text = checks_text(&[("gone", "echo before; echo more >&2; exit 127")]);
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let mut c = bin();
+    c.args(["run", "--store", "memory", "--brief"]).arg(&*dir);
+    let r = ran(c).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    let has = |line: &str| r.stderr.lines().any(|l| l == line);
+    assert!(has("[gone] before") && has("[gone] more"), "{}", r.stderr);
+    assert!(!r.stderr.contains("not shown"), "{}", r.stderr);
+}
+
+#[tokio::test]
 async fn progress_shows_what_runs_what_waits_and_for_how_long() {
     // Without -q, stderr shows a header (how many checks, how many at once,
     // the CPUs), a line when each check starts or ends with the checks
