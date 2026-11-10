@@ -55,6 +55,7 @@ Same contract, two artifacts, two verdicts. On your own project: `oss-verdict in
 - **"Done" is defined first.** The obligations and the checks that prove them are frozen before the work. A frozen version never changes, and every verdict names the version it was judged against.
 - **Bound to the exact files.** A verdict names a digest of the bytes of the files it judged, so changed files need a new verdict.
 - **No averaging.** One contradicted mandatory obligation rejects, whatever else passed. The rules are fixed and versioned.
+- **Cheap to keep current.** A check can declare the files it depends on. After an unrelated change its pass is reused, and the new verdict says so.
 - **Local by default.** One binary and one SQLite file, with nothing to start. Use Postgres or a shared server when a team needs one.
 - **Made for agents.** An agent skill, a Claude Code Stop hook, and exit codes that agents and CI can act on.
 - **Standard formats.** Markdown for people, JSON for tools, and in-toto statements ready to sign.
@@ -108,6 +109,22 @@ To change a frozen contract, bump its `version` and freeze again ([the contract 
 
 A repository can also keep a contract for each change, in `.oss-verdict/changes/<name>/contract.toml`. `oss-verdict freeze --all` freezes them with the standing contract, and `oss-verdict run --all` judges the files against every one ([change contracts](docs/cli.md#change-contracts)).
 
+A verdict is for every file, so any change needs a new one. To keep that cheap, a check can declare its `inputs`, the files or folders its result depends on:
+
+```toml
+[[check]]
+id = "rate-limit"
+run = "cargo test rate_limit"
+inputs = ["src/api", "Cargo.lock"]
+```
+
+While those files are unchanged, `run` reuses the check's last pass instead of running it, and the verdict names the checks it did not run. `oss-verdict show --checks` says what a run would do with each check now, and `run --no-reuse` runs them all. Inputs are your promise: oss-verdict does not watch what a check reads ([inputs and reuse](docs/cli.md#inputs-and-reuse)).
+
+Two more things a contract or a run can say:
+
+- `parallel = true` at the top of a contract lets its checks run at the same time ([checks](docs/cli.md#checks)).
+- `oss-verdict run --redo REASON` judges the same files again when the machine, not the files, caused a reject. The earlier verdict stays on record ([redoing a verdict](docs/cli.md#redoing-a-verdict)).
+
 ## With Claude Code and other agents
 
 1. Once per project, run `oss-verdict init` and install the skill, which teaches the agent the loop:
@@ -134,7 +151,7 @@ The rules are in [docs/how-it-works.md](docs/how-it-works.md).
 
 | Page | Covers |
 |---|---|
-| [CLI reference](docs/cli.md) | Commands, the contract file, checks, the artifact, stores, output and exit codes |
+| [CLI reference](docs/cli.md) | Commands, the contract file, change contracts, checks, inputs and reuse, the artifact, redoing a verdict, stores, output and exit codes |
 | [Coding agents](docs/coding-agents.md) | The loop, the next task, the skill, the Claude Code Stop hook |
 | [How it works](docs/how-it-works.md) | Obligations, evidence and the verdict rules |
 | [Running the service](docs/server.md) | `oss-verdict-server` and its HTTP API |
