@@ -737,6 +737,7 @@ mod tests {
             expect: expect.map(str::to_owned),
             timeout_secs: NonZeroU64::new(timeout_secs).unwrap(),
             files: Vec::new(),
+            inputs: Vec::new(),
         }
     }
 

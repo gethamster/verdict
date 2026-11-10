@@ -53,6 +53,12 @@ const DOMAIN: &str = "oss-verdict.artifact"; // rename:keep
 /// The manifest's version: 2 hashes the bytes on disk, with empty folders.
 const DIGEST_VERSION: u32 = 2;
 
+/// Hashed into every inputs digest: never change it (rename:keep).
+const INPUTS_DOMAIN: &str = "oss-verdict.inputs"; // rename:keep
+
+/// The version of an inputs digest's body.
+const INPUTS_VERSION: u32 = 1;
+
 /// The `-c` settings every git call uses: no file-system monitor, no fetching
 /// (`protocol.allow=never`, so no transport program runs), and nothing the
 /// repository's own config could change about which files git lists.
@@ -173,6 +179,44 @@ impl Artifact {
     /// digest does not cover.
     pub fn ignored(&self) -> &[String] {
         &self.seen.ignored
+    }
+
+    /// The digest of the part of these files a check declares as its
+    /// `inputs`: `sha256:` of `oss-verdict.inputs`, a zero byte and the
+    /// canonical JSON of `{"digest_version": 1, "kind": "inputs", "entries":
+    /// […]}`, the manifest's entries that are an input or under one, each
+    /// with its path from the project folder `dir` instead of the judged
+    /// root. An input covers the file or empty folder of that name and
+    /// everything under a folder of that name, spelled as on disk; one that
+    /// names nothing covers nothing. What the manifest leaves out, such as
+    /// ignored files, is not covered either.
+    pub fn inputs_digest(&self, dir: &Path, inputs: &[String]) -> Result<String> {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let root = &self.binding.root;
+        let prefix = real(dir)
+            .strip_prefix(real(root))
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .map_err(|_| {
+                Error::Local(format!(
+                    "{} is not among the files digested at {}, so its checks' inputs cannot be \
+                     found",
+                    dir.display(),
+                    root.display()
+                ))
+            })?;
+        let entries: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let path = from_folder(&prefix, &e.path)?;
+                inputs.iter().any(|i| input_covers(i, path)).then(|| Entry {
+                    path: path.to_owned(),
+                    ..e.clone()
+                })
+            })
+            .collect();
+        let body = json!({"digest_version": INPUTS_VERSION, "kind": "inputs", "entries": entries});
+        Ok(wrap(INPUTS_DOMAIN, &body))
     }
 
     /// The verdict's limitations for what the checks could see but the
@@ -342,10 +386,27 @@ impl std::fmt::Display for Change {
     }
 }
 
-fn wrap(body: &Value) -> String {
+/// `path`, from the judged root, as its path from the folder `prefix` there
+/// (empty for the root itself), when it is under that folder.
+fn from_folder<'p>(prefix: &str, path: &'p str) -> Option<&'p str> {
+    if prefix.is_empty() {
+        return Some(path);
+    }
+    path.strip_prefix(prefix)?.strip_prefix('/')
+}
+
+/// Whether `path` is the input `input` or under it: a folder covers what it
+/// holds, never a name it only begins. An input may end in one `/`.
+fn input_covers(input: &str, path: &str) -> bool {
+    let input = input.strip_suffix('/').unwrap_or(input);
+    path.strip_prefix(input)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn wrap(domain: &str, body: &Value) -> String {
     let canon = jcs::canonicalize(body).expect("digest bodies hold only strings and integers");
     let mut h = Context::new(&SHA256);
-    h.update(DOMAIN.as_bytes());
+    h.update(domain.as_bytes());
     h.update(&[0]);
     h.update(canon.as_bytes());
     format!("sha256:{}", hex::encode(h.finish()))
@@ -1213,7 +1274,7 @@ impl<'t> Walk<'t> {
             keys: self.keys,
         };
         Ok(Artifact {
-            digest: wrap(&body),
+            digest: wrap(DOMAIN, &body),
             entries,
             seen: self.seen,
             binding,
@@ -1788,6 +1849,91 @@ mod tests {
             Found::Entry(e, read) => (e, read),
             _ => panic!("not read as a file"),
         }
+    }
+
+    #[test]
+    fn an_inputs_digest_covers_the_inputs_and_what_is_under_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for path in ["a/x", "a/sub/z", "ab/x", "b/y", "other"] {
+            write(path, "0");
+        }
+        let inputs = |list: &[&str]| -> Vec<String> { list.iter().map(|i| (*i).into()).collect() };
+        let of = |list: &[&str]| {
+            digest(&root, Source::Manifest)
+                .unwrap()
+                .inputs_digest(&root, &inputs(list))
+                .unwrap()
+        };
+        let (folder, file) = (of(&["a"]), of(&["b/y"]));
+        assert!(
+            folder.starts_with("sha256:") && folder.len() == 71,
+            "{folder}"
+        );
+        assert_ne!(folder, file);
+        // A folder may end in `/`, and saying an input twice, or one under
+        // another, changes nothing.
+        assert_eq!(of(&["a/"]), folder);
+        assert_eq!(of(&["a", "a", "a/sub"]), folder);
+        // Inputs that name nothing cover nothing, whichever they are.
+        assert_eq!(of(&["not/here/yet"]), of(&["nor/this"]));
+        assert_ne!(of(&["not/here/yet"]), folder);
+
+        // What is outside the inputs does not count: neither another file
+        // nor a folder whose name the input only begins.
+        write("other", "1");
+        write("ab/x", "1");
+        assert_eq!((of(&["a"]), of(&["b/y"])), (folder.clone(), file.clone()));
+        // What is under them does: changed, added or deleted.
+        write("a/sub/z", "1");
+        let changed = of(&["a"]);
+        assert_ne!(changed, folder);
+        write("a/new", "n");
+        let added = of(&["a"]);
+        assert_ne!(added, changed);
+        std::fs::remove_file(root.join("a/sub/z")).unwrap();
+        std::fs::remove_file(root.join("a/new")).unwrap();
+        write("a/sub/z", "0");
+        assert_eq!(of(&["a"]), folder, "the same files again");
+        std::fs::remove_file(root.join("a/sub/z")).unwrap();
+        assert_ne!(of(&["a"]), folder);
+        assert_eq!(of(&["b/y"]), file);
+        write("b/y", "1");
+        assert_ne!(of(&["b/y"]), file);
+    }
+
+    #[test]
+    fn an_inputs_digest_names_files_from_the_project_folder() {
+        // The same project, as the judged root and as a folder inside it:
+        // inputs are paths from the project folder, so its checks' inputs
+        // digests are the same.
+        let tmp = tempfile::tempdir().unwrap();
+        let (alone, outer) = (tmp.path().join("alone"), tmp.path().join("outer"));
+        let inner = outer.join("pkg/project");
+        for project in [&alone, &inner] {
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(project.join("src/lib"), "code").unwrap();
+            std::fs::write(project.join("notes"), "n").unwrap();
+        }
+        // A folder of the same name beside the project is not its input.
+        std::fs::create_dir_all(outer.join("src")).unwrap();
+        std::fs::write(outer.join("src/lib"), "other code").unwrap();
+        let src = ["src".to_owned()];
+        let whole = digest(&outer, Source::Manifest).unwrap();
+        let want = digest(&alone, Source::Manifest)
+            .unwrap()
+            .inputs_digest(&alone, &src)
+            .unwrap();
+        assert_eq!(whole.inputs_digest(&inner, &src).unwrap(), want);
+        assert_ne!(whole.inputs_digest(&outer, &src).unwrap(), want);
+        // A folder that is not among the digested files has no inputs there.
+        let e = whole.inputs_digest(&alone, &src).unwrap_err().to_string();
+        assert!(e.contains("is not among the files digested"), "{e}");
     }
 
     #[test]

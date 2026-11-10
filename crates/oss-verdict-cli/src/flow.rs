@@ -12,7 +12,8 @@
 //! recorded as the next revision of it, which then counts instead (the
 //! earlier revisions stay stored). On a service that authenticates, that
 //! needs `verdict:redo`.
-//! Otherwise every check runs once: one at a time, or, when the contract
+//! Otherwise every check runs once, except one whose pass is reused (below):
+//! one at a time, or, when the contract
 //! froze `parallel = true`, several at once (see [`Options::jobs`]), the
 //! ones that took longest when last recorded for the contract first.
 //! If any check could not run, the others are stopped and nothing about the
@@ -30,6 +31,20 @@
 //! [`Options::fail_fast`], a check behind a mandatory obligation that fails
 //! stops the others too; the checks that ended are recorded, and the
 //! obligations of the ones that did not have no evidence.
+//!
+//! A check may declare `inputs`: the files its result depends on, by the
+//! contract author's word. `run` digests the part of the files under them
+//! ([`Artifact::inputs_digest`]) and records it in the check's observation
+//! as `inputs_digest`. A check is not run when the newest evidence recorded
+//! for it, for this contract and environment, is a pass with the same
+//! `inputs_digest`: the run then records that observation again, as new
+//! evidence for these files, with `reused_from` naming the evidence of the
+//! run that ran the check, and the verdict has a limitation naming the
+//! checks that were not run. So a verdict still weighs only evidence its own
+//! run recorded, for every obligation. A fail is never reused, nor is a pass
+//! another caller recorded; a redo, and a run with [`Options::reuse`] off,
+//! reuse nothing. [`would_run`] says what a run would do with each check,
+//! for `show --checks`.
 //!
 //! A frozen contract holds the SHA-256 of every file its checks list
 //! (`files`). `run` compares them with the project's files before any check
@@ -192,6 +207,10 @@ pub struct Options {
     /// record the result as the next revision. `None` judges files that
     /// have no verdict yet, and reruns nothing for files that have one.
     pub redo: Option<String>,
+    /// Reuse the recorded pass of a check whose declared inputs are
+    /// unchanged instead of running it. Off with `--no-reuse`, and for a
+    /// store that keeps nothing. A redo never reuses.
+    pub reuse: bool,
 }
 
 /// The reason given with `--redo`, which must say something.
@@ -360,8 +379,8 @@ pub async fn freeze(api: &Api, p: &Project) -> Result<StoredContract> {
 }
 
 /// The frozen contract this file names, which must match it exactly.
-async fn frozen(api: &Api, p: &Project, opts: &Options) -> Result<(StoredContract, Value)> {
-    if opts.freeze {
+async fn frozen(api: &Api, p: &Project, freeze_first: bool) -> Result<(StoredContract, Value)> {
+    if freeze_first {
         freeze(api, p).await?;
     }
     let (stored, raw) = get_contract(api, p).await?.ok_or_else(|| {
@@ -448,7 +467,7 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
 
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     can_run(api, p, opts).await?;
-    let ready = frozen(api, p, opts).await?;
+    let ready = frozen(api, p, opts.freeze).await?;
     let artifact = files(p, opts).await?;
     judge(api, p, opts, ready, artifact).await
 }
@@ -520,32 +539,35 @@ async fn judge(
     // Each frozen check runs once, however many obligations it proves, in the
     // order the obligations first name them.
     let (checks, parallel) = frozen_checks(&contract)?;
-    let checks: BTreeMap<String, Check> = checks.into_iter().map(|c| (c.id.clone(), c)).collect();
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
+    let named = named_checks(&checks, &obligations)?;
+    // What each check with inputs depends on in these files, and the checks
+    // whose recorded pass for the same stands in for running them.
+    let inputs = inputs_digests(p, &artifact, &named)?;
+    let reused = if opts.reuse && redo.is_none() {
+        reusable(api, &contract, &opts.env, &inputs).await?
+    } else {
+        BTreeMap::new()
+    };
     // One view of PATH for the whole run: the sh, the checks' PATH and the
     // limitation naming the folders inside the files all come from it.
     let tools = Tools::for_files(&p.dir)?;
     let path_limitations = [tools.limitation(), tools.dropped()];
     let sh = check::sh(&tools)?;
-    let mut to_run: Vec<&Check> = Vec::new();
+    let to_run: Vec<&Check> = named
+        .iter()
+        .copied()
+        .filter(|c| !reused.contains_key(&c.id))
+        .collect();
     // A fail from one of these contradicts a mandatory obligation, which
     // rejects whatever the other checks find.
-    let mut decisive = BTreeSet::new();
-    for o in &obligations {
-        let id = o.evidence_requirement.producer.as_str();
-        let check = checks.get(id).ok_or_else(|| Error::Protocol {
-            what: "reading the contract",
-            detail: format!(
-                "obligation `{}` names check `{id}`, which is not frozen",
-                o.id
-            ),
-        })?;
-        if !to_run.iter().any(|c| c.id == id) {
-            to_run.push(check);
-        }
-        if o.mandatory {
-            decisive.insert(id);
-        }
+    let decisive: BTreeSet<&str> = obligations
+        .iter()
+        .filter(|o| o.mandatory)
+        .map(|o| o.evidence_requirement.producer.as_str())
+        .collect();
+    if opts.echo && !reused.is_empty() {
+        check::show(format!("oss-verdict: {}\n", reuse_line(&named, &reused)).into_bytes()).await;
     }
     // Evidence and limitations keep the contract's order; only the starts
     // are reordered, and only for checks that may run at once.
@@ -556,7 +578,7 @@ async fn judge(
     let mut at_once = at_once(parallel, opts);
     // On Linux, the kernel's count of OOM kills in this process's cgroup,
     // before the first check starts and after the last one ends.
-    let mut oom = OomKills::start();
+    let mut oom = (!to_run.is_empty()).then(OomKills::start).flatten();
     let attempt = |at_once| run_checks(&tools, &sh, &starting, &decisive, &p.dir, at_once, opts);
     let mut ran = attempt(at_once).await;
     let mut kills = oom.as_ref().and_then(OomKills::since);
@@ -630,20 +652,30 @@ async fn judge(
     let c = &p.contract;
     let attempt_id = fresh_attempt_id(artifact.digest(), &opts.env);
     // A check fail-fast stopped observed nothing: its obligations stay
-    // unknown.
+    // unknown. A check that was not run has its reused observation recorded
+    // again, for these files.
     let evidence: Vec<RunEvidence> = obligations
         .iter()
         .filter_map(|o| {
             let producer = &o.evidence_requirement.producer;
-            let outcome = outcomes.get(producer.as_str())?;
+            let (observation, limitations) = match reused.get(producer) {
+                Some(r) => (r.observation.clone(), vec![r.limitation()]),
+                None => {
+                    let mut observed = outcomes.get(producer.as_str())?.observation(jobs);
+                    if let Some(digest) = inputs.get(producer) {
+                        observed[INPUTS_DIGEST] = digest.as_str().into();
+                    }
+                    (observed, Vec::new())
+                }
+            };
             Some(RunEvidence {
                 obligation_id: o.id.clone(),
                 procedure_id: Some(producer.clone()),
                 procedure_version: Some(PROCEDURE_VERSION.into()),
                 producer_identity: Some(RUNNER.into()),
                 check_run_id: None,
-                observation: outcome.observation(jobs),
-                limitations: Vec::new(),
+                observation,
+                limitations,
                 collection_status: "complete".into(),
                 artifact_match: true,
             })
@@ -683,6 +715,7 @@ async fn judge(
             .chain(made_empty)
             .chain(together)
             .chain(stopped_early)
+            .chain(reuse_limitation(&named, &reused))
             .collect(),
         redo: redo.clone(),
     };
@@ -739,6 +772,252 @@ async fn judge(
         }
     }
     Ok(r)
+}
+
+/// The observation key holding a check's inputs digest.
+const INPUTS_DIGEST: &str = "inputs_digest";
+/// The observation key naming the evidence a check's pass is reused from.
+const REUSED_FROM: &str = "reused_from";
+
+/// The frozen `checks` the `obligations` name, each once, in the order the
+/// obligations first name them: the checks a run is about.
+fn named_checks<'a>(checks: &'a [Check], obligations: &[Obligation]) -> Result<Vec<&'a Check>> {
+    let mut named: Vec<&Check> = Vec::new();
+    for o in obligations {
+        let id = o.evidence_requirement.producer.as_str();
+        let check = checks
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| Error::Protocol {
+                what: "reading the contract",
+                detail: format!(
+                    "obligation `{}` names check `{id}`, which is not frozen",
+                    o.id
+                ),
+            })?;
+        if !named.iter().any(|c| c.id == id) {
+            named.push(check);
+        }
+    }
+    Ok(named)
+}
+
+/// The inputs digest of each of `checks` that declares inputs, by check id,
+/// for the project's files as `artifact` holds them.
+fn inputs_digests(
+    p: &Project,
+    artifact: &Artifact,
+    checks: &[&Check],
+) -> Result<BTreeMap<String, String>> {
+    checks
+        .iter()
+        .filter(|c| !c.inputs.is_empty())
+        .map(|c| Ok((c.id.clone(), artifact.inputs_digest(&p.dir, &c.inputs)?)))
+        .collect()
+}
+
+/// A check's recorded pass that stands in for running it.
+#[derive(Debug, Clone, PartialEq)]
+struct Reused {
+    /// The evidence of the run that ran the check.
+    from: i64,
+    /// What is recorded again: the reused observation, with `reused_from`.
+    observation: Value,
+}
+
+impl Reused {
+    /// `latest`, the newest evidence of a check in `env` for the contract
+    /// `contract_id`, as what stands in for running the check on files
+    /// whose inputs digest for it is `digest`; none unless it is a whole
+    /// pass, by this procedure, for the same inputs digest, recorded by
+    /// `principal` (issuer and subject): the one this run records as, so a
+    /// run never takes another caller's word for a pass. Reused evidence
+    /// that was itself reused keeps naming the evidence of the run that ran
+    /// the check.
+    fn of(
+        latest: &StoredEvidence,
+        contract_id: i64,
+        env: &str,
+        principal: (&str, &str),
+        digest: &str,
+    ) -> Option<Self> {
+        let e = &latest.evidence;
+        let o = &e.observation;
+        let stands = e.contract_id == contract_id
+            && e.environment_id.as_deref() == Some(env)
+            && (e.principal_issuer.as_str(), e.principal_subject.as_str()) == principal
+            && e.procedure_version.as_deref() == Some(PROCEDURE_VERSION)
+            && e.collection_status == "complete"
+            && e.artifact_match
+            && o["result"] == "pass"
+            && o[INPUTS_DIGEST] == digest;
+        if !stands {
+            return None;
+        }
+        let from = o[REUSED_FROM].as_i64().unwrap_or(latest.id);
+        let mut observation = o.clone();
+        observation[REUSED_FROM] = from.into();
+        Some(Self { from, observation })
+    }
+
+    /// The limitation of the evidence recorded for a check that was not run.
+    fn limitation(&self) -> String {
+        format!(
+            "the check was not run on these files: this repeats evidence #{}, recorded for the \
+             same declared inputs",
+            self.from
+        )
+    }
+}
+
+/// The checks of `contract` a run in `env` need not run, by id: each one
+/// with an inputs digest in `inputs` whose newest evidence recorded for the
+/// contract in `env` is a pass for that digest, recorded by the principal a
+/// run through `api` records as ([`Reused::of`]). Asks nothing when no check
+/// declares inputs.
+async fn reusable(
+    api: &Api,
+    contract: &StoredContract,
+    env: &str,
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Reused>> {
+    if inputs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let what = "reading the checks' latest evidence";
+    let path = format!(
+        "/v1/evidence/latest?tenant={}&contract={}&environment={}",
+        segment(&contract.contract.key.tenant),
+        contract.id,
+        segment(env)
+    );
+    let latest: Vec<StoredEvidence> = match api.get(&path, what).await? {
+        Some(latest) => parse(&latest, what)?,
+        None => Vec::new(),
+    };
+    // A service that authenticates records the token's caller, whatever the
+    // request says; anything else records what the run sends.
+    let me = api.whoami().await?;
+    let principal = match &me {
+        Some(me) => (oss_verdict_server::auth::ISSUER, me.caller_id.as_str()),
+        None => (ISSUER, RUNNER),
+    };
+    Ok(latest
+        .iter()
+        .filter_map(|e| {
+            let check = e.evidence.procedure_id.as_ref()?;
+            let reused = Reused::of(e, contract.id, env, principal, inputs.get(check)?)?;
+            Some((check.clone(), reused))
+        })
+        .collect())
+}
+
+/// The checks of `named` that were not run, as `` `id` (evidence #N) ``.
+fn reused_list(named: &[&Check], reused: &BTreeMap<String, Reused>) -> Vec<String> {
+    named
+        .iter()
+        .filter_map(|c| {
+            Some(format!(
+                "`{}` (evidence #{})",
+                c.id,
+                reused.get(&c.id)?.from
+            ))
+        })
+        .collect()
+}
+
+/// The progress line of a run that reuses checks' passes.
+fn reuse_line(named: &[&Check], reused: &BTreeMap<String, Reused>) -> String {
+    let list = reused_list(named, reused);
+    let (are, their) = if list.len() == 1 {
+        ("is", "its")
+    } else {
+        ("are", "their")
+    };
+    format!(
+        "{} of {} checks {are} not run: {their} declared inputs are unchanged since {their} \
+         recorded pass, which is reused: {}",
+        list.len(),
+        named.len(),
+        list.join(", ")
+    )
+}
+
+/// The verdict's limitation naming the checks that were not run, if any.
+fn reuse_limitation(named: &[&Check], reused: &BTreeMap<String, Reused>) -> Option<String> {
+    let list = reused_list(named, reused);
+    (!list.is_empty()).then(|| {
+        format!(
+            "these checks were not run, because the files the contract declares as their inputs \
+             are the same as when they last passed in this environment, and that pass is \
+             reused: {}. Inputs are declared by the contract, not observed: nothing shows that \
+             a check reads only what it declares",
+            list.join(", ")
+        )
+    })
+}
+
+/// What a run would do with a check now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Would {
+    /// Nothing: the files already have a verdict.
+    Judged,
+    /// Reuse the check's recorded pass.
+    Reuse,
+    /// Run it.
+    Run,
+}
+
+impl Would {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Judged => "judged",
+            Self::Reuse => "reuse",
+            Self::Run => "run",
+        }
+    }
+}
+
+/// `show --checks`: what a run in `env`, recording where `api` reads, would
+/// do now with each check of the contract that an obligation names, in the
+/// contract's order, for the files `artifact` holds. `Err` with the reason
+/// when a run would refuse instead: the contract is not frozen, or differs
+/// from the frozen one. Reads only; nothing is recorded.
+pub async fn would_run(
+    api: &Api,
+    p: &Project,
+    artifact: &Artifact,
+    env: &str,
+) -> Result<std::result::Result<Vec<(String, Would)>, String>> {
+    let contract = match frozen(api, p, false).await {
+        Ok((contract, _)) => contract,
+        Err(Error::Usage(why)) => return Ok(Err(why)),
+        Err(e) => return Err(e),
+    };
+    let (checks, _) = frozen_checks(&contract)?;
+    let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
+    let named = named_checks(&checks, &obligations)?;
+    let judged = get_verdict(api, p, artifact.digest(), env).await?.is_some();
+    let reused = if judged {
+        BTreeMap::new()
+    } else {
+        let inputs = inputs_digests(p, artifact, &named)?;
+        reusable(api, &contract, env, &inputs).await?
+    };
+    Ok(Ok(checks
+        .iter()
+        .filter(|c| named.iter().any(|n| n.id == c.id))
+        .map(|c| {
+            let would = if judged {
+                Would::Judged
+            } else if reused.contains_key(&c.id) {
+                Would::Reuse
+            } else {
+                Would::Run
+            };
+            (c.id.clone(), would)
+        })
+        .collect()))
 }
 
 /// How one contract of `run --all` or `show --all` ended.
@@ -828,7 +1107,7 @@ pub async fn run_all(
     can_run(api, first, opts).await?;
     let mut ready = Vec::with_capacity(projects.len());
     for p in projects {
-        ready.push(frozen(api, p, opts).await?);
+        ready.push(frozen(api, p, opts.freeze).await?);
     }
     let artifact = files(first, opts).await?;
     let mut codes = Vec::with_capacity(projects.len());
@@ -972,6 +1251,10 @@ async fn run_checks<'a>(
     (jobs, limit): (NonZeroUsize, Limit),
     opts: &Options,
 ) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
+    // Every check's pass was reused: there is nothing to start or to show.
+    if checks.is_empty() {
+        return Ok((BTreeMap::new(), None));
+    }
     let mut progress = Progress::begin(opts.echo, checks.len(), jobs, limit).await;
     let mut waiting = checks.iter();
     let mut running = FuturesUnordered::new();
@@ -1247,6 +1530,7 @@ mod tests {
                 expect: None,
                 timeout_secs: 1.try_into().unwrap(),
                 files: Vec::new(),
+                inputs: Vec::new(),
             })
             .collect();
         let order = |took: &[(&str, u64)]| {

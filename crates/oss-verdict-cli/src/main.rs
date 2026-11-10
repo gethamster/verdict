@@ -72,7 +72,11 @@ enum Command {
     /// Run the frozen checks on these files and get a verdict
     ///
     /// If these files already have a verdict in this environment, it is shown
-    /// and nothing runs. Checks run one at a time unless the contract says
+    /// and nothing runs. A check that declares `inputs` is not run while the
+    /// files they name are the same as when it last passed for this contract
+    /// and environment: that pass is recorded again for these files, and the
+    /// verdict names the checks that were not run (--no-reuse runs them
+    /// all). Checks run one at a time unless the contract says
     /// `parallel = true`, its promise that they share no ports, temporary
     /// files or other state; then they run at the same time. If a
     /// check cannot run, the others are stopped and nothing is recorded: fix
@@ -173,12 +177,20 @@ enum Command {
             conflicts_with = "all"
         )]
         redo: Option<String>,
+        /// Run every check, also one whose declared `inputs` are unchanged
+        /// since it last passed, so the verdict weighs every check afresh
+        #[arg(long)]
+        no_reuse: bool,
     },
     /// Show the verdict for these files
     ///
     /// Exits like `run`, and 2 when these files have no verdict yet. With
     /// --all, prints one line per contract as `run --all` does, the
-    /// verdicts themselves on stderr, and exits as it does.
+    /// verdicts themselves on stderr, and exits as it does. With --checks,
+    /// prints instead one line per check, `ID WORD`, saying what `run`
+    /// would do with it now: `judged` (these files already have a verdict,
+    /// so nothing would run), `reuse` (its recorded pass would be reused)
+    /// or `run`; the verdict, if there is one, goes to stderr.
     #[command(after_help = EXIT_CODES)]
     Show {
         #[command(flatten)]
@@ -221,6 +233,19 @@ enum Command {
             help_heading = "Advanced"
         )]
         issued_by: Option<String>,
+        /// Print, instead of the verdict, one line per check that an
+        /// obligation names, in the contract's order: the check's id, a
+        /// space, and what `run` would do with it now: `judged`, `reuse` or
+        /// `run`. The verdict, if there is one, goes to stderr. Nothing is
+        /// recorded. Prints no line when a run would refuse: the contract
+        /// is not frozen, or differs from the frozen one. For one contract
+        /// and the files in DIR
+        #[arg(long, conflicts_with_all = ["all", "commit", "quiet"])]
+        checks: bool,
+        /// Print nothing: the exit code alone says whether these files have
+        /// an accepting verdict. Errors still go to stderr
+        #[arg(long, short)]
+        quiet: bool,
     },
     /// Print a shell completion script
     ///
@@ -562,6 +587,7 @@ async fn run(command: Command) -> Result<i32> {
             trace_thread,
             redo,
             base,
+            no_reuse,
         } => {
             Place::no_password_in_flag(at.store.as_deref())?;
             let redo = flow::redo_reason(redo)?;
@@ -577,6 +603,7 @@ async fn run(command: Command) -> Result<i32> {
             let p = &projects[0];
             let env = flow::env_or_default(env)?;
             let api = at.connect(p).await?;
+            let keeps_nothing = at.place()?.keeps_nothing();
             let opts = Options {
                 env,
                 source: Source::Auto,
@@ -586,9 +613,10 @@ async fn run(command: Command) -> Result<i32> {
                 jobs_given: jobs.is_some(),
                 fail_fast,
                 // Only a store that keeps nothing may freeze for the run.
-                freeze: at.place()?.keeps_nothing(),
+                freeze: keeps_nothing,
                 trace_thread: trace_thread_of(trace_thread)?,
                 redo,
+                reuse: !no_reuse && !keeps_nothing,
             };
             if at.all {
                 let code = flow::run_all(&api, &projects, &opts, &mut |p, ended| {
@@ -609,6 +637,8 @@ async fn run(command: Command) -> Result<i32> {
             env,
             commit,
             issued_by,
+            checks,
+            quiet,
         } => {
             let env = flow::env_or_default(env)?;
             let issued_by = issued_by.filter(|c| !c.trim().is_empty());
@@ -653,13 +683,42 @@ async fn run(command: Command) -> Result<i32> {
                                     }
                                 }
                             };
-                            print_one_of_all(p, &ended, Some(format))?;
+                            if !quiet {
+                                print_one_of_all(p, &ended, Some(format))?;
+                            }
                             codes.push(ended.exit_code());
                         }
                         Ok(flow::exit_code_of_all(codes))
                     });
                 close(&api).await;
                 return code;
+            }
+            if checks {
+                let cache = hashes.folder(&at)?;
+                let shown = show_checks(&api, p, cache.as_deref(), &env).await;
+                close(&api).await;
+                let (shown, lines) = shown?;
+                // The lines are all of stdout; the verdict is for the reader.
+                let code = match issued_or_not(shown, issued_by.as_deref(), &env) {
+                    Ok(report) => {
+                        for note in &report.notes {
+                            eprintln!("oss-verdict: note: {note}");
+                        }
+                        eprint!("{}", render::output(&report, format));
+                        report.exit_code()
+                    }
+                    Err(why) => {
+                        eprintln!("oss-verdict: {why}");
+                        EXIT_UNDECIDED
+                    }
+                };
+                match lines {
+                    Ok(lines) => emit(lines.as_bytes(), "the checks")?,
+                    Err(why) => eprintln!(
+                        "oss-verdict: note: no check is listed, because a run would refuse: {why}"
+                    ),
+                }
+                return Ok(code);
             }
             let shown = match artifact {
                 None => {
@@ -670,7 +729,9 @@ async fn run(command: Command) -> Result<i32> {
             };
             close(&api).await;
             match issued_or_not(shown?, issued_by.as_deref(), &env) {
+                Ok(report) if quiet => Ok(report.exit_code()),
                 Ok(report) => print(&report, format),
+                Err(_) if quiet => Ok(EXIT_UNDECIDED),
                 Err(why) => {
                     eprintln!("oss-verdict: {why}");
                     Ok(EXIT_UNDECIDED)
@@ -815,6 +876,28 @@ async fn show_all(
         shown.push(flow::show_artifact(api, p, artifact.clone(), env).await);
     }
     Ok(shown)
+}
+
+/// `show --checks`: the verdict the project's files have in `env`, if any,
+/// and one `ID WORD` line per check saying what a run would do with it now
+/// ([`flow::would_run`]), or why a run would refuse.
+async fn show_checks(
+    api: &oss_verdict_cli::api::Api,
+    p: &Project,
+    cache: Option<&std::path::Path>,
+    env: &str,
+) -> Result<(Option<Report>, std::result::Result<String, String>)> {
+    let artifact = flow::digest(p, Source::Auto, cache).await?;
+    let would = flow::would_run(api, p, &artifact, env).await?;
+    let shown = flow::show_artifact(api, p, artifact, env).await?;
+    let lines = would.map(|checks| {
+        let mut lines = String::new();
+        for (id, would) in &checks {
+            lines += &format!("{id} {}\n", would.as_str());
+        }
+        lines
+    });
+    Ok((shown, lines))
 }
 
 /// The verdict `show` found, if it counts: there is one, and `caller`, when

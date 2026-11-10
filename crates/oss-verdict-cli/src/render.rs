@@ -115,6 +115,9 @@ fn describe(id: i64, e: Option<&StoredEvidence>) -> String {
     if let Some(note) = o["note"].as_str() {
         parts.push(cell(note));
     }
+    if let Some(from) = o["reused_from"].as_i64() {
+        parts.push(format!("not run: reuses #{from}"));
+    }
     if !parts.is_empty() {
         let _ = write!(d, " ({})", parts.join(", "));
     }

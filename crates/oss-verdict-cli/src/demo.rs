@@ -60,6 +60,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         freeze: true,
         trace_thread: None,
         redo: None,
+        reuse: false,
     };
     let p = Project::load(dir, "local")?;
     let mut say = |s: &str| writeln!(out, "{s}").map_err(io);

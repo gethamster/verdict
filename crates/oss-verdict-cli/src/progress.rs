@@ -2,6 +2,9 @@
 //!
 //! - When the checks run again one at a time because they ran out of memory
 //!   at once, a line saying so.
+//! - When checks are not run because their passes are reused, a line from
+//!   [`crate::flow`] saying how many and which, before everything else. When
+//!   none is left to run, it is the only line.
 //! - Before the first check starts, a header: how many checks will run, how
 //!   many at once, and the CPUs and memory this process sees. Then, when the
 //!   contract holds more than one check, or a request for more than one at
