@@ -5,7 +5,7 @@
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict freeze` | Freezes the contract, before the work. |
-| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. |
+| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). |
 | `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
@@ -62,7 +62,7 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - How many checks the run allowed at once is on the record: 1 without `parallel = true`, else N, or the number of checks when there are fewer. Each piece of evidence has it as `jobs` in its observation, and when it is above 1 the verdict has a limitation saying the checks ran up to that many at a time.
 - **Fail-fast** is off unless you turn it on: `--fail-fast` (or `--fail-fast=true`), else `$OSS_VERDICT_FAIL_FAST` set to `1` or `true`. `--fail-fast=false`, `0` and `false` turn it off. The flag takes a value only after `=`, and when it is given the variable is not read. Any other value, an empty one included, stops the run with exit 3 before any check runs.
 - With fail-fast, once a check behind a mandatory obligation fails, which makes the verdict reject whatever the other checks find, the checks still running are killed with their process groups and no more start. The attempt and the evidence of the checks that ended are recorded as usual. The obligations of the checks that did not run have no evidence, so they are `unknown`, and a limitation on the verdict says the run stopped early and names those checks. The run rejects (exit 1). A fail behind only optional obligations never stops it, and nothing is said when no check was left to stop. A check that could not run still stops the run with exit 3; if it and a mandatory fail end together, whichever the run sees first decides.
-- A fail-fast reject is final for its files, contract and environment, like any verdict, so the checks it stopped never run on those files. To see every failure, run without `--fail-fast` first, or change the files. Fail-fast suits an agent's own loop, where the first failure is enough to go back to work. A gate's run should not use it, so its verdict weighs every check.
+- A fail-fast reject stands for its files, contract and environment, like any verdict, so the checks it stopped never run on those files. To see every failure, run without `--fail-fast` first, or change the files. Fail-fast suits an agent's own loop, where the first failure is enough to go back to work. A gate's run should not use it, so its verdict weighs every check.
 - A directory counts as inside the judged files when its path as written or its real path (links resolved) is under them.
 - The check's PATH keeps every absolute directory, in order, and drops relative ones, which would be read in the project. The verdict lists dropped entries as a limitation, and a check whose command is not found names them. So a check's other commands may come from PATH directories inside the files, such as an activated `.venv` or `node_modules/.bin`; the verdict then lists those directories as a limitation.
 - What is trusted: the programs in PATH directories outside the files; your system and global git config (wherever `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` point) and command-line git config (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, or `git -c`); the in-project PATH directories the verdict lists; and the repository's own `.git` (see [the artifact](#the-artifact)).
@@ -123,11 +123,25 @@ Reading every file is most of what judging a big repository costs. So `run` and 
 
 ## Environments
 
-A verdict is for one contract, one set of files and one environment. Once files have a verdict in this environment, `run` shows it and runs nothing, even after a flaky failure: change the files or bump `version` to be judged again. In another environment the same files are judged again and get their own verdict.
+A verdict is for one contract, one set of files and one environment. Once files have a verdict in this environment, `run` shows it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`; or, when the machine and not the files caused the verdict, someone allowed to can [redo it](#redoing-a-verdict). In another environment the same files are judged again and get their own verdict.
 
 The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`).
 
 A run records in one request: its attempt, one piece of evidence per obligation and its verdict are stored together, or none of them is, and the verdict weighs only that run's evidence, never evidence stored earlier for the same files by a run that stopped part way or by an API caller. If two runs of the same files race in one environment, the first to finish records and the other records nothing, exits 2 and says another run issued the verdict first; run it again to read that verdict.
+
+### Redoing a verdict
+
+A reject caused by the machine, such as a flaky test, a missing tool or a database that was down, says nothing about the files. `oss-verdict run --redo REASON` judges the same files again in the same environment:
+
+- `--redo REASON` runs every check again and records a new revision of the verdict, with a new attempt and new evidence. REASON is the reason for the redo, in your own words (`--redo "the test database was down"`); it is recorded on the new revision, and `run` and `show` print it. An empty reason exits 3 before anything runs.
+- The first verdict for a contract, files and environment is revision 1, and each redo adds one: revision 2, 3 and so on. A revision after the first names the verdict it replaced (`revises`, that verdict's id) and why (`redo_reason`). Earlier revisions stay recorded, with their attempts and evidence, and can be read by id.
+- The newest revision is the one that counts, whatever it says: `run`, `show`, `show --issued-by` and a merge gate read it. A redo that rejects replaces an accept just as one that accepts replaces a reject.
+- The files must already have a verdict in that environment. Without one there is nothing to redo: exit 3 before any check runs. Run without `--redo` instead.
+- With `--server`, redoing needs the operation `verdict:redo` on top of what `run` needs ([operations](server.md#authentication)). `run` asks the service first and, when the token's credential lacks it, exits 3 naming `verdict:redo` before any check runs, with nothing recorded. The service checks it again when the run is recorded. A local store has no credentials, so whoever can write to it can redo.
+- If two redos of the same verdict race, the first to finish records the next revision. The other records nothing, exits 2 and says another run redid the verdict first; `show` prints that newest revision.
+- A redo follows every other rule of a run: a check that could not run records nothing, and the checks must not change the files.
+
+Redoing is for whoever operates the store or the gate, not for the agent whose work is judged: an agent that could redo could retry a flaky reject until it accepts ([gates](ci-and-gates.md#redoing-a-gates-verdict)).
 
 When an agent does the work and its spans reach a service that [reads traces](how-it-works.md#traces), pass its trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): its spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the run to that service (`--server`, or its Postgres with `--store`). A correction that agent's traces later mark as coming after acceptance then becomes a boomerang on this verdict. The thread is recorded only when the run records an attempt; a reprinted verdict keeps the thread of the run that made it.
 
@@ -145,7 +159,7 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
 - With `--server`, the CLI sends the token in `$OSS_VERDICT_TOKEN` as `Authorization: Bearer <token>`, if it is set and not empty. There is no flag for it, since a command line is visible to other processes, and a `--server` URL with a user or password is refused. For the same reason `run` refuses a `--store` URL with a password (`user:password@`, or a `password` parameter) with exit 3, before anything runs: give that URL in `$OSS_VERDICT_STORE` instead. A token starts with `ovt_` and is 32 to 4096 bytes, with no whitespace around it; the CLI refuses any other before sending a request, and says how to make one ([making a token](server.md#authentication)). A store in this process (the default SQLite file, `sqlite://`, `postgres://` or `memory`) needs no token and never reads it. What each command needs the token's credential to allow is in [the server's operations](server.md#authentication).
 - With `--server`, `run` first asks the service whether it can record a run in one request (`GET /health` lists `runs` in `features`). A service too old for that is refused with exit 3 before any check runs, and nothing is recorded: upgrade the service, then run again. Upgrade a service before the CLIs that use it. An older CLI keeps working with a newer service.
-- `run` and `freeze` first ask the service who the token belongs to (`GET /v1/whoami`). When its credential lacks an operation the command needs, is for another organization, or is bound to environments that do not include `--env`, they stop with exit 3 before running any check, and nothing is recorded.
+- `run` and `freeze` first ask the service who the token belongs to (`GET /v1/whoami`). When its credential lacks an operation the command needs (for `run --redo`, that includes `verdict:redo`), is for another organization, or is bound to environments that do not include `--env`, they stop with exit 3 before running any check, and nothing is recorded.
 - Anything the service sends back is shown with the token replaced by `[OSS_VERDICT_TOKEN]`.
 - Every variable whose name starts with `OSS_VERDICT_` (`OSS_VERDICT_*`: the token, the store's URL and the rest) is taken out of every check's environment; the run itself still reads them. Other variables, such as `PGPASSWORD` or `DATABASE_URL`, are left for the checks. That is not a boundary on a shared runner, where a process can read its parent's environment: see [where the token lives](ci-and-gates.md#where-the-token-lives).
 - In `sqlite://~/…`, `~` is your home directory: `$HOME`, else `%USERPROFILE%` on Windows. Without either, it is refused.
@@ -155,7 +169,7 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 ## Output and exit codes
 
-`--format markdown` (the default) is for people, terminals and GitHub. `--format json` prints the stored record. `--format in-toto` prints an [in-toto Statement v1](verdict-predicate-v1.md) about the judged files, ready to be signed.
+`--format markdown` (the default) is for people, terminals and GitHub; for a verdict that was redone it has a Revision row with the revision, the verdict it replaced and the reason. `--format json` prints the stored record, with `revision`, `revises` and `redo_reason`. `--format in-toto` prints an [in-toto Statement v1](verdict-predicate-v1.md) about the judged files, ready to be signed.
 
 `run` and `show` exit with:
 
@@ -163,13 +177,13 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 |---|---|---|
 | 0 | accept | Done. |
 | 1 | reject | Fix the work and run again. |
-| 2 | undecided. From `run`: another run of these files issued the verdict first. From `show`: these files have no verdict yet | Run again to read the settled verdict, or `oss-verdict run` for a first one. |
-| 3 | error, including invalid arguments or a token the service refused; nothing was recorded | Fix the cause and run again. |
+| 2 | undecided. From `run`: another run of these files issued the verdict first, or, with `--redo`, redid it first. From `show`: these files have no verdict yet | Run again without `--redo` to read the settled verdict, or `oss-verdict run` for a first one. |
+| 3 | error, including invalid arguments, a token the service refused, and a `--redo` with an empty reason, with no verdict to redo, or without `verdict:redo`; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
 
 A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service (its SHA-256 must be a `token_sha256` in the service's credentials, which it reads when it starts), or its credential does not allow the operation it names (such as `verdict:issue`), is for another organization (the line names both, and `--tenant`), or is bound to other environments. It never exits 4 for that, since retrying cannot help.
 
-`show --issued-by CALLER` (or `$OSS_VERDICT_ISSUED_BY`) shows a verdict only if CALLER issued it with its credential on a service that authenticates (`principal_issuer` `oss-verdict`, `principal_subject` CALLER). Any other is "no verdict issued by CALLER for these files": exit 2. A merge gate always passes it ([how a gate's verdicts are made](ci-and-gates.md#how-a-gates-verdicts-are-made)).
+`show --issued-by CALLER` (or `$OSS_VERDICT_ISSUED_BY`) shows a verdict only if CALLER issued it with its credential on a service that authenticates (`principal_issuer` `oss-verdict`, `principal_subject` CALLER). For a verdict that was redone, that is whoever issued the newest revision. Any other is "no verdict issued by CALLER for these files": exit 2. A merge gate always passes it ([how a gate's verdicts are made](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted, or unknown when fail-fast stopped its check. Other unknown states, and inconclusive ones, come from evidence posted through the [service's API](server.md).
 

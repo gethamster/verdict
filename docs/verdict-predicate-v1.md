@@ -87,6 +87,9 @@ The stored verdict record:
 - `next_action`: what to do next; absent on accept.
 - `limitations`: what the verdict does not cover, such as ignored files that were present.
 - `issued_at`: when it was issued.
+- `revision`: 1 for the first verdict for these files in this environment, and one more each time it was [redone](how-it-works.md#revisions). The newest revision is the one that counts. A verdict from a service that predates revisions has none of these three fields and is revision 1.
+- `revises`: the `id` of the verdict this one replaced; `null` for revision 1.
+- `redo_reason`: why it was redone; `null` for revision 1.
 - `contract_id`, `contract_version` and `artifact_digest`: what it binds.
 - `environment_id`: the environment it was judged in. A verdict weighs only evidence collected there, and the same files get one verdict per environment.
 - `runner_id`: who asked for it; the CLI writes `oss-verdict-cli` and the attempt id.

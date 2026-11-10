@@ -78,11 +78,12 @@ In an env file (systemd's `EnvironmentFile`, `docker run --env-file`), write it 
 | `attempt:write` | `POST /v1/attempts`; with the next two, `POST /v1/runs` |
 | `evidence:write` | `POST /v1/evidence`; with the other two, `POST /v1/runs` |
 | `verdict:issue` | `POST /v1/verdicts`; with the other two, `POST /v1/runs` |
+| `verdict:redo` | On top of those three, a `POST /v1/runs` that [redoes a verdict](#redoing-a-verdict) (its body has `redo`) |
 | `outcome:write` | `POST /v1/outcomes` |
 
-`oss-verdict run` records in one request, `POST /v1/runs`, which writes an attempt, evidence and a verdict and so needs `attempt:write`, `evidence:write` and `verdict:issue` together: lacking any one is a 403 that names it. A credential that could run before can still run, with nothing new to grant.
+`oss-verdict run` records in one request, `POST /v1/runs`, which writes an attempt, evidence and a verdict and so needs `attempt:write`, `evidence:write` and `verdict:issue` together: lacking any one is a 403 that names it. A credential that could run before can still run, with nothing new to grant. Redoing a verdict is the exception: it is a new operation, `verdict:redo`, that no existing credential has until you add it. Give it to the people or the service operating a gate, never to the callers whose work is judged ([why](ci-and-gates.md#redoing-a-gates-verdict)).
 
-`oss-verdict run` needs `read`, `attempt:write`, `evidence:write` and `verdict:issue`; `freeze` needs `read` and `contract:freeze`; `show` and `rate` need `read`; `traces` needs `traces:read`; `outcome` needs `outcome:write`. `run` and `freeze` first ask `GET /v1/whoami`, and stop with exit 3, before running any check and with nothing recorded, when the credential lacks one of those operations, is for another organization, or is bound to other environments.
+`oss-verdict run` needs `read`, `attempt:write`, `evidence:write` and `verdict:issue`, and `run --redo` needs `verdict:redo` as well; `freeze` needs `read` and `contract:freeze`; `show` and `rate` need `read`; `traces` needs `traces:read`; `outcome` needs `outcome:write`. `run` and `freeze` first ask `GET /v1/whoami`, and stop with exit 3, before running any check and with nothing recorded, when the credential lacks one of those operations, is for another organization, or is bound to other environments.
 
 Withholding `contract:freeze` from a job does not make its verdicts trustworthy: a token with `evidence:write` and `verdict:issue` can post passing evidence for failing files through the API and issue an accept. A gate trusts one caller, bound to the gate's environment, and reads only that caller's verdicts ([CI and merge gates](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
@@ -127,9 +128,9 @@ With credentials:
 | `POST` | `/v1/evidence` | Attach evidence to an obligation |
 | `GET` | `/v1/evidence?tenant=&contract=` | List evidence, optionally narrowed by `obligation=` and `artifact=` |
 | `GET` | `/v1/evidence/latest?tenant=&contract=` | The latest piece of evidence each check (`procedure_id`) produced for the contract, for any files in any environment: at most one per check, however many runs recorded evidence |
-| `POST` | `/v1/verdicts` | Issue a verdict for an artifact. It weighs every piece of evidence stored for the artifact |
-| `POST` | `/v1/runs` | [Record a run](#recording-a-run): its attempt, its evidence and its verdict, in one transaction |
-| `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read a verdict |
+| `POST` | `/v1/verdicts` | Issue a verdict for an artifact. It weighs every piece of evidence stored for the artifact. It only ever issues revision 1: when the artifact already has a verdict in that environment, redone or not, it is a 409 |
+| `POST` | `/v1/runs` | [Record a run](#recording-a-run): its attempt, its evidence and its verdict, in one transaction. With `redo`, the verdict [replaces the one there](#redoing-a-verdict) |
+| `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read the verdict for an artifact in an environment: its newest revision, with `revision`, `revises` and `redo_reason` |
 | `GET` | `/v1/verdicts?tenant=&decision_ref=` | [List the verdicts that weighed a decision](how-it-works.md#verdicts-by-decision) |
 | `POST` | `/v1/outcomes` | [Record an outcome](how-it-works.md#outcomes-and-the-boomerang-rate) of an accepted verdict: `tenant`, `verdict_id`, `label` (`boomerang` or `clean`), optional `cites` and `note`, and `principal_issuer` and `principal_subject` (with credentials, the credential's are recorded instead, and they may be left out). A verdict the organization does not have is a 404, and one that did not accept is a 400 |
 | `GET` | `/v1/outcomes?tenant=&verdict=` | A verdict's outcomes, oldest first; 404 for a verdict the organization does not have |
@@ -157,6 +158,18 @@ With credentials:
 
 `POST /v1/attempts`, `POST /v1/evidence` and `POST /v1/verdicts` stay for API callers that record piece by piece.
 
+### Redoing a verdict
+
+A run can replace the verdict its files already have in an environment. It is how `oss-verdict run --redo` records.
+
+- The body of `POST /v1/runs` also holds `"redo": {"revises": ID, "reason": "..."}`: the id of the verdict to replace and why. An empty or blank `reason`, or a `revises` below 1, is a 400.
+- `revises` must be the newest verdict for that contract, artifact and environment. The run's verdict is then stored as the next revision (`revision` one higher), with `revises` and `redo_reason` set, together with its attempt and evidence.
+- Every verdict carries `revision` (1 for the first), `revises` (the id of the verdict it replaced, `null` for revision 1) and `redo_reason` (`null` for revision 1). Earlier revisions stay stored, and the newest revision is the verdict that counts: it is the one `GET /v1/verdicts/{tenant}/.../{environment_id}` returns, whatever it decided.
+- A stale redo is a 409 `conflict` that stores nothing: `revises` names a verdict that is not the newest any more (another run redid it first), a verdict for other files or another environment, or the files have no verdict at all. Read the newest verdict and decide again. Of two redos of one verdict sent at once, one is stored and the other gets that 409.
+- With credentials, the request needs `verdict:redo` on top of `attempt:write`, `evidence:write` and `verdict:issue`. Without it the reply is a 403 that names `verdict:redo`, and nothing is stored. A credential bound to `environments` redoes only for them.
+- A run without `redo` never replaces a verdict: for files already judged in that environment it is the 409 above, however many revisions there are.
+- A boomerang counts against work only while the verdict it was recorded on is the newest revision. The [Boomerang Rate](how-it-works.md#outcomes-and-the-boomerang-rate) and the trace link read the newest revision of each verdict, so a verdict that was redone, and the outcomes recorded on it, are kept but no longer counted.
+
 ### Upgrading
 
-Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps working with a newer service, because the routes it uses stay. A newer `oss-verdict run` needs a service that has `POST /v1/runs`: it reads `features` from `GET /health` first, and against an older service it stops with exit 3 before any check runs, records nothing and says to upgrade the service.
+Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps working with a newer service, because the routes it uses stay; it reads the newest revision of a verdict that was redone, and cannot redo one itself. A store written by an earlier version upgrades in place when the service (or the CLI, for a local file) first opens it: its verdicts become revision 1. A newer `oss-verdict run` needs a service that has `POST /v1/runs`: it reads `features` from `GET /health` first, and against an older service it stops with exit 3 before any check runs, records nothing and says to upgrade the service.

@@ -9,7 +9,7 @@ oss-verdict knows nothing about GitHub or any other git host. It gives an exit c
 
 ## How a gate's verdicts are made
 
-A verdict is final for its contract, files and environment: the first one issued is the one every later run and every gate reads. So a gate must know who issued it.
+A verdict stands for its contract, files and environment: the one issued is the one every later run and every gate reads, until someone allowed to [redoes it](#redoing-a-gates-verdict). So a gate must know who issued it.
 
 1. **One trusted caller, bound to the gate's environment.** Give the gate's runner a credential such as `{"caller_id": "ci-gate", "tenant_id": "acme", "token_sha256": "…", "allowed_operations": ["read", "attempt:write", "evidence:write", "verdict:issue"], "environments": ["ci-gate"]}`, and give no other credential `evidence:write` or `verdict:issue` for `ci-gate`. A credential without `environments` writes for every environment, the gate's included, so bind every other writing credential to environments of its own.
 2. **A job the change cannot edit.** The runner's job comes from the protected branch (on GitHub, a workflow read from the base branch) or from a runner the platform operates outside the repository. A job defined in the change's own workflow file can use its token as it likes.
@@ -18,6 +18,24 @@ A verdict is final for its contract, files and environment: the first one issued
 5. **Everyone else reports.** Pull request jobs, pull requests from forks and coding agents use `--store memory`, or a credential bound to a different environment (such as `"environments": ["pr"]`). Never give them `evidence:write` or `verdict:issue` for the gate's environment.
 
 Withholding `contract:freeze` alone is not enough. A token that can run `oss-verdict run` can also post passing evidence for failing files through the API and issue a verdict, and that verdict would then be the one the honest run reprints. What makes the gate honest is that only the trusted caller can write for its environment, and that the gate reads only that caller's verdicts.
+
+### Name the environment for the image
+
+A verdict says what the checks found in one environment, so the environment's name should change when the machine does. Name a gate's environment for the sandbox or CI image its checks run in: pass `--env`, or set `OSS_VERDICT_ENV`, to a name that holds the image's digest or version, such as `ci-gate-sha256-4f9c…` or `ci-gate-2026-11`, and give `show` the same name.
+
+- A new image is then a new environment: the same files are judged again there, with no one redoing anything, and the verdicts of the old image stay as they were.
+- A name such as `ci-gate` that outlives its image hides the change: files rejected because the old image lacked a tool keep that reject until they change or someone redoes it.
+- A credential bound to `environments` writes only for the names listed, so add the new name to the gate's credential when the image changes. That is a step for whoever operates the gate, like the image change itself.
+
+### Redoing a gate's verdict
+
+When a gate's reject came from the machine (a flaky test, a tool the image lacked, a network that was down), the files have done nothing wrong, and editing them only to be judged again leaves junk in the history. `oss-verdict run --redo REASON` judges the same files again in the same environment and records a new revision of the verdict with the reason; the gate then reads that newest revision ([how](cli.md#redoing-a-verdict)).
+
+- Redoing needs the operation `verdict:redo`. It belongs to the people or the service operating the gate: a maintainer's credential, or a job only they can start. Bind it to the gate's environment like any writing credential.
+- Never give `verdict:redo` to the agents or jobs whose work is judged. A caller that can redo its own reject can run a flaky check until it passes, and the gate would read that accept.
+- The gate runner's everyday credential does not need it: that job never passes `--redo`. Keep the operation on a credential that only a person's decision uses.
+- A gate that passes `--issued-by ci-gate` reads only revisions `ci-gate` issued. A redo made with another caller's token is a verdict that caller issued, so the gate reports none (exit 2) until the redo is made as the trusted caller, for example by a manually started job that holds a `ci-gate` credential with `verdict:redo`.
+- Every revision stays on the record with who issued it and why it was redone, so a reject that was redone into an accept can be reviewed later.
 
 ## Where the token lives
 
@@ -37,7 +55,7 @@ exit $code
 ```
 
 - **Write the verdict outside the checkout.** The shell creates the output file before oss-verdict starts, so a file inside the checkout becomes part of the files being judged.
-- **Name the environment** with `--env`, so a gate can ask for that environment's verdict.
+- **Name the environment** with `--env`, so a gate can ask for that environment's verdict, and [name it for the image](#name-the-environment-for-the-image) the checks run in.
 - **Run on a fresh clone.** The judged files are then exactly the commit as this machine checks it out, which is what `show --commit` takes of it. The verdict lists no limitations, unless the commit has submodules or CI checks out Git LFS pointers ([below](#a-merge-gate-on-any-git-server)).
 - `run` first asks the service who the token belongs to, and exits 3 with nothing recorded when its credential lacks an operation `run` needs, is for another organization, or is bound to other environments.
 - Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup (including a token the service refused), 4 retry.

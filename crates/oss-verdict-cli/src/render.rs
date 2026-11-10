@@ -49,7 +49,20 @@ pub fn markdown(r: &Report) -> String {
     let _ = writeln!(s, "| Artifact | {} (manifest) |", code(r.artifact.digest()));
     let _ = writeln!(s, "| Environment | {} |", code(&v.verdict.environment_id));
     let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
-    let _ = writeln!(s, "| Verdict | #{} |\n", v.id);
+    let _ = writeln!(s, "| Verdict | #{} |", v.id);
+    // A verdict that was redone says so: which revision it is, the verdict
+    // it replaced and why.
+    if v.revision > 1 {
+        let revised = v
+            .revises
+            .map_or_else(String::new, |id| format!(", redoing #{id}"));
+        let reason = v
+            .redo_reason
+            .as_deref()
+            .map_or_else(String::new, |why| format!(": {}", cell(why)));
+        let _ = writeln!(s, "| Revision | {}{revised}{reason} |", v.revision);
+    }
+    let _ = writeln!(s);
     let _ = writeln!(
         s,
         "| Obligation | Mandatory | State | Evidence |\n|---|---|---|---|"

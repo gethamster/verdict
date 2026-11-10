@@ -56,7 +56,16 @@ The decision looks only at mandatory obligations and never averages:
 - else any mandatory `unknown` or `inconclusive`: `gather_evidence` (the CLI calls it undecided);
 - else: `accept`, with the accepted scope (artifact and environment) recorded.
 
-A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is unique per contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. A verdict that a Postgres store issued before environments were recorded has an empty `environment_id`: it is listed by decision and takes outcomes, but no read by environment finds it. 
+A contract with no mandatory obligations cannot be judged. Every verdict records the evaluator version that produced it, and a verdict is for one contract version, artifact digest, evaluator version and environment: the same files judged on two machines get two verdicts, and each is read back by its environment. It stands until it is redone ([below](#revisions)). A verdict that a Postgres store issued before environments were recorded has an empty `environment_id`: it is listed by decision and takes outcomes, but no read by environment finds it. 
+
+### Revisions
+
+A verdict can be wrong for a reason that has nothing to do with the files: a flaky test, a missing tool, a service that was down. Someone allowed to can then redo it: `oss-verdict run --redo REASON` runs every check again on the same files in the same environment ([the command](cli.md#redoing-a-verdict), [the request](server.md#redoing-a-verdict)).
+
+- Each redo is stored as a new revision of the verdict: the first verdict is revision 1, the next 2, and so on. A later revision records the verdict it replaced and the reason given.
+- Earlier revisions stay stored, with the attempts and evidence of their runs. Records are insert-only, so a redo never changes or removes what an earlier run recorded.
+- The newest revision is the one that counts, whatever it says. `run`, `show`, a merge gate and the service's reads of the verdict for an artifact in an environment all return it.
+- On a service with credentials, redoing needs its own operation, `verdict:redo`, so that the callers whose work is judged cannot retry a reject until it turns into an accept.
 
 ### Verdicts by decision
 
@@ -71,14 +80,14 @@ Accepted work can come back later as a revert, a reopened ticket or a follow-up 
 - Outcomes are insert-only: a label cannot be withdrawn, and a later `clean` does not cancel an earlier `boomerang`. Each keeps who recorded it (the CLI records `local`/`oss-verdict-cli`, a service with credentials records `oss-verdict` and the token's caller, and traces record `oss-verdict-server`/`trace`) and what it cites. Sending the same `outcome` command again replays the first request and records nothing new.
 - A trace records one by itself, when the service [reads traces](#traces) on Postgres:
   - The event is a `verdict.correction` with `post_acceptance` set to `true` (a boolean, or the string `true`), in a span with a thread (`verdict.thread.id`, else `gen_ai.conversation.id`).
-  - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for.
+  - It becomes a boomerang on the latest accepted verdict, issued at or before the event, under the same contract version and for the same files that an attempt recorded on that thread gave evidence for. A verdict that was [redone](#revisions) is passed over: only its newest revision can take the boomerang, when it accepts.
   - A run records its agent's thread with `oss-verdict run --trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`), and it must record to the service that reads the traces (`--server`, or that service's Postgres, with its URL in `$OSS_VERDICT_STORE` so that its password is not on a command line). The thread is recorded only when the run records an attempt: a reprinted verdict keeps the thread of the run that made it.
   - Without `--trace-thread`, the attempt records the contract's `thread`, which never matches a trace thread.
   - A thread that matches accepted work in more than one organization links nothing, and neither does a correction with no match. Each is logged with the reason once per service run, and not retried until the service restarts.
   - Each event records at most once across all organizations.
   - The correction's time comes from the agent's clock and the verdict's from the store's, so skew between them can move or lose a link.
 
-The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract version, however many environments accepted it, and it came back if any of those verdicts has a boomerang.
+The **Boomerang Rate** is the share of accepted work that came back. One piece of work is one set of files accepted under one contract version, however many environments accepted it, and it came back if any of those verdicts has a boomerang. Of a verdict that was [redone](#revisions), only the newest revision is read: files whose accept was redone into a reject are not accepted work, and the outcomes recorded on a replaced revision stay stored but are not counted.
 
 - Work is *fully observed* once its first accept is at least the window old (default 7 days), whatever was recorded before then. Counting work early because it already came back would make the rate read high.
 - The rate counts the latest fully observed work (default 50): the pieces with a boomerang, divided by all of them. It lists, for each piece that came back, the verdict that carries the boomerang.

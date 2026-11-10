@@ -7,8 +7,8 @@ use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
     ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
     NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, OpenError,
-    OutcomeLabel, OutcomeSource, PgStore, SqliteStore, Store, StoreError, StoreUrl,
-    VerdictObligationRow,
+    OutcomeLabel, OutcomeSource, PgStore, Redo, SqliteStore, Store, StoreError, StoreUrl,
+    StoredVerdict, VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -376,6 +376,7 @@ fn run(org: &str, contract_id: i64, attempt_id: &str, env: &str) -> NewRun {
         evidence: vec![piece("o1", "c1"), piece("o2", "c2")],
         verdict: v,
         weighed: vec![vec![0], vec![1]],
+        redo: None,
     }
 }
 
@@ -506,6 +507,238 @@ async fn runs(s: &S) {
             .await
             .unwrap(),
         vec![]
+    );
+}
+
+/// A run that redoes the verdict `revises`, for `reason`.
+fn redo(org: &str, contract_id: i64, attempt_id: &str, env: &str, revises: i64) -> NewRun {
+    NewRun {
+        redo: Some(Redo {
+            revises,
+            reason: format!("why {attempt_id}"),
+        }),
+        ..run(org, contract_id, attempt_id, env)
+    }
+}
+
+/// `run`, rejecting.
+fn rejecting(mut run: NewRun) -> NewRun {
+    run.verdict.decision = "reject".into();
+    run.verdict.accepted_scope = None;
+    run
+}
+
+async fn redos(s: &S) {
+    let org = "redo-org";
+    let c = s.insert_contract(contract(org, 1)).await.unwrap();
+    let newest = |env: &str| {
+        let (s, env) = (s.clone(), env.to_owned());
+        async move {
+            s.get_verdict(&key(org, 1), "sha256:a", &env, "e1")
+                .await
+                .unwrap()
+        }
+    };
+    let revision = |v: &StoredVerdict| (v.revision, v.revises, v.redo_reason.clone());
+
+    // Nothing to redo: the files have no verdict yet.
+    conflict(
+        s.record_run(redo(org, c.id, "at-none", "env", 1)).await,
+        "a redo of files without a verdict",
+    );
+    // The first verdict is revision 1 and revises nothing, by either route.
+    let first = s.record_run(run(org, c.id, "at-1", "env")).await.unwrap();
+    assert_eq!(revision(&first.verdict), (1, None, None));
+    let elsewhere = s
+        .insert_verdict(verdict(org, c.id, "env-2", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(revision(&elsewhere), (1, None, None));
+    // A redo names the newest verdict for its own files and environment.
+    conflict(
+        s.record_run(redo(org, c.id, "at-wrong", "env", elsewhere.id))
+            .await,
+        "a redo naming another environment's verdict",
+    );
+
+    // A redo is stored whole as the next revision, and is the verdict that
+    // counts from then on, whatever it says. The first stays as it was.
+    let second = s
+        .record_run(rejecting(redo(org, c.id, "at-2", "env", first.verdict.id)))
+        .await
+        .unwrap();
+    assert_eq!(
+        revision(&second.verdict),
+        (2, Some(first.verdict.id), Some("why at-2".into()))
+    );
+    assert_eq!(second.verdict.verdict.decision, "reject");
+    assert_eq!(newest("env").await, Some(second.verdict.clone()));
+    assert_eq!(
+        s.get_verdict_by_id(org, first.verdict.id).await.unwrap(),
+        Some(first.verdict.clone())
+    );
+    assert_eq!(
+        s.get_verdict_by_id(org, second.verdict.id).await.unwrap(),
+        Some(second.verdict.clone())
+    );
+    let cited = |v: &StoredVerdict| -> Vec<i64> {
+        v.verdict
+            .obligations
+            .iter()
+            .flat_map(|o| o.evidence_ids.clone())
+            .collect()
+    };
+    let ids = |r: &oss_verdict_store::StoredRun| -> Vec<i64> {
+        r.evidence.iter().map(|e| e.id).collect()
+    };
+    assert_eq!(cited(&second.verdict), ids(&second));
+    assert_eq!(cited(&first.verdict), ids(&first));
+    assert_eq!(newest("env-2").await, Some(elsewhere.clone()));
+
+    // Without a redo, judged files stay a conflict, by either route; and a
+    // redo of a verdict that was already redone is one too.
+    conflict(
+        s.record_run(run(org, c.id, "at-plain", "env")).await,
+        "a plain run of files that were redone",
+    );
+    conflict(
+        s.insert_verdict(verdict(org, c.id, "env", vec![])).await,
+        "a plain verdict for files that were redone",
+    );
+    conflict(
+        s.record_run(redo(org, c.id, "at-stale", "env", first.verdict.id))
+            .await,
+        "a redo of a verdict that is not the newest",
+    );
+    for refused in ["at-none", "at-wrong", "at-plain", "at-stale"] {
+        assert_eq!(
+            s.get_attempt(org, refused).await.unwrap(),
+            None,
+            "{refused}"
+        );
+    }
+    assert_eq!(newest("env").await, Some(second.verdict.clone()));
+
+    // Two redos of one verdict at once: one is stored, whole, and the other
+    // is a conflict that stores nothing.
+    let (a, b) = tokio::join!(
+        s.record_run(redo(org, c.id, "at-a", "env", second.verdict.id)),
+        s.record_run(redo(org, c.id, "at-b", "env", second.verdict.id))
+    );
+    let (won, lost, loser) = match (a, b) {
+        (Ok(won), lost @ Err(_)) => (won, lost, "at-b"),
+        (lost @ Err(_), Ok(won)) => (won, lost, "at-a"),
+        (a, b) => panic!("one of two racing redos is stored: {a:?} {b:?}"),
+    };
+    conflict(lost, "the redo that lost the race");
+    assert_eq!(s.get_attempt(org, loser).await.unwrap(), None);
+    assert_eq!(won.verdict.revision, 3);
+    assert_eq!(won.verdict.revises, Some(second.verdict.id));
+    assert_eq!(newest("env").await, Some(won.verdict.clone()));
+    let all = s
+        .query_evidence(&EvidenceFilter {
+            tenant_id: org.into(),
+            contract_id: c.id,
+            obligation_id: None,
+            artifact_digest: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 6, "three runs' evidence, and no refused run's");
+
+    // A verdict from a service that predates revisions reads as revision 1.
+    let mut old = serde_json::to_value(&first.verdict).unwrap();
+    for field in ["revision", "revises", "redo_reason"] {
+        assert!(
+            old.as_object_mut().unwrap().remove(field).is_some(),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_value::<StoredVerdict>(old).unwrap(),
+        first.verdict
+    );
+
+    // What happened to accepted work reads only the verdicts that count.
+    let org = "redo-out";
+    let c = s.insert_contract(contract(org, 1)).await.unwrap();
+    let on_thread = |mut r: NewRun| {
+        r.attempt.thread_id = "conv-redo".into();
+        r
+    };
+    let soon = chrono::Utc::now() + chrono::Duration::hours(1);
+    let observed = || async {
+        let o = s.observed_accepts(org, soon, 50).await.unwrap();
+        assert_eq!((o.pending, o.came_back), (0, 0));
+        o.accepts
+    };
+    let linked = || async {
+        s.accepts_from_trace_thread("conv-redo", soon, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.verdict_id)
+            .collect::<Vec<_>>()
+    };
+    let accepted = s
+        .record_run(on_thread(run(org, c.id, "o-1", "env")))
+        .await
+        .unwrap()
+        .verdict;
+    s.insert_outcome(NewOutcome {
+        tenant_id: org.into(),
+        verdict_id: accepted.id,
+        label: OutcomeLabel::Boomerang,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        observed().await,
+        [ObservedAccept {
+            first_verdict_id: accepted.id,
+            boomerang_verdict_id: Some(accepted.id)
+        }]
+    );
+    assert_eq!(linked().await, [accepted.id]);
+    // Redone into a reject, the files are not accepted work any more.
+    let rejected = s
+        .record_run(rejecting(redo(org, c.id, "o-2", "env", accepted.id)))
+        .await
+        .unwrap()
+        .verdict;
+    assert_eq!(observed().await, [], "the accept was redone into a reject");
+    assert_eq!(
+        linked().await,
+        [0_i64; 0],
+        "the accept was redone into a reject"
+    );
+    // Redone into an accept, they are again, from that verdict on. The
+    // outcome of the verdict that was replaced stays on it.
+    let again = s
+        .record_run(redo(org, c.id, "o-3", "env", rejected.id))
+        .await
+        .unwrap()
+        .verdict;
+    assert_eq!(
+        observed().await,
+        [ObservedAccept {
+            first_verdict_id: again.id,
+            boomerang_verdict_id: None
+        }]
+    );
+    assert_eq!(linked().await, [again.id]);
+    assert_eq!(
+        s.outcomes_for_verdict(org, accepted.id)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 
@@ -1009,6 +1242,7 @@ async fn suite(s: S) {
     evidence_rules(&s).await;
     verdicts(&s).await;
     runs(&s).await;
+    redos(&s).await;
     decisions(&s).await;
     outcomes(&s).await;
     idempotency(&s).await;
@@ -1174,6 +1408,148 @@ async fn opening_waits_for_a_busy_file() {
 #[ignore = "needs Postgres via DATABASE_URL"]
 async fn postgres(pool: sqlx::PgPool) {
     suite(Arc::new(PgStore::from_pool(pool))).await;
+}
+
+/// A SQLite store from before verdicts had revisions (schema 11) upgrades in
+/// place: its verdicts keep their ids, rows and outcomes, read as revision 1
+/// and can be redone.
+#[tokio::test]
+async fn a_sqlite_store_from_before_revisions_upgrades() {
+    // Apply migrations up to 11 only, from a copy of their files.
+    let dir = tempfile::tempdir().unwrap();
+    let older = dir.path().join("migrations");
+    std::fs::create_dir(&older).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name.as_str() < "0012" {
+            std::fs::copy(&path, older.join(&name)).unwrap();
+        }
+    }
+    let s = SqliteStore::open(&dir.path().join("verdicts.db"))
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(older.as_path())
+        .await
+        .unwrap()
+        .run(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(s.migration_version().await.unwrap(), Some(11));
+    let c = s.insert_contract(contract("up-org", 1)).await.unwrap();
+    // Two verdicts as that schema stored them, the second with a gap in its
+    // id, each with a row, and an outcome on the accepted one.
+    for (id, env, decision, scope) in [
+        (1_i64, "env", "accept", Some("{}")),
+        (7_i64, "env-2", "reject", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO verdicts
+                 (id, contract_id, contract_version, artifact_digest, environment_id,
+                  evaluator_version, decision, accepted_scope, limitations, next_action,
+                  runner_id, tenant_id, principal_issuer, principal_subject, issued_at)
+             VALUES (?, ?, 1, 'sha256:a', ?, 'e1', ?, ?, '[\"l\"]', NULL, 'r', 'up-org', 'i', 's',
+                     '2026-01-02T03:04:05.000006Z')",
+        )
+        .bind(id)
+        .bind(c.id)
+        .bind(env)
+        .bind(decision)
+        .bind(scope)
+        .execute(s.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verdict_obligations
+                 (verdict_id, tenant_id, obligation_id, state, evidence_ids, reason)
+             VALUES (?, 'up-org', 'o1', 'supported', '[]', 'why')",
+        )
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO outcomes
+             (tenant_id, verdict_id, label, source, principal_issuer, principal_subject,
+              recorded_at)
+         VALUES ('up-org', 1, 'boomerang', 'manual', 'i', 's', '2026-01-02T03:04:06.000000Z')",
+    )
+    .execute(s.pool())
+    .await
+    .unwrap();
+
+    s.migrate().await.unwrap();
+    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+    assert!(broken.is_empty(), "rows lost what they refer to");
+    let leftover: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'verdicts_before_0012'",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(leftover, 0);
+    for (id, env, decision) in [(1, "env", "accept"), (7, "env-2", "reject")] {
+        let v = s.get_verdict_by_id("up-org", id).await.unwrap().unwrap();
+        assert_eq!(
+            (v.revision, v.revises, v.redo_reason.clone()),
+            (1, None, None),
+            "verdict {id}"
+        );
+        assert_eq!(v.verdict.decision, decision);
+        assert_eq!(v.verdict.environment_id, env);
+        assert_eq!(v.verdict.limitations, ["l"]);
+        assert_eq!(v.verdict.obligations.len(), 1, "verdict {id} kept its row");
+        assert_eq!(
+            v.issued_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "2026-01-02T03:04:05.000006Z"
+        );
+        let newest = s
+            .get_verdict(&key("up-org", 1), "sha256:a", env, "e1")
+            .await
+            .unwrap();
+        assert_eq!(newest, Some(v));
+    }
+    assert_eq!(
+        s.outcomes_for_verdict("up-org", 1).await.unwrap().len(),
+        1,
+        "the outcome kept its verdict"
+    );
+    // The old verdict can be redone, a plain run of its files cannot be
+    // recorded, and new ids go on from the highest.
+    conflict(
+        s.record_run(run("up-org", c.id, "up-plain", "env")).await,
+        "a plain run of files judged before the upgrade",
+    );
+    let redone = s
+        .record_run(redo("up-org", c.id, "up-redo", "env", 1))
+        .await
+        .unwrap()
+        .verdict;
+    assert_eq!(
+        (redone.id, redone.revision, redone.revises),
+        (8, 2, Some(1))
+    );
+    // Verdicts and their rows are still insert-only.
+    for statement in [
+        "UPDATE verdicts SET runner_id = 'x'",
+        "DELETE FROM verdicts",
+        "UPDATE verdict_obligations SET reason = 'x'",
+        "DELETE FROM verdict_obligations",
+    ] {
+        let err = sqlx::query(statement)
+            .execute(s.pool())
+            .await
+            .expect_err(statement)
+            .to_string();
+        assert!(err.contains("insert-only"), "{statement}: {err}");
+    }
 }
 
 /// In SQLite, as in Postgres, records are insert-only below the store too.

@@ -225,6 +225,35 @@ async fn concurrent_runs_share_one_file() {
         no_lock(r);
     }
     assert_ne!(id(&c), id(&d));
+
+    // Two redos of one verdict: the first to record makes the next revision.
+    // The other recorded nothing and says why, unless it started so late
+    // that it redid that revision in turn.
+    let redo = || {
+        let mut a = at(&["run", "-q"], Some("e"));
+        a.extend(["--redo".into(), "judged twice at once".into()]);
+        go(a)
+    };
+    let (a, b) = tokio::join!(redo(), redo());
+    let mut recorded = 0;
+    for r in [&a, &b] {
+        no_lock(r);
+        match r.code {
+            0 => recorded += 1,
+            2 => assert!(
+                r.stderr.contains("another run redid the verdict"),
+                "{}",
+                r.stderr
+            ),
+            code => panic!("a redo exited {code}: {}", r.stderr),
+        }
+    }
+    assert!(recorded >= 1, "neither redo was recorded");
+    let shown = go(at(&["show", "--format", "json"], Some("e"))).await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
+    assert_eq!(shown["revision"], 1 + recorded, "{shown}");
+    assert_eq!(shown["redo_reason"], "judged twice at once", "{shown}");
 }
 
 #[tokio::test]

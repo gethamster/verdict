@@ -10,11 +10,20 @@
 //! what is their own, and any other field in them is a 400. If the verdict
 //! already exists, nothing is stored and the reply is the 409 that
 //! `POST /v1/verdicts` gives.
+//!
+//! A run may instead redo the verdict, with `"redo": {"revises": ID,
+//! "reason": "..."}`: its verdict is stored as the next revision, replacing
+//! verdict ID, which must be the newest for these files and environment.
+//! When it is not (another run redid it first, or there is none), nothing is
+//! stored and the reply is a 409. With credentials, a redo also needs
+//! `verdict:redo`.
 
 use crate::verdicts::{contract_to_judge, new_verdict, weigh, IssueVerdictRequest, Weighed};
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{extract::State, Extension, Json};
-use oss_verdict_store::{ContractKey, NewArtifact, NewAttempt, NewEvidence, NewRun, StoredRun};
+use oss_verdict_store::{
+    ContractKey, NewArtifact, NewAttempt, NewEvidence, NewRun, Redo, StoredRun,
+};
 use serde::{Deserialize, Serialize};
 
 fn default_artifact_kind() -> String {
@@ -49,6 +58,11 @@ pub struct RecordRunRequest {
     pub runner_id: String,
     #[serde(default)]
     pub limitations: Vec<String>,
+    /// Redo the verdict these files already have in this environment: the
+    /// id of that verdict, which must be the newest, and why. Left out, the
+    /// run is for files not judged yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo: Option<Redo>,
 }
 
 /// The attempt's own fields; the rest come from the top of the request.
@@ -105,6 +119,17 @@ pub async fn record(
 ) -> Result<Json<StoredRun>, ApiError> {
     let req = ApiError::body(body, &rid.0)?;
     let bad = |m: String| ApiError::bad_request(m, &rid.0);
+    if let Some(redo) = &req.redo {
+        if redo.revises <= 0 {
+            return Err(bad(
+                "redo.revises must be the id of the verdict to redo, a whole number from 1 up"
+                    .into(),
+            ));
+        }
+        if redo.reason.trim().is_empty() {
+            return Err(bad("redo.reason must say why the verdict is redone".into()));
+        }
+    }
     let key = ContractKey {
         tenant: req.tenant.clone(),
         project: req.project.clone(),
@@ -203,6 +228,7 @@ pub async fn record(
             evidence,
             verdict,
             weighed: cited,
+            redo: req.redo,
         })
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
