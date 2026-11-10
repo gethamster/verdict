@@ -465,6 +465,7 @@ async fn run(command: Command) -> Result<i32> {
             env,
             trace_thread,
         } => {
+            Place::no_password_in_flag(at.store.as_deref())?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let p = at.project()?;

@@ -107,7 +107,7 @@ A frozen contract never changes. To change any obligation or check, bump `versio
 ## Where records are kept
 
 - By default, in a SQLite file in your user data folder. Nothing needs to run.
-- `--store postgres://…` uses a Postgres database (tables in their own schema); `--store memory` keeps nothing.
+- `--store postgres://…` uses a Postgres database (tables in their own schema). `run` refuses a password in that URL: put a URL with one in `$OSS_VERDICT_STORE`. `--store memory` keeps nothing.
 - `--server URL` uses a running `oss-verdict-server`, sent the token in `$OSS_VERDICT_TOKEN` (there is no flag for it), with `--tenant` (or `$OSS_VERDICT_TENANT`) naming the token's organization. A token bound to environments runs only with one of them as `--env`. The server takes its store from `$DATABASE_URL` (for example `sqlite:///path/to/verdicts.db`), its credentials from `$OSS_VERDICT_CREDENTIALS` (or `OSS_VERDICT_AUTH=none` for no authentication), and listens on `$OSS_VERDICT_ADDR` (default `0.0.0.0:8080`, or `127.0.0.1:8080` without authentication).
 - The server lists the verdicts that weighed a decision, newest first: `GET /v1/verdicts?tenant=local&decision_ref=D` (`local` is the default organization; `limit` up to 1000, and `before=<smallest id>` for the next page).
 - The `oss-verdict` command never reads `$DATABASE_URL`, which usually belongs to your application.

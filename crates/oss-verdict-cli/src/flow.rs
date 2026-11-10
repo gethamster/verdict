@@ -14,7 +14,9 @@
 //! goes, on Linux, when the kernel killed a process for lack of memory while
 //! the checks ran (see [`crate::memory`]), whatever they found. Then it
 //! records a fresh attempt and one piece of evidence per obligation, in the
-//! contract's order, and asks the service for the verdict. With
+//! contract's order, and asks the service for the verdict. How many checks
+//! ran at once is recorded with the evidence and, above one, as a limitation
+//! of the verdict. With
 //! [`Options::fail_fast`], a check behind a mandatory obligation that fails
 //! stops the others too; the checks that ended are recorded, and the
 //! obligations of the ones that did not have no evidence.
@@ -416,6 +418,15 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
         return Err(out_of_memory(kills, ran.err().as_ref()));
     }
     let (outcomes, failed) = ran?;
+    // How many checks the run allowed at once: checks that share files or
+    // other state can decide differently run one at a time.
+    let jobs = opts.jobs.get().min(to_run.len());
+    let together = (jobs > 1).then(|| {
+        format!(
+            "the checks ran up to {jobs} at a time, so one that shares files or other state \
+             with another could decide differently when run alone"
+        )
+    });
     let stopped_early = failed.map(|failed| {
         let not_run: Vec<String> = to_run
             .iter()
@@ -505,7 +516,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
                 principal_issuer: ISSUER.into(),
                 principal_subject: RUNNER.into(),
                 check_run_id: None,
-                observation: outcome.observation(),
+                observation: outcome.observation(jobs),
                 limitations: Vec::new(),
                 collection_status: "complete".into(),
                 artifact_match: true,
@@ -536,6 +547,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
             .into_iter()
             .chain(path_limitations.into_iter().flatten())
             .chain(made_empty)
+            .chain(together)
             .chain(stopped_early)
             .collect(),
     };

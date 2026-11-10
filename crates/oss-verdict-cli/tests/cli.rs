@@ -1161,22 +1161,37 @@ async fn errors_name_the_fix() {
     assert!(!r.stderr.contains("postgres"), "{}", r.stderr);
 
     // A Postgres that does not answer: 4, with the password left out.
-    let pg = format!(
-        "postgres://app:s3cret@{}/app",
-        closed.trim_start_matches("http://")
-    );
-    let r = run(&["--store", &pg], &[]).await;
-    one_line_fix(
-        &r,
-        4,
-        &[
-            "nothing answers at postgres://app@",
-            "--store",
-            "$OSS_VERDICT_STORE",
-        ],
-        "pg",
-    );
+    let host = closed.trim_start_matches("http://");
+    let pg = format!("postgres://app:s3cret@{host}/app");
+    let unanswered = [
+        "nothing answers at postgres://app@",
+        "--store",
+        "$OSS_VERDICT_STORE",
+    ];
+    let r = run(&[], &[("OSS_VERDICT_STORE", &pg)]).await;
+    one_line_fix(&r, 4, &unanswered, "pg");
     assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
+    let r = run(&["--store", &format!("postgres://app@{host}/app")], &[]).await;
+    one_line_fix(&r, 4, &unanswered, "pg without a password");
+    assert!(!r.stderr.contains("password"), "{}", r.stderr);
+
+    // A password in --store is on the command line, which other processes
+    // can read: 3 before anything is tried, and it is never shown.
+    for with_password in [
+        pg.clone(),
+        pg.replace("postgres://", "postgresql://"),
+        format!("postgres://app@{host}/app?password=s3cret"),
+        format!("postgres://app@{host}/app?sslmode=disable&password=s3cret"),
+    ] {
+        let r = run(&["--store", &with_password], &[]).await;
+        one_line_fix(
+            &r,
+            3,
+            &["--store", "without a password", "$OSS_VERDICT_STORE"],
+            "a store URL with a password",
+        );
+        assert!(!r.stderr.contains("s3cret"), "{}", r.stderr);
+    }
 
     // A path or URL that is wrong: 3. (On Windows anyone may create a folder
     // at the top of a drive.)
@@ -1792,6 +1807,31 @@ async fn the_token_is_taken_out_of_what_the_service_sends_back() {
         "{}",
         r.stderr
     );
+}
+
+#[tokio::test]
+async fn checks_get_none_of_the_runs_own_variables() {
+    // The check fails if any OSS_VERDICT_* variable reaches it, or if a
+    // variable that only looks like one does not.
+    let check = "! env | grep -q '^OSS_VERDICT_' && test x$PGPASSWORD = xpg \
+                 && test x$XOSS_VERDICT_STORE = xkept && test x$OSS_VERDICTX = xkept";
+    let dir = project_dir("own-variables", check);
+    let mut c = bin();
+    c.args(["run", "--quiet", "--format", "json"])
+        .arg(&*dir)
+        .env("OSS_VERDICT_STORE", "memory")
+        .env("OSS_VERDICT_ENV", "from-the-environment")
+        .env("OSS_VERDICT_TENANT", "acme")
+        .env("OSS_VERDICT_TOKEN", TOKEN_ALL)
+        .env("OSS_VERDICT_MADE_UP", "anything")
+        .env("PGPASSWORD", "pg")
+        .env("XOSS_VERDICT_STORE", "kept")
+        .env("OSS_VERDICTX", "kept");
+    let r = ran(c).await;
+    assert_eq!(r.code, 0, "the check saw them: {}{}", r.stdout, r.stderr);
+    // The run itself still read them.
+    let record: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(record["environment_id"], "from-the-environment");
 }
 
 #[tokio::test]
