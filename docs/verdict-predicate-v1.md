@@ -147,6 +147,7 @@ The evidence records the verdict weighed, by id:
   - `exit_code`: the exit status, null when the shell was killed by a signal.
   - `duration_ms`: how long it took.
   - `note`: why it failed, when the exit status alone does not say.
+  - `output_tail`: for a check that failed and printed something, the last lines it printed, as one text: at most 50 lines and 16 KiB ([how they are kept](cli.md#checks)). A check that prints a secret puts it here.
   - `jobs`: how many checks the run allowed at once.
   - `inputs_digest`: for a check that declares `inputs`, the digest of the files they name (below).
   - `reused_from`: present when the check was not run for these files, because its inputs were unchanged since it passed. It is the id of the evidence of the run that ran the check; the rest of the observation is that evidence's, so `duration_ms` and `jobs` are from that run.

@@ -120,10 +120,11 @@ inputs = ["src/api", "Cargo.lock"]
 
 While those files are unchanged, `run` reuses the check's last pass instead of running it, and the verdict names the checks it did not run. `oss-verdict show --checks` says what a run would do with each check now, and `run --no-reuse` runs them all. Inputs are your promise: oss-verdict does not watch what a check reads ([inputs and reuse](docs/cli.md#inputs-and-reuse)).
 
-Two more things a contract or a run can say:
+Three more things a contract or a run can say:
 
 - `parallel = true` at the top of a contract lets its checks run at the same time ([checks](docs/cli.md#checks)).
 - `oss-verdict run --redo REASON` judges the same files again when the machine, not the files, caused a reject. The earlier verdict stays on record ([redoing a verdict](docs/cli.md#redoing-a-verdict)).
+- `oss-verdict run --brief` shows only the last lines of the checks that failed, which is what an agent needs to read. Those lines are kept with the verdict's evidence, and `oss-verdict show` prints them again ([checks](docs/cli.md#checks)).
 
 ## With Claude Code and other agents
 

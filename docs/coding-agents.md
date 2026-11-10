@@ -55,6 +55,8 @@ Before saying a task is done, run `oss-verdict run` and follow `.claude/skills/o
 
 The Stop hook below is specific to Claude Code; other agents rely on the skill alone.
 
+In its own loop an agent should run `oss-verdict run --brief` (or set `OSS_VERDICT_BRIEF=1` for it). It then reads the progress and the last 50 lines of each check that failed or could not run, and none of what the passing checks printed ([brief output](cli.md#checks)).
+
 ## A Stop hook
 
 Claude Code runs Stop hooks whenever Claude finishes responding. This one sends Claude back once, with the verdict, when the frozen contract rejects the current files or can't decide yet. Save it as `.claude/hooks/verdict-stop.sh` (`mkdir -p .claude/hooks` first), then make it executable with `chmod +x .claude/hooks/verdict-stop.sh`:
