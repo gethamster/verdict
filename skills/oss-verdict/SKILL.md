@@ -17,13 +17,13 @@ States are never averaged, and optional obligations never block. These rules are
 
 1. `oss-verdict init` writes `.oss-verdict/contract.toml` with a check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For Rust and Go, whose test runners pass when there are no tests, a second check requires at least one test. For any other project it writes a check that fails until you set it.
 2. Write the obligations (below). Show them to the person you work for; they approve them.
-3. `oss-verdict freeze`, before changing any code.
+3. `oss-verdict freeze`, before changing any code (`freeze --all` and `run --all` when the project has [change contracts](#a-contract-for-one-change)).
 4. Do the work.
 5. `oss-verdict run`, before saying the work is done. Read the exit code:
    - `0` accept: done.
    - `1` reject: fix the work, then run again. Never change the contract to get an accept.
    - `2` undecided: from `run`, another run of these files issued the verdict first, so this one recorded nothing (run again to read it); from `show`, these files have no verdict yet. Evidence posted through the service's API can also leave an obligation unknown or inconclusive; the output says which.
-   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a check that could not run (not found, not executable, timed out or killed); on Linux, a run during which the machine ran out of memory and the kernel killed a process (checks that ran at once first run again one at a time by themselves; if the error still comes, run again with more memory); checks that changed the files being judged; or a service that refused the token (none in `$OSS_VERDICT_TOKEN`, an unknown one, or one whose credential lacks the operation it names, is for another organization, or is bound to other environments); or a `--server` service too old to record a run in one request (upgrade the service). `run` and `freeze` check the token, and `run` the service, before running anything. Do not work around a refused token (with another store, say); report what it lacks.
+   - `3` error: fix the cause and run again; nothing was recorded. Causes: the command line; the contract file (not frozen, or edited without bumping `version`); a file a check lists in `files` that changed since the freeze (restore it); with `--base`, a contract of the base revision that is missing or was changed without a higher version (restore it); a check that could not run (not found, not executable, timed out or killed); on Linux, a run during which the machine ran out of memory and the kernel killed a process (checks that ran at once first run again one at a time by themselves; if the error still comes, run again with more memory); checks that changed the files being judged; or a service that refused the token (none in `$OSS_VERDICT_TOKEN`, an unknown one, or one whose credential lacks the operation it names, is for another organization, or is bound to other environments); or a `--server` service too old to record a run in one request (upgrade the service). `run` and `freeze` check the token, and `run` the service, before running anything. Do not work around a refused token (with another store, say); report what it lacks.
    - `4` unavailable: the store or service could not be reached; retry.
 6. `oss-verdict show` prints the verdict again; `--format json` prints the stored record, `--commit REV` reads the verdict for a commit's files without touching your work tree (REV is checked out into a private temporary folder), and `--issued-by CALLER` counts only a verdict that CALLER issued with its token.
 
@@ -66,6 +66,7 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 - Write the falsifier first: the observation that would prove the claim false. A check must be able to fail.
 - `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name, or keep the has-tests check `init` writes.
 - A check's commands may come from PATH directories inside the judged files (the git work tree holding the project, else the project), such as an activated `.venv`; the verdict lists those directories as a limitation. Relative PATH entries are dropped, and the verdict lists them too.
+- When a check runs a script, list the script in the check's `files` (paths from the project directory, such as `files = ["scripts/check.sh"]`). Listed files are frozen with the contract by their SHA-256: `run` exits 3 before any check when one has changed or is missing. Never edit a listed file after the freeze; if it is wrong, say so, and change it only with a new `version`, approved and frozen.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
 - Commit lock files, and git-ignore build output. If a check creates, changes or deletes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
 - Checks run one at a time unless the contract says `parallel = true` at the top, which `init` writes. Keep that line only when every check is independent: no shared ports, temporary files or other state, and nothing that reads what another check writes while it runs. If checks cannot run together, remove it before you freeze, so they run one at a time on every machine, whatever `--jobs` says. It is frozen with the contract: changing it later needs a new `version`.
@@ -104,7 +105,26 @@ When a review, a bug report, a signal from production or your own later work fin
 
 A frozen contract never changes. To change any obligation or check, bump `version` in the file, get the change approved, and freeze again. Editing a contract to turn a reject into an accept defeats the point; say what failed instead.
 
-**The next task** uses the same file. Add its obligations, keep the earlier ones that still hold so they catch regressions, bump `version`, get them approved and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+**The next task** uses the same file, unless the project keeps [a contract for each change](#a-contract-for-one-change). Add its obligations, keep the earlier ones that still hold so they catch regressions, bump `version`, get them approved and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+
+## A contract for one change
+
+Where the project keeps a contract per change (it has a `.oss-verdict/changes/` folder, or the person you work for asks for one), write your task's contract there instead of editing the standing one:
+
+1. Make `.oss-verdict/changes/<name>/contract.toml`, with `<name>` a short name for the task. It is an ordinary contract: the same `project`, a `thread` of its own (use `<name>`), `version = 1`, and the task's checks and obligations.
+2. Put the scripts its checks need beside it. Checks run in the project directory, so name a script by its path from there, and list it in `files`:
+
+   ```toml
+   [[check]]
+   id = "redaction"
+   run = "./.oss-verdict/changes/redact-logs/check.sh"
+   files = [".oss-verdict/changes/redact-logs/check.sh"]
+   ```
+
+3. Get it approved, then `oss-verdict freeze --all` before changing code. If your token may not freeze, ask a person to: until then `run --all` exits 3.
+4. Do the work, then `oss-verdict run --all`. It judges the files against the standing contract and every change contract, prints one line per contract (`local/my-project/redact-logs v1 accept`) and exits 0 only when every one accepts. The verdicts are on stderr; `oss-verdict show --all` prints the lines again.
+
+**Never edit or delete a merged change contract,** or a script it lists: not yours from an earlier task, and not anyone else's. Those contracts are what later work is judged by, and a gate that runs `oss-verdict run --all --base <the target branch>` refuses work that drops one or changes one without a higher frozen version. If an old contract is wrong, or your task must change what it demands, stop and say so; a person decides, and a changed contract gets a new `version` that they freeze.
 
 ## Where records are kept
 

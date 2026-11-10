@@ -106,6 +106,8 @@ check = "rate-limit"
 
 To change a frozen contract, bump its `version` and freeze again ([the contract file](docs/cli.md#the-contract-file)). `run` exits 0 on accept, 1 on reject, 2 when undecided, 3 on an error and 4 when the store is unavailable ([what to do for each](docs/cli.md#output-and-exit-codes)).
 
+A repository can also keep a contract for each change, in `.oss-verdict/changes/<name>/contract.toml`. `oss-verdict freeze --all` freezes them with the standing contract, and `oss-verdict run --all` judges the files against every one ([change contracts](docs/cli.md#change-contracts)).
+
 ## With Claude Code and other agents
 
 1. Once per project, run `oss-verdict init` and install the skill, which teaches the agent the loop:

@@ -31,7 +31,9 @@ With a shared [service](server.md#authentication), the boundary is the agent's t
 
 ## The next task
 
-Keep one contract per project. For a new task, add its obligations to `.oss-verdict/contract.toml`, and keep the earlier ones that still hold so they catch regressions. Bump `version`, get the obligations approved, and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+Keep one standing contract per project. For a new task, add its obligations to `.oss-verdict/contract.toml`, and keep the earlier ones that still hold so they catch regressions. Bump `version`, get the obligations approved, and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+
+Or give the task a contract of its own: a [change contract](cli.md#change-contracts) in `.oss-verdict/changes/<name>/contract.toml`, with its scripts beside it. The standing contract then stays as it is, `oss-verdict freeze --all` freezes the new one with it, and `oss-verdict run --all` judges the work against every contract in the repository. A merged change contract is never edited or deleted, and a gate that runs with `--base` [refuses work that does either](ci-and-gates.md#a-gate-over-every-contract).
 
 ## The skill
 
