@@ -36,11 +36,13 @@ The contract is stored with a `sha256:` digest over its canonical JSON (RFC 8785
 
 Evidence links one observation to one obligation, one attempt and one artifact digest. An observation is the raw result of a check: `pass`, `fail`, `error` (could not run) or `skip`, optionally with a `confidence` from 0 to 1. Evidence is refused when its result, confidence or collection status is malformed, when its obligation is not in the contract, or when its attempt belongs to another contract.
 
+A check may declare `inputs`, the files its result depends on. `oss-verdict run` records a digest of them in the observation (`inputs_digest`), and does not run a check whose newest evidence for the contract and environment is a pass with the same digest. It records that observation again as new evidence for the new files, with `reused_from` naming the evidence of the run that ran the check, and the verdict has a limitation naming the checks that were not run. Inputs are declared by the contract's author, not observed ([inputs and reuse](cli.md#inputs-and-reuse)).
+
 ## Verdicts
 
 A verdict judges one artifact in one environment. Only **fresh** evidence counts: evidence from the obligation's required producer, for the same artifact digest, whose producer reported an artifact match, collected in the same environment.
 
-A run's verdict weighs the evidence that run produced and no other: `oss-verdict run` records its attempt, its evidence and its verdict together ([`POST /v1/runs`](server.md#recording-a-run)), all of them or none. A verdict asked for through `POST /v1/verdicts` weighs every fresh piece stored for the artifact.
+A run's verdict weighs the evidence that run recorded and no other, which includes the evidence it recorded for a check whose pass it reused: `oss-verdict run` records its attempt, its evidence and its verdict together ([`POST /v1/runs`](server.md#recording-a-run)), all of them or none. A verdict asked for through `POST /v1/verdicts` weighs every fresh piece stored for the artifact.
 
 Each obligation gets one state, by the first rule that applies:
 

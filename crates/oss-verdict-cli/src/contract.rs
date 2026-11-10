@@ -93,6 +93,14 @@ pub struct Check {
     /// existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What the check's result depends on, by the author's word: files, or
+    /// folders with everything under them, as paths from the project folder,
+    /// with `/`. While the files they name are the same, `run` reuses the
+    /// check's recorded pass instead of running it. Nothing has to exist
+    /// under an input yet. Frozen as listed, and left out when empty, so a
+    /// contract without any freezes as it did before `inputs` existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 /// A file a check lists, as it is frozen with the contract.
@@ -171,8 +179,8 @@ fn segment_ok(what: &str, v: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Why a check may not list `path` in `files`, if it may not: only a path
-/// that stays in the project folder, whatever is on disk.
+/// Why a check may not list `path` in `files` or `inputs`, if it may not:
+/// only a path that stays in the project folder, whatever is on disk.
 fn listed_path_problem(path: &str) -> Option<&'static str> {
     use std::path::Component;
     let p = Path::new(path);
@@ -181,12 +189,26 @@ fn listed_path_problem(path: &str) -> Option<&'static str> {
     } else if path.contains('\\') || path.chars().any(char::is_control) {
         Some("holds a `\\` or a control character; write it with `/`")
     } else if p.is_absolute() || path.starts_with('/') {
-        Some("is absolute; list files by their path from the project folder")
+        Some("is absolute; give its path from the project folder")
     } else if !p.components().all(|c| matches!(c, Component::Normal(_))) {
-        Some("holds `.`, `..` or a drive; list files by their path from the project folder")
+        Some("holds `.`, `..` or a drive; give its path from the project folder")
     } else {
         None
     }
+}
+
+/// Why a check may not declare `path` in `inputs`, if it may not: a file or
+/// folder in the project folder, each name on the way spelled out. A folder
+/// may end in one `/`.
+fn input_problem(path: &str) -> Option<&'static str> {
+    if let Some(problem) = listed_path_problem(path) {
+        return Some(problem);
+    }
+    let names = path.strip_suffix('/').unwrap_or(path);
+    names
+        .split('/')
+        .any(str::is_empty)
+        .then_some("holds an empty name between or after its `/`")
 }
 
 impl ContractFile {
@@ -231,6 +253,11 @@ impl ContractFile {
                 }
                 if !files.insert(f.as_str()) {
                     return Err(format!("check `{}` lists the file `{f}` twice", c.id));
+                }
+            }
+            for i in &c.inputs {
+                if let Some(problem) = input_problem(i) {
+                    return Err(format!("check `{}`: the input {i:?} {problem}", c.id));
                 }
             }
         }
@@ -390,6 +417,8 @@ impl Project {
     ///   has at least one);
     /// - a check's `files`, as `"files": [{"path", "sha256"}, …]` on that
     ///   check, in the order it lists them.
+    ///
+    /// A check's `inputs` are frozen as the file lists them, as paths.
     ///
     /// Without either nothing is added, so the contract freezes as it did
     /// before they existed. A listed file that is missing, is not a regular
@@ -974,6 +1003,93 @@ mod tests {
             );
             let c = ContractFile::parse(&text).unwrap();
             assert_eq!(c.obligations()[0].decision_ref.as_deref(), Some(decision));
+        }
+    }
+
+    #[test]
+    fn inputs_are_frozen_as_listed_and_only_when_declared() {
+        let text = |inputs: &str| {
+            format!(
+                "project = \"flag\"\nthread = \"main\"\nversion = 1\n\n[[check]]\nid = \"a\"\n\
+                 run = \"true\"\n{inputs}\n[[obligation]]\nid = \"a\"\nclaim = \"a passes\"\n\
+                 falsifier = \"a fails\"\ncheck = \"a\"\nkind = \"outcome\"\n\
+                 origin = \"maintainer_request\"\n"
+            )
+        };
+        let project =
+            |inputs: &str| Project::from_text(Path::new("."), &text(inputs), "t", "local");
+        let stored = |p: &Project| StoredContract {
+            id: 1,
+            contract: oss_verdict_store::NewContract {
+                key: oss_verdict_store::ContractKey {
+                    tenant: p.tenant.clone(),
+                    project: p.contract.project.clone(),
+                    thread: p.contract.thread.clone(),
+                    version: p.contract.version,
+                },
+                digest: p.digest().unwrap(),
+                author_model: p.contract.author.clone(),
+                checks: p.input().unwrap().checks,
+                decision_refs: Vec::new(),
+                content_hashes: serde_json::json!({}),
+            },
+            obligations: serde_json::json!([]),
+            frozen_at: Default::default(),
+        };
+
+        // Without inputs, or with none listed, the contract freezes as it
+        // did before `inputs` existed: this is the digest of that time.
+        let before = "sha256:b33dd7cfef8c8d870ac0e86a38556531aa47680fde0139cd07bc65a86b90e6f7";
+        for inputs in ["", "inputs = []\n"] {
+            let p = project(inputs).unwrap();
+            assert_eq!(p.digest().unwrap(), before, "{inputs:?}");
+        }
+
+        // Declared, they are frozen as written, in the file's order, and
+        // nothing has to exist under them yet.
+        let p = project("inputs = [\"src\", \"docs/guide.md\", \"not/here/yet/\"]\n").unwrap();
+        assert_ne!(p.digest().unwrap(), before);
+        assert_eq!(
+            p.input().unwrap().checks,
+            serde_json::json!([{
+                "id": "a", "run": "true", "timeout_secs": 600,
+                "inputs": ["src", "docs/guide.md", "not/here/yet/"],
+            }])
+        );
+        let frozen = stored(&p);
+        assert!(p.matches(&frozen).unwrap());
+        let (checks, _) = frozen_checks(&frozen).unwrap();
+        assert_eq!(checks, p.contract.checks);
+
+        // Edited inputs are another contract.
+        for edited in [
+            "",
+            "inputs = [\"src\"]\n",
+            "inputs = [\"docs/guide.md\", \"src\"]\n",
+        ] {
+            assert!(
+                !project(edited).unwrap().matches(&frozen).unwrap(),
+                "{edited:?}"
+            );
+        }
+
+        // Only paths that stay in the project folder, each name spelled out.
+        for (bad, why) in [
+            ("[\"/etc\"]", "is absolute"),
+            ("[\"../a\"]", "holds `.`, `..` or a drive"),
+            ("[\"a/../../x\"]", "holds `.`, `..` or a drive"),
+            ("[\"./a\"]", "holds `.`, `..` or a drive"),
+            ("[\"\"]", "is empty"),
+            ("[\"a//b\"]", "holds an empty name"),
+            ("[\"a//\"]", "holds an empty name"),
+            ("[\"a\\\\b\"]", "write it with `/`"),
+            ("\"a\"", "inputs"),
+            ("[1]", "inputs"),
+        ] {
+            let e = project(&format!("inputs = {bad}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{bad}: {e}");
         }
     }
 

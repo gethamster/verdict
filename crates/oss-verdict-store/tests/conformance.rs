@@ -496,18 +496,43 @@ async fn runs(s: &S) {
     newer.procedure_id = Some("c1".into());
     let newer = s.insert_evidence(newer).await.unwrap();
     assert_eq!(
-        s.latest_evidence_per_procedure("r-org", c.id)
+        s.latest_evidence_per_procedure("r-org", c.id, None)
             .await
             .unwrap(),
-        vec![won.evidence[1].clone(), newer],
+        vec![won.evidence[1].clone(), newer.clone()],
         "ordered by id"
     );
     assert_eq!(
-        s.latest_evidence_per_procedure("r-other", c.id)
+        s.latest_evidence_per_procedure("r-other", c.id, None)
             .await
             .unwrap(),
         vec![]
     );
+    // With an environment, the latest each check produced there: later
+    // evidence from another environment does not hide it.
+    assert_eq!(
+        s.latest_evidence_per_procedure("r-org", c.id, Some("env-race"))
+            .await
+            .unwrap(),
+        won.evidence,
+        "the run in env-race"
+    );
+    assert_eq!(
+        s.latest_evidence_per_procedure("r-org", c.id, Some("env"))
+            .await
+            .unwrap(),
+        vec![first.evidence[1].clone(), newer],
+        "the run in env, and the piece attached there later"
+    );
+    for (org, env) in [("r-org", "env-nowhere"), ("r-other", "env")] {
+        assert_eq!(
+            s.latest_evidence_per_procedure(org, c.id, Some(env))
+                .await
+                .unwrap(),
+            vec![],
+            "{org} {env}"
+        );
+    }
 }
 
 /// A run that redoes the verdict `revises`, for `reason`.

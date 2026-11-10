@@ -3472,3 +3472,115 @@ async fn traces_from_a_store_that_keeps_none_is_an_error() {
     one_line_fix(&r, 3, &["traces_not_kept"], "memory store");
     assert!(r.stdout.is_empty());
 }
+
+#[tokio::test]
+async fn show_checks_lists_what_a_run_would_do_and_show_quiet_prints_nothing() {
+    let (dir, records) = (temp("checks"), temp("checks-records"));
+    let log = sh_path(&records.join("log"));
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib"), "0").unwrap();
+    std::fs::write(dir.join("notes"), "0").unwrap();
+    let text = checks_text(&[
+        ("built", &format!("echo built >> {log}")),
+        ("rest", &format!("echo rest >> {log}")),
+    ])
+    .replace(
+        "id = \"built\"\nrun",
+        "id = \"built\"\ninputs = [\"src\"]\nrun",
+    );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let store = format!("sqlite://{}", sh_path(&records.join("s.db")));
+    let with = |command: &'static str, more: &[&'static str]| {
+        let mut args = vec![command, "--store", &store];
+        args.extend(more);
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let dir = dir.to_path_buf();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            cli(&args, Some(&dir)).await
+        }
+    };
+    let ran = || std::fs::read_to_string(records.join("log")).unwrap_or_default();
+
+    // Not frozen: a run would refuse, so no check is listed.
+    let r = with("show", &["--checks"]).await;
+    assert_eq!((r.code, r.stdout.as_str()), (2, ""), "{}", r.stderr);
+    assert!(r.stderr.contains("a run would refuse"), "{}", r.stderr);
+    assert_eq!(with("freeze", &[]).await.code, 0);
+    let r = with("show", &["--checks"]).await;
+    assert_eq!((r.code, r.stdout.as_str()), (2, "built run\nrest run\n"));
+    assert_eq!(ran(), "", "show ran a check");
+
+    // With a verdict, it goes to stderr and the lines stay all of stdout.
+    assert_eq!(with("run", &["-q"]).await.code, 0);
+    let r = with("show", &["--checks"]).await;
+    assert_eq!(
+        (r.code, r.stdout.as_str()),
+        (0, "built judged\nrest judged\n")
+    );
+    assert!(r.stderr.contains("## oss-verdict: ACCEPT"), "{}", r.stderr);
+    let r = with("show", &["-q"]).await;
+    assert_eq!((r.code, r.stdout.as_str(), r.stderr.as_str()), (0, "", ""));
+
+    // A change outside the inputs: the run says what it reuses, and runs
+    // the rest.
+    std::fs::write(dir.join("notes"), "1").unwrap();
+    let r = with("show", &["--checks"]).await;
+    assert_eq!((r.code, r.stdout.as_str()), (2, "built reuse\nrest run\n"));
+    let r = with("show", &["--quiet"]).await;
+    assert_eq!((r.code, r.stdout.as_str(), r.stderr.as_str()), (2, "", ""));
+    let r = with("run", &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("1 of 2 checks is not run: its declared inputs are unchanged"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stdout.contains("not run: reuses #1"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("Limitation: these checks were not run, because"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(ran(), "built\nrest\nrest\n");
+
+    // --no-reuse runs every check.
+    std::fs::write(dir.join("notes"), "2").unwrap();
+    let r = with("run", &["-q", "--no-reuse"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stdout.contains("were not run"), "{}", r.stdout);
+    assert_eq!(ran(), "built\nrest\nrest\nbuilt\nrest\n");
+
+    // --checks is about one contract and the files in DIR, and has its own
+    // output.
+    for other in ["--all", "--commit=HEAD", "--quiet"] {
+        let r = with("show", &["--checks", other]).await;
+        assert_eq!((r.code, r.stdout.as_str()), (3, ""), "{other}");
+        assert!(
+            r.stderr.contains("cannot be used with"),
+            "{other}: {}",
+            r.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_keeps_nothing_reuses_nothing() {
+    let (dir, records) = (temp("memory-reuse"), temp("memory-reuse-records"));
+    let log = sh_path(&records.join("log"));
+    std::fs::write(dir.join("notes"), "0").unwrap();
+    let text = checks_text(&[("built", &format!("echo built >> {log}"))]).replace(
+        "id = \"built\"\nrun",
+        "id = \"built\"\ninputs = [\"src\"]\nrun",
+    );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    for _ in 0..2 {
+        let r = cli(&["run", "--store", "memory", "-q"], Some(&dir)).await;
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert!(!r.stdout.contains("were not run"), "{}", r.stdout);
+    }
+    let ran = std::fs::read_to_string(records.join("log")).unwrap();
+    assert_eq!(ran, "built\nbuilt\n");
+}

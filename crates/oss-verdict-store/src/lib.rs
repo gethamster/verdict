@@ -602,12 +602,15 @@ pub trait Store: Send + Sync + 'static {
     async fn query_evidence(&self, f: &EvidenceFilter) -> Result<Vec<StoredEvidence>, StoreError>;
 
     /// The latest evidence (highest id) each procedure produced for a
-    /// contract, for any artifact in any environment, ordered by id: at most
-    /// one piece per `procedure_id`, and none for evidence without one.
+    /// contract, for any artifact, ordered by id: at most one piece per
+    /// `procedure_id`, and none for evidence without one. With
+    /// `environment_id`, only evidence collected in that environment counts;
+    /// without, evidence of any environment, or of none.
     async fn latest_evidence_per_procedure(
         &self,
         tenant_id: &str,
         contract_id: i64,
+        environment_id: Option<&str>,
     ) -> Result<Vec<StoredEvidence>, StoreError>;
 
     /// Record a run in one transaction: its attempt, its artifact (as

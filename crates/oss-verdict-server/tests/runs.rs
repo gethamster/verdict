@@ -421,6 +421,31 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
         })
         .collect();
     assert_eq!(latest, [(g1, "ca"), (g2, "cb")], "{}", r.raw);
+
+    // And per check in one environment, whatever was recorded elsewhere
+    // since.
+    let latest_in = |env: &'static str| {
+        let api = &api;
+        async move {
+            let path = format!("/v1/evidence/latest?tenant={org}&contract={cid}&environment={env}");
+            let r = api.get(&path, ci).await;
+            assert_eq!(r.status, 200, "{env}: {}", r.raw);
+            let ids: Vec<i64> = r
+                .body
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    assert_eq!(e["environment_id"], env, "{}", r.raw);
+                    e["id"].as_i64().unwrap()
+                })
+                .collect();
+            ids
+        }
+    };
+    assert_eq!(latest_in("gate-env").await, [g1, g2]);
+    assert_eq!(latest_in("env").await, [e1, e2]);
+    assert_eq!(latest_in("env-nowhere").await, [] as [i64; 0]);
 }
 
 /// `run`, redoing verdict `revises` for `reason`.

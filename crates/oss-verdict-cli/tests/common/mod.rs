@@ -149,6 +149,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         freeze: true,
         trace_thread: None,
         redo: None,
+        reuse: true,
     }
 }
 

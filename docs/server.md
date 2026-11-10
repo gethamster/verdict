@@ -127,7 +127,7 @@ With credentials:
 | `GET` | `/v1/attempts/{tenant}/{id}` | Read an attempt |
 | `POST` | `/v1/evidence` | Attach evidence to an obligation |
 | `GET` | `/v1/evidence?tenant=&contract=` | List evidence, optionally narrowed by `obligation=` and `artifact=` |
-| `GET` | `/v1/evidence/latest?tenant=&contract=` | The latest piece of evidence each check (`procedure_id`) produced for the contract, for any files in any environment: at most one per check, however many runs recorded evidence |
+| `GET` | `/v1/evidence/latest?tenant=&contract=` | The latest piece of evidence each check (`procedure_id`) produced for the contract, for any files in any environment: at most one per check, however many runs recorded evidence. With `&environment=`, the latest each check produced in that environment, which is what `run` reads to [reuse a check's pass](cli.md#inputs-and-reuse) |
 | `POST` | `/v1/verdicts` | Issue a verdict for an artifact. It weighs every piece of evidence stored for the artifact. It only ever issues revision 1: when the artifact already has a verdict in that environment, redone or not, it is a 409 |
 | `POST` | `/v1/runs` | [Record a run](#recording-a-run): its attempt, its evidence and its verdict, in one transaction. With `redo`, the verdict [replaces the one there](#redoing-a-verdict) |
 | `GET` | `/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}` | Read the verdict for an artifact in an environment: its newest revision, with `revision`, `revises` and `redo_reason` |

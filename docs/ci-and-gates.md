@@ -19,11 +19,20 @@ A verdict stands for its contract, files and environment: the one issued is the 
 
 Withholding `contract:freeze` alone is not enough. A token that can run `oss-verdict run` can also post passing evidence for failing files through the API and issue a verdict, and that verdict would then be the one the honest run reprints. What makes the gate honest is that only the trusted caller can write for its environment, and that the gate reads only that caller's verdicts.
 
+### Reuse at a gate
+
+A check that declares [`inputs`](cli.md#inputs-and-reuse) is not run again while the files they name are unchanged: the run records the check's earlier pass again for the new files. That makes a gate's verdict cheaper, and it changes what the verdict rests on, so decide it per gate:
+
+- Reuse is recorded on the verdict. A limitation names each check that was not run, and each reused piece of evidence has `reused_from`, the id of the evidence of the run that ran the check. `oss-verdict show --format json` prints the limitations.
+- A gate's run reuses only what the gate recorded: a pass in the gate's environment, for the same contract version, recorded with the gate's own credential. A pass that a pull request job, an agent or any other caller recorded is never reused, and neither is a fail.
+- Inputs are declared by the contract's author and not observed. A check that reads a file outside its inputs keeps its pass when that file changes. Review a contract's `inputs` when it is approved and frozen, as you review its checks.
+- For a verdict that weighs every check afresh, pass `--no-reuse` to the gate's `run`: every check then runs, whatever is recorded. A common split is to let pull request runs reuse, and pass `--no-reuse` where the verdict guards a release or the protected branch.
+
 ### Name the environment for the image
 
 A verdict says what the checks found in one environment, so the environment's name should change when the machine does. Name a gate's environment for the sandbox or CI image its checks run in: pass `--env`, or set `OSS_VERDICT_ENV`, to a name that holds the image's digest or version, such as `ci-gate-sha256-4f9c…` or `ci-gate-2026-11`, and give `show` the same name.
 
-- A new image is then a new environment: the same files are judged again there, with no one redoing anything, and the verdicts of the old image stay as they were.
+- A new image is then a new environment: the same files are judged again there, with no one redoing anything, and the verdicts of the old image stay as they were. No check's pass is reused from the old image either.
 - A name such as `ci-gate` that outlives its image hides the change: files rejected because the old image lacked a tool keep that reject until they change or someone redoes it.
 - A credential bound to `environments` writes only for the names listed, so add the new name to the gate's credential when the image changes. That is a step for whoever operates the gate, like the image change itself.
 
