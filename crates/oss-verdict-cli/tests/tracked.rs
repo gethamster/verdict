@@ -316,6 +316,10 @@ async fn a_list_that_cannot_be_used_is_refused_before_anything_runs() {
             "line 1 (\"gen/./data.import\") holds `.`",
         ),
         (file("abs", &format!("a.txt\r\n{absolute}\r\n")), "line 2"),
+        (
+            file("quoted", "a.txt\n\"caf\\303\\251.txt\"\n"),
+            "line 2 (\"caf\\303\\251.txt\") starts with `\"`",
+        ),
         (sh_path(&at.join("missing")), "cannot be read"),
     ];
     for (list, says) in &cases {

@@ -187,7 +187,8 @@ pub struct TrackedList {
 impl TrackedList {
     /// The list in `file`: one path per line. Empty lines are skipped, and a
     /// `\r` that ends a line is not part of the name. Nothing else is read
-    /// into a line: no quoting, and no pattern.
+    /// into a line: no pattern, and no quoting, so a line that starts with
+    /// `"`, as git's quoted form of a name does, is refused.
     pub fn read(file: &Path) -> Result<Self> {
         let bytes = std::fs::read(file).map_err(|e| {
             Error::Usage(format!(
@@ -215,6 +216,17 @@ impl TrackedList {
                     String::from_utf8_lossy(line)
                 ));
             };
+            if path.starts_with('"') {
+                // Read as a name it would match no file, and the file it
+                // stands for would silently not be judged.
+                return Err(format!(
+                    "line {n} ({path}) starts with `\"`: git writes a name that way when it \
+                     holds a character it quotes, and a quoted name is not read. Make the list \
+                     with `git -c core.quotePath=false ls-tree -r --name-only HEAD`, which \
+                     writes names that are not ASCII as they are; a name that holds `\"`, \
+                     `\\` or a control character is quoted even then and cannot be listed"
+                ));
+            }
             if let Some(problem) = tracked_path_problem(path) {
                 return Err(format!(
                     "line {n} ({path:?}) {problem}; give each file's path from the top of the \
@@ -2252,6 +2264,24 @@ mod tests {
             let e = TrackedList::parse(bad).unwrap_err();
             assert!(e.contains(says), "{e}");
         }
+        // Git's quoted form of a name, with or without `core.quotePath`.
+        for quoted in [
+            &b"a\n\"caf\\303\\251.txt\"\n"[..],
+            b"a\r\n\"a\\tb\"\r\n",
+            b"x\n\"y",
+        ] {
+            let e = TrackedList::parse(quoted).unwrap_err();
+            assert!(
+                e.contains("line 2 (\"") && e.contains("starts with `\"`"),
+                "{e}"
+            );
+            assert!(
+                e.contains("git -c core.quotePath=false ls-tree -r --name-only HEAD"),
+                "{e}"
+            );
+        }
+        // A `"` anywhere else is a byte of the name.
+        assert_eq!(TrackedList::parse(b"a\"b\"\n").unwrap().paths, ["a\"b\""]);
         // Names that only look like those.
         let odd = TrackedList::parse(b"..a/b..\n.../c\na/.b\n").unwrap();
         assert_eq!(odd.paths.len(), 3);
