@@ -4,9 +4,9 @@
 |---|---|
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
-| `oss-verdict freeze` | Freezes the contract, before the work. |
-| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). |
-| `oss-verdict show` | Prints the verdict for the current files again, or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
+| `oss-verdict freeze` | Freezes the contract, before the work. With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
+| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). |
+| `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
@@ -30,6 +30,7 @@ id = "tests"
 run = "cargo test"
 expect = "test result: ok"       # text a pass must print, matched as plain text
 # timeout_secs = 600             # the default
+# files = ["scripts/check.sh"]   # files the check depends on, frozen with the contract
 
 [[obligation]]
 id = "tests-pass"
@@ -41,8 +42,9 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 - **At the top:** `author` (who wrote the obligations, default `unspecified`) and `decision_refs` are optional.
 - `parallel = true` at the top is your promise that the checks share no files, ports or other state, so `run` may run them at once ([how many](#checks)). Without it, or with `parallel = false`, `run` runs the checks one at a time on every machine. It is frozen with the contract, so adding or removing it needs a new `version`, and anything but `true` or `false` is refused. `init` writes it: remove the line if your checks share state.
+- **On a check**, `files` lists the files the check depends on, such as a script it runs, by their path from the project directory, written with `/`. They are frozen with the contract: `freeze` stores each file's SHA-256 beside its path in the frozen check, so the hashes are part of the contract's digest ([what `run` does with them](#freezing)). A contract whose checks list no `files` freezes to the same digest as before `files` existed.
 - **On an obligation**, all optional:
-  - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision).
+  - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision). It is an opaque label that oss-verdict never reads into, so a decision record's id such as a UUID, an ADR path or a URL all work.
   - `kind` and `origin`: a known name or your own, such as `security` or `review_finding` ([the rules](how-it-works.md#contracts-and-obligations)).
   - `acceptance_rule`, `applicability`, `scope`, `limitations` and `required_coverage` ([field reference](verdict-predicate-v1.md#contract)).
 - At least one obligation must be mandatory. Unknown fields are refused.
@@ -52,6 +54,48 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 ## Freezing
 
 `freeze` stores the contract and its digest. From then on it never changes: to change any check or obligation, bump `version` and freeze again. `run` never freezes, except with `--store memory` where nothing is kept, so the checks that judge the work are the ones frozen before it. A contract file edited without a version bump is refused.
+
+The files a check lists in `files` are frozen too, so a script a check calls cannot be edited unnoticed:
+
+- `freeze` reads each listed file and stores its SHA-256 with the contract. It exits 3, with nothing frozen, when a listed file does not exist, is not a regular file, is given as an absolute path, or leaves the project directory, through `..` or through a symbolic link.
+- Before any check runs, `run` compares each listed file with its frozen hash. If one differs or is missing, `run` exits 3, names the file, runs no check and records nothing. Restore the file, or, to judge with it as it is now, bump `version` and freeze again.
+- Freezing an unchanged contract again is fine, as before. Freezing one whose listed file has changed is refused like any other change: it needs a new `version`.
+- Listed files are judged like every other file: they are part of [the artifact](#the-artifact) as before.
+
+## Change contracts
+
+`.oss-verdict/contract.toml` is the project's standing contract. A contract for one change lives beside it, in a folder of its own under `.oss-verdict/changes/`:
+
+```text
+.oss-verdict/
+  contract.toml              # the standing contract
+  changes/
+    redact-logs/
+      contract.toml          # the contract for one change
+      check.sh               # its scripts, beside it
+```
+
+- A change contract is an ordinary contract file. Give it a `thread` of its own, such as the change's name, so its versions and verdicts are its own. Two contracts for the same project and thread are refused.
+- Keep a change's scripts beside its contract. Its checks run in the project directory like any others, so name a script by its path from there, and list it in `files` so it is frozen with the contract: `run = "./.oss-verdict/changes/redact-logs/check.sh"` with `files = [".oss-verdict/changes/redact-logs/check.sh"]`.
+- `freeze --all` freezes the standing contract and then every `.oss-verdict/changes/<name>/contract.toml`, in the order of the names, and prints a line for each. One that is already frozen and unchanged is fine, as with `freeze`. It stops at the first that cannot be frozen.
+- `run --all` judges the files against the standing contract first and then every `.oss-verdict/changes/<name>/contract.toml`, in the order of the names. Each is judged as its own contract, with its own checks, evidence and verdict, by the rules of a plain `run`.
+  - Every contract must be frozen first. If one is not, was edited without a version bump, or lists a file that changed, `run --all` exits 3 before any check of any contract runs, and nothing is recorded.
+  - The files are read and digested once, for all the contracts.
+  - Stdout gets exactly one line per contract, in that order: its name as `TENANT/PROJECT/THREAD vN`, a space, and how it ended. That is the decision (`accept`, `reject`, `gather_evidence`, `needs_clarification` or `blocked`), or `undecided` when another run issued the verdict first, `error` when the contract could not be judged (a check that could not run, say), `unavailable` when the store or service was, or `not judged` (below). A contract that ends in `error` does not stop the ones after it.
+  - The verdicts themselves, in `--format`, go to stderr with the checks' progress and output; `-q` leaves them out. Notes and errors are always shown there, after the contract's name.
+  - It exits 0 only when every contract accepts, and 1 when any rejects. Otherwise it exits with the worst of the others, in this order: 3 (a contract could not be judged), then 4 (unavailable), then 2 (undecided).
+  - With `--fail-fast` (or `$OSS_VERDICT_FAIL_FAST`), it also stops at the first contract that does not accept: the later contracts' checks never run, they get no verdict, and their lines say `not judged`. Within a contract, fail-fast works as in a plain `run` ([above](#checks)).
+  - `--redo` redoes one contract's verdict, so it cannot be combined with `--all`.
+
+  ```text
+  local/my-project/main v3 accept
+  local/my-project/redact-logs v1 reject
+  ```
+
+- `run --all --base REV` also makes sure every contract of the git revision REV, such as the branch the work started from, is still judged, so the work cannot drop or weaken a contract it would fail. For every contract file REV holds (the standing one and each change's), the project must hold that file byte for byte, or with a higher `version` of the same project and thread, which must be frozen like any contract. A contract that is missing, or changed without a higher version, stops the run with exit 3 before any check runs, naming its path (for example `.oss-verdict/changes/redact-logs/contract.toml`). Contracts that are new since REV are judged as usual. REV's files are read from git's objects, so the work tree is not touched; a REV that git cannot resolve is exit 3. `--base` needs `--all`.
+- `show --all` prints the same line per contract for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
+- Without `--all`, `freeze`, `run` and `show` are about the standing contract alone, or the one file `--contract` names, as before. `--all` with `--contract` is an error (exit 3).
+- Every folder in `.oss-verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.oss-verdict/changes/` are ignored.
 
 ## Checks
 
@@ -180,6 +224,8 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 | 2 | undecided. From `run`: another run of these files issued the verdict first, or, with `--redo`, redid it first. From `show`: these files have no verdict yet | Run again without `--redo` to read the settled verdict, or `oss-verdict run` for a first one. |
 | 3 | error, including invalid arguments, a token the service refused, and a `--redo` with an empty reason, with no verdict to redo, or without `verdict:redo`; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
+
+`run --all` and `show --all` exit 0 only when every contract accepts and 1 when any rejects; otherwise 3 if a contract could not be judged, else 4, else 2 ([change contracts](#change-contracts)). A contract that is not frozen, a listed file that changed and a contract that `--base` misses are all exit 3, before any check runs.
 
 A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service (its SHA-256 must be a `token_sha256` in the service's credentials, which it reads when it starts), or its credential does not allow the operation it names (such as `verdict:issue`), is for another organization (the line names both, and `--tenant`), or is bound to other environments. It never exits 4 for that, since retrying cannot help.
 

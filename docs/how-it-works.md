@@ -24,7 +24,7 @@ A contract is frozen before work starts. It names the tenant, project, thread an
 - an `origin`: where the obligation came from;
 - an `evidence_requirement`: the `producer` whose evidence counts, the coverage it needs, and an optional `min_confidence`;
 - an `acceptance_rule` and a `falsifier`;
-- optionally, a `decision_ref`: the decision this obligation enforces, in whatever scheme the project uses (a decision-log id, an ADR path, an issue URL).
+- optionally, a `decision_ref`: the decision this obligation enforces. It is an opaque label: oss-verdict stores and matches it and never reads into it, so it may be whatever names the decision where the project keeps its decisions, such as a decision record's id (a UUID, say), an ADR path or a URL.
 
 In `contract.toml`, an obligation's `check` sets its producer: only that check's results count as its evidence.
 

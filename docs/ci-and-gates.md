@@ -60,6 +60,23 @@ exit $code
 - `run` first asks the service who the token belongs to, and exits 3 with nothing recorded when its credential lacks an operation `run` needs, is for another organization, or is bound to other environments.
 - Act on the [exit code](cli.md#output-and-exit-codes): 0 accept, 1 reject, 2 run again, 3 fix the setup (including a token the service refused), 4 retry.
 
+## A gate over every contract
+
+A repository can keep a contract for each change beside its standing one ([change contracts](cli.md#change-contracts)). One command then judges a change against all of them, and against the branch it is going to:
+
+```sh
+git fetch origin main                                            # the target branch, so its commit is in the clone
+oss-verdict run --all --base origin/main --env ci-gate -q        # one line per contract; exit 0 only when every one accepts
+```
+
+- A gate runs `oss-verdict run --all --base <the target branch>`. `--all` judges the standing contract and every change contract, each with its own verdict, and exits 0 only when every one accepts ([the lines and the exit codes](cli.md#change-contracts)).
+- `--base` makes the target branch's contracts count. Every contract file that revision holds must be in the checkout byte for byte, or with a higher `version`, and a higher version must be frozen like any contract. Work that deletes a contract, or edits one without a higher version, is refused with exit 3 before any check runs. Contracts the work adds are judged as usual.
+- The clone must hold the base revision: fetch the target branch first (with `actions/checkout`, `fetch-depth: 0` or a fetch of that branch). A revision git cannot resolve is exit 3.
+- **Freezing is the approval.** `run` never freezes on a store that keeps records, so a new contract, or a new version of one, is refused with exit 3 until someone freezes it. Keep `contract:freeze` off the agent's token: the agent can then write a change contract for its task, or bump one, but only a person with a token that may freeze can make it count, having read it. With `files`, the scripts its checks call are frozen with it, so they cannot be edited afterwards either.
+- **That guarantee needs the shared service.** On a local store (the default SQLite file, or any `--store`) there are no credentials: anyone who can run `oss-verdict freeze` can freeze, the agent included. There, `--all` and `--base` still catch a deleted contract or an unfrozen edit, but freezing is not a person's approval. Only an [`oss-verdict-server`](server.md) with credentials can withhold `contract:freeze`.
+- The job that names the base must be one the change cannot edit, like the rest of the gate ([above](#how-a-gates-verdicts-are-made)): work that could change `--base` could point it at its own commit.
+- Where a commit is promoted, `oss-verdict show --all --commit "$COMMIT" --env ci-gate --issued-by ci-gate REPO` reads the verdicts of every contract in that commit and exits 0 only when the trusted caller accepted each one ([a merge gate on any git server](#a-merge-gate-on-any-git-server)).
+
 ## GitHub Actions
 
 ### A report on every pull request
