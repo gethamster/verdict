@@ -66,6 +66,13 @@ CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:25.8.33.6"
 COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.164.0"
 
 
+# Cargo rebuilds a crate only when its sources are newer than its last build
+# in the target cache volume. A checkout can carry older file times, so every
+# source file is stamped with the current time first: cargo then recompiles
+# the checkout's own crates and reuses the dependencies it already built.
+TOUCH_SOURCES = "find /src -path /src/target -prune -o -type f -exec touch {} +\n"
+
+
 class CheckFailed(Exception):
     pass
 
@@ -433,7 +440,21 @@ rm /tmp/{archive}
             .from_("rust:1.85.1-bookworm")
             .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
             .with_workdir("/src")
-            .with_exec(["sh", "-ec", """
+            # Cargo's registry and target directory persist in cache volumes of
+            # this build alone, mounted where the build has always kept them, so
+            # the paths cargo embeds in the binaries stay the same and a source
+            # change recompiles only the crates it touches.
+            .with_mounted_cache(
+                "/usr/local/cargo/registry",
+                dag.cache_volume("oss-verdict-release-cargo-registry-linux-amd64"),
+                sharing=dagger.CacheSharingMode.LOCKED,
+            )
+            .with_mounted_cache(
+                "/src/target",
+                dag.cache_volume("oss-verdict-release-target-linux-amd64"),
+                sharing=dagger.CacheSharingMode.LOCKED,
+            )
+            .with_exec(["sh", "-ec", TOUCH_SOURCES + """
 cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server
 mkdir -p /out /package
 install -m 755 target/release/oss-verdict /package/oss-verdict
