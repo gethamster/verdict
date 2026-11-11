@@ -1,0 +1,201 @@
+# `oss-verdict run --fail-fast` (or $OSS_VERDICT_FAIL_FAST=1) stops a run as
+# soon as its reject is certain: once a check behind a mandatory obligation
+# has finished with a fail. It is opt-in; without it every check runs and all
+# evidence is recorded.
+# The verdict rules are unchanged: an obligation whose check was stopped has
+# no evidence, so it is `unknown`, and a contradicted mandatory obligation
+# rejects whatever the others' states. That the run stopped early is
+# recorded as a limitation of the verdict, which names the checks that did
+# not run, because the verdict is final for its files, contract and
+# environment and every later show prints that same record.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh,
+# more.sh and the parallel-checks contract's more.sh). The runs whose
+# concurrency is judged hold the scenarios' timing lock (../../lib/run.py).
+# could-not-run-still-stops.sh, rewalk-after-stop.sh and ctrl-c-still-stops.sh
+# turn fail-fast on with the variable rather than the flag; switch.sh pins
+# that the variable works.
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path. Checks now run at once only under a
+# contract that says `parallel = true` (the parallel-opt-in contract), so the
+# scenarios' contracts whose checks ran at once say it. A run now records how
+# many checks it allowed at once (the check-env contract) and a failed
+# check's last lines (the brief-output contract), which same-record expects.
+# The scenarios that showed a stop by how soon the run ended show it by what
+# never ran instead.
+# Out of scope: stopping early for anything but a mandatory check's fail
+# (such as an accept that is already certain), the wording of the
+# stopped-early limitation beyond "stopped early" and the check ids, and what
+# is shown of a stopped check's output without -q.
+# The scenarios use their own scratch folders, so they may run at once.
+project = "oss-verdict"
+thread = "fail-fast"
+version = 2
+parallel = true
+
+[[check]]
+id = "stops-on-mandatory-fail"
+run = "./.oss-verdict/changes/fail-fast/stops-on-mandatory-fail.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/stops-on-mandatory-fail.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "runs-everything-by-default"
+run = "./.oss-verdict/changes/fail-fast/runs-everything-by-default.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/runs-everything-by-default.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "optional-fail-never-stops"
+run = "./.oss-verdict/changes/fail-fast/optional-fail-never-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/optional-fail-never-stops.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "same-record"
+run = "./.oss-verdict/changes/fail-fast/same-record.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/same-record.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/changes/fail-fast/compare-records.py", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "switch"
+run = "./.oss-verdict/changes/fail-fast/switch.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/switch.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "later-checks-never-start"
+run = "./.oss-verdict/changes/fail-fast/later-checks-never-start.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/later-checks-never-start.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "could-not-run-still-stops"
+run = "./.oss-verdict/changes/fail-fast/could-not-run-still-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/could-not-run-still-stops.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "rewalk-after-stop"
+run = "./.oss-verdict/changes/fail-fast/rewalk-after-stop.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/rewalk-after-stop.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "ctrl-c-still-stops"
+run = "./.oss-verdict/changes/fail-fast/ctrl-c-still-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/ctrl-c-still-stops.sh", ".oss-verdict/changes/fail-fast/more.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/interrupt.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/fail-fast/documented.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/fail-fast/documented.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/fail-fast", ".oss-verdict/changes/parallel-checks/more.sh", "docs/cli.md"]
+
+[[obligation]]
+id = "stops-on-mandatory-fail"
+claim = "With --fail-fast, once a check behind a mandatory obligation finishes with a fail, run kills the checks still running (with their process groups), starts no more, records the attempt and the evidence of the checks that finished, and asks for the verdict as usual, which rejects (exit 1). Under a contract that says `parallel = true`, a check that fails after 0.5 s, beside one that would pass after 20 s (first in the contract, writing a marker from a background subshell), makes the run exit 1. The stopped check's obligation is unknown with no evidence; the SQLite store holds one attempt, one verdict and evidence for the failing check only; the marker never appears; and the verdict says the run stopped early and names the stopped check, both in the Markdown the run prints and in the stored record show reads back: a limitation containing `stopped early` (any case) and the check's id. The same holds when the failing check is named first by an optional obligation and then by a mandatory one."
+falsifier = "--fail-fast is refused; a run exits other than 1; the stopped check left evidence or its marker appears; the failing check's evidence, the attempt or the verdict is not recorded; or the run's Markdown or the stored verdict does not say it stopped early and name the stopped check."
+check = "stops-on-mandatory-fail"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "runs-everything-by-default"
+claim = "Without --fail-fast and with $OSS_VERDICT_FAIL_FAST unset, nothing stops early. On the contract of stops-on-mandatory-fail, the run takes at least the 20 s its slow check sleeps, exits 1 (reject), and the slow check's marker appears. The stored verdict weighed a pass for the slow check and a fail for the other; the SQLite store holds one attempt, one verdict and evidence for both checks; and neither the Markdown nor the stored verdict says the run stopped early or ran fail-fast."
+falsifier = "The run takes under 20 s or exits other than 1, the marker is missing, either check's evidence is missing, or the verdict says the run stopped early or ran fail-fast."
+check = "runs-everything-by-default"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "optional-fail-never-stops"
+claim = "With --fail-fast, a failing check behind only optional obligations never stops the run. Under a contract that says `parallel = true`, a check behind an optional obligation fails after 0.2 s, beside a mandatory check that passes after 2 s and another that passes at once. With the default number of jobs, and with --jobs 1 where the failing check runs first, the run accepts (exit 0), every check's evidence is weighed (the slow check's pass included), and the verdict does not say the run stopped early or ran fail-fast."
+falsifier = "--fail-fast is refused, a run does not accept, a check's evidence is missing, or the verdict says the run stopped early or ran fail-fast."
+check = "optional-fail-never-stops"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "same-record-when-nothing-stopped"
+claim = "A --fail-fast run that stops no check records exactly what the same run without --fail-fast records: their in-toto statements are equal once ids, timestamps, durations, the attempt and the runner id are dropped and evidence ids are replaced by the obligation and check they name, and in both the evidence follows the contract's obligation order. Two cases: an accept under a contract that says `parallel = true`, where two checks behind optional obligations fail (one by its exit status, one by missing its expect text, whose printed line is kept as output_tail), with the default number of jobs; and a reject under --jobs 1 where the failing mandatory check is the last to start, so nothing is left to stop. So neither --fail-fast record has a limitation the normal one lacks."
+falsifier = "--fail-fast is refused, a run's decision, states or observations are not the expected ones, or the two records differ in anything but ids, timestamps, durations, the attempt and the runner id."
+check = "same-record"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "switch"
+claim = "Fail-fast is on with --fail-fast or --fail-fast=true and off with --fail-fast=false. The flag takes a value only after `=`, so in `run --fail-fast DIR` DIR is the project to judge, with fail-fast on. Without the flag it follows $OSS_VERDICT_FAIL_FAST: 1 or true is on, 0 or false is off, unset is off. The flag wins over the variable, and when the flag is given the variable is not read, as with --jobs and $OSS_VERDICT_JOBS. Any other value is refused before any check runs, with exit 3 and an error naming the flag or the variable: the variable set to `maybe`, to `2` or to the empty string, and --fail-fast=maybe. On a contract that says `parallel = true`, where a mandatory check fails after 0.3 s beside one that passes after 2 s, on is a reject whose slow check was stopped (its obligation unknown with no evidence, and a stopped-early limitation naming it), and off is a reject that weighed the slow check's pass and does not say it stopped early."
+falsifier = "A listed spelling, alone or with the other one, gives the other mode; the variable overrides the flag; or a refused value runs a check, exits other than 3, or gives an error that names neither the flag nor the variable."
+check = "switch"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "later-checks-never-start"
+claim = "With --jobs 1 --fail-fast, no check after the failing mandatory one starts. Four checks each write a marker as their first act: the first passes, the second fails behind a mandatory obligation, and the third (mandatory) and fourth (optional) would pass. The run exits 1; only the first two markers appear; evidence is recorded for the first two checks only; the third and fourth obligations are unknown with no evidence; and the verdict's stopped-early limitation names the third and fourth checks and not the first. Control: the same contract with --jobs 1 and no --fail-fast writes all four markers."
+falsifier = "--fail-fast is refused, the third or fourth marker appears, the run exits other than 1, a check that did not run has evidence, the stopped-early limitation is missing, misses a check that did not run or names the first check, or the control does not write all four markers."
+check = "later-checks-never-start"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "could-not-run-still-stops"
+claim = "With fail-fast on ($OSS_VERDICT_FAIL_FAST=1), a check that could not run still stops the run, even after a check behind an optional obligation has failed: exit 3, an error naming the check, nothing recorded (show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run), and the other checks killed with their process groups. Three cases: under a contract that says `parallel = true`, a check that exits 127 after 0.6 s, beside one whose background subshell would write a marker after 20 s and a mandatory check that would fail after 1.5 s, exits 3 and the marker never appears; the same with --jobs 1, where the check after the one that could not run never starts; and, again under `parallel = true`, a check with timeout_secs = 1 that would sleep 30 s, beside a mandatory check that would fail after 2.5 s, exits 3 with an error saying the check timed out."
+falsifier = "A run exits other than 3 (a reject included), does not name the check or the timeout, records anything, or a marker appears."
+check = "could-not-run-still-stops"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "rewalk-after-stop"
+claim = "A run that stops early still reads the files again after its checks and refuses changed ones. With $OSS_VERDICT_FAIL_FAST=1, under a contract that says `parallel = true`, a check that appends to a committed file at once and would pass after 3 s, beside a mandatory check that fails after 0.5 s, makes the run exit 3 with an error naming the file, and nothing is recorded: show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run."
+falsifier = "The run exits other than 3 (a reject included), the error does not name the file, or anything is recorded."
+check = "rewalk-after-stop"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "ctrl-c-still-stops"
+claim = "With $OSS_VERDICT_FAIL_FAST=1, Ctrl-C still stops every running check. Three checks that never fail each run a heartbeat loop, one of them in a background subshell, under a contract that says `parallel = true`. Once they beat, SIGINT is sent to the oss-verdict process alone, as Ctrl-C in a terminal reaches it. Every heartbeat stays still from 2 s after SIGINT on, the run exits 3, and nothing is recorded: show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run."
+falsifier = "A heartbeat still grows 2 s after SIGINT, the run exits other than 3, or anything is recorded."
+check = "ctrl-c-still-stops"
+kind = "lifecycle"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "The option is documented where --jobs is: oss-verdict run --help and docs/cli.md each mention both --fail-fast and OSS_VERDICT_FAIL_FAST."
+falsifier = "Either does not mention one of them."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"
+mandatory = false
+limitations = "Checks only that the names appear; what the text says is for review."

@@ -1,0 +1,159 @@
+# `oss-verdict run` can run a contract's checks at the same time instead of
+# one after another: how many at once is limited by --jobs and
+# $OSS_VERDICT_JOBS, the record is the same either way, a check that could
+# not run, a timeout or Ctrl-C stops them all, their output can be told
+# apart, and the files are still compared after them.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh
+# and more.sh). The runs whose concurrency or time is judged hold the
+# scenarios' timing lock (../../lib/run.py), so they never overlap.
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path. Checks now run at once only under a
+# contract that says `parallel = true` (the parallel-opt-in contract), so the
+# scenarios' contracts say it, and version 1's concurrent-by-default is left
+# to that contract. A run now records how many checks it allowed at once
+# (the check-env contract) and a failed check's last lines (the brief-output
+# contract), so same-record compares the records without the former and
+# expects the latter. The scenarios that showed a stop by how soon the run
+# ended show it by what never ran instead. Out of scope: stopping early once
+# a reject is certain.
+# The scenarios use their own scratch folders, so they may run at once.
+project = "oss-verdict"
+thread = "parallel-checks"
+version = 2
+parallel = true
+
+[[check]]
+id = "jobs-limit"
+run = "./.oss-verdict/changes/parallel-checks/jobs-limit.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/jobs-limit.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/stamp.sh", ".oss-verdict/lib/peak.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "same-record"
+run = "./.oss-verdict/changes/parallel-checks/same-record.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/same-record.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/changes/parallel-checks/compare-records.py", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "could-not-run-stops"
+run = "./.oss-verdict/changes/parallel-checks/could-not-run-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/could-not-run-stops.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "timeout-together"
+run = "./.oss-verdict/changes/parallel-checks/timeout-together.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/timeout-together.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "output-attributed"
+run = "./.oss-verdict/changes/parallel-checks/output-attributed.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/output-attributed.sh", ".oss-verdict/changes/parallel-checks/talk.sh", ".oss-verdict/changes/parallel-checks/attribution.py", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "rewalk-together"
+run = "./.oss-verdict/changes/parallel-checks/rewalk-together.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/rewalk-together.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "self-judge-speed"
+run = "./.oss-verdict/changes/parallel-checks/self-judge-speed.sh"
+expect = "PASS"
+timeout_secs = 18000
+files = [".oss-verdict/changes/parallel-checks/self-judge-speed.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".dagger", "dagger.json", "scripts", "contract", ".oss-verdict/contract.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[check]]
+id = "interrupt-stops-all"
+run = "./.oss-verdict/changes/parallel-checks/interrupt-stops-all.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-checks/interrupt-stops-all.sh", ".oss-verdict/changes/parallel-checks/more.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/interrupt.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-checks"]
+
+[[obligation]]
+id = "jobs-limit"
+claim = "Under a contract that says `parallel = true`, run --jobs N, else $OSS_VERDICT_JOBS=N, runs at most N checks at once, so with 1 no two checks ever overlap; the flag wins over the variable. Four 1 s checks that log their start and end outside the judged files show: never two at once with --jobs 1, with OSS_VERDICT_JOBS=1, and with OSS_VERDICT_JOBS=4 plus --jobs 1; with --jobs 2, never more than two at once and at some point two; and, with neither set, at least two at once. Every run accepts."
+falsifier = "The flag or the variable is refused or ignored, a limited run has more checks running at once than its limit, --jobs 2 never runs two at once, the default run never overlaps, or a run does not accept."
+check = "jobs-limit"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "same-record-either-way"
+claim = "Under a contract that says `parallel = true`, a default run and a --jobs 1 run on the same files record the same decision, obligation states and evidence: their in-toto statements are equal once ids, timestamps, durations, the attempt and how many checks ran at once (each observation's `jobs`, above 1 in the default run and 1 in the other, and the default run's one limitation saying so) are dropped and evidence ids are replaced by the obligation and check they name. In both, evidence ids follow the contract's obligation order even though the first obligation's check finishes last, and each obligation's evidence is its own. The contract has two mandatory obligations on one 1.5 s check, a mandatory 0.5 s check, and optional obligations whose checks fail at once (exit 3, and exit 0 without the expected text, whose printed line is kept as output_tail), so both runs accept."
+falsifier = "The statements differ after that, the evidence follows the order the checks finished in, an observation, state or decision is not the expected one, `jobs` or its limitation is not as described, --jobs is refused, or either run does not accept."
+check = "same-record"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "could-not-run-stops-all"
+claim = "When a check could not run, the run kills the checks still running and starts no more. Under a contract that says `parallel = true`, a check that exits 127 after 0.5 s, beside one listed before it that writes a marker from a background subshell after 20 s, makes the run exit 3 with an error naming the check that could not run. Nothing is recorded: show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run. The marker never appears, because the other check's whole process group was killed, not only its sh. With --jobs 1 and the failing check listed first, the same holds, and the other check never runs to its end."
+falsifier = "Either run exits other than 3, does not name the check that could not run, or records anything, or a marker appears."
+check = "could-not-run-stops"
+kind = "lifecycle"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default is below 2 checks at once."
+
+[[obligation]]
+id = "timeouts-apply-together"
+claim = "A check's timeout_secs still applies when checks run together. Under a contract that says `parallel = true`, a check with timeout_secs = 2 that would sleep 30 s, beside a check that passes at once, makes the run exit 3 with an error naming the check and saying it timed out, and a loop that check started in the background stops with it."
+falsifier = "The run exits other than 3, the error names neither the check nor the timeout, or the background loop keeps running."
+check = "timeout-together"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "output-attributed"
+claim = "Under a contract that says `parallel = true`, without -q, in a default run and with --jobs 1, every line a check prints, on its stdout or its stderr, is shown on the run's stderr whole, on a line of its own that carries the check's id. This holds while another check prints at the same time and lines arrive in pieces. A check's lines from one stream keep their order, and a last line without a newline is shown too. The format of the tag is the implementer's. stdout carries no check output, -q shows none, and expect still matches what the check printed."
+falsifier = "A check's line is missing, split, untagged, or shares a shown line with another check's output or another of its own lines, or lines from one stream are reordered; or check output reaches stdout or shows with -q; or --jobs is refused, or a run does not accept."
+check = "output-attributed"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "rewalk-catches-changes"
+claim = "Under a contract that says `parallel = true`, a check that changes a judged file 1 s in, while the checks beside it run, still stops the run: exit 3, with an error naming the file, and nothing recorded (show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run)."
+falsifier = "The run exits other than 3, its error does not name the file, or anything is recorded."
+check = "rewalk-together"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "self-judge-fast"
+claim = "With a warm Dagger cache, a default run of the repository's own CLI re-judges a fresh clone of the repository against its .oss-verdict/contract.toml, which says `parallel = true`, with --store memory, in at most half the time a --jobs 1 run takes on the same machine and cache. After one untimed run warms the cache, two default runs and two --jobs 1 runs are timed, alternating, and the faster of each is compared; both times are printed, and every run accepts."
+falsifier = "The faster default run takes more than half as long as the faster --jobs 1 run, --jobs is refused, or a run does not accept."
+check = "self-judge-speed"
+kind = "efficiency"
+origin = "maintainer_request"
+mandatory = false
+limitations = "Depends on the machine and on the Dagger cache. The bar is relative to --jobs 1 on the same machine, but how far below it a default run gets depends on how much the Dagger engine can do at once, which is bounded by the CPUs Docker's VM has, and it measures a cache the untimed run has just warmed. The clone holds the commit that is checked out, without changes that are not committed. It needs the Dagger CLI on PATH and a running Docker. Without Dagger or Docker the check exits 127 (could not run), which stops the whole run, so judge this contract where both are available. It runs the repository's own checks, including scripts/engine-cache-budget.sh, which reads the Dagger engine container's disk use with docker exec."
+
+[[obligation]]
+id = "ctrl-c-stops-all"
+claim = "Ctrl-C stops every running check. Three checks each run a heartbeat loop, one of them in a background subshell, under a contract that says `parallel = true`, so all three run at once where the default allows three. Once they beat, SIGINT is sent to the oss-verdict process alone, as Ctrl-C in a terminal reaches it. Every heartbeat, including any check's that had not started, stays still from 2 s after SIGINT on. The run exits 3, and nothing is recorded: show finds no verdict, and the SQLite store holds no attempt, evidence, verdict or check run."
+falsifier = "A heartbeat still grows 2 s after SIGINT, the run exits other than 3, or anything is recorded."
+check = "interrupt-stops-all"
+kind = "lifecycle"
+origin = "maintainer_request"
