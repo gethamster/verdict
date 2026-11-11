@@ -25,7 +25,7 @@ The contracts for past changes live in `.oss-verdict/changes/`, one folder per c
 
 Before opening a pull request, run `dagger call check`. It runs all of the above, the ClickHouse round trip and a Windows lint in containers, with nothing to install but Dagger and Docker ([how](docs/ci-and-gates.md#this-repositorys-own-checks)).
 
-Releases are the maintainer's: don't tag or publish anything. `dagger call build --platform linux/amd64` (or `windows/amd64`) builds a release archive.
+Releases are the maintainer's: don't tag or publish anything. `dagger call build --platform linux/amd64` (or `linux/arm64`, `windows/amd64`) builds a release; `release.json` is the recipe the release service reads ([how](docs/releasing.md)).
 
 ## Boundaries
 - **Do not edit `contract/`.** It is the oracle the implementation is checked against, frozen before the work and verified by hash in CI. If a contract test looks wrong, stop and raise it. Changes need maintainer approval, and the maintainer regenerates the manifest.
@@ -41,5 +41,5 @@ Releases are the maintainer's: don't tag or publish anything. `dagger call build
 - SQLite or Postgres for the service's own records; ClickHouse for raw OTel only.
 
 ## Agent skills
-See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`.
+See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`, `release`.
 These are for working on this repository. `skills/oss-verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.

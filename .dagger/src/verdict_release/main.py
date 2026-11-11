@@ -6,6 +6,7 @@ answer on a laptop and in any CI. Each check is also a function of its own
 """
 
 import asyncio
+import json
 import re
 import tomllib
 from typing import Annotated
@@ -44,6 +45,34 @@ Source = Annotated[
 
 USER = "verdict"
 WINDOWS_TARGET = "x86_64-pc-windows-gnu"
+ARM_TARGET = "aarch64-unknown-linux-gnu"
+
+# Every build and check starts from these images, named by digest so the same
+# source always meets the same toolchain. RUST is the toolchain
+# rust-toolchain.toml pins; to move it, change both. SMOKE is where a built
+# binary is run once before the build returns it.
+RUST_CHANNEL = "1.85.1"
+RUST = f"rust:{RUST_CHANNEL}-bookworm@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4"
+SMOKE = "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
+
+# Settings the recipe owns. A build variable may not replace them.
+RESERVED = {
+    "PATH",
+    "HOME",
+    "CC",
+    "RUSTFLAGS",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
+    "CARGO_BUILD_TARGET",
+    "CARGO_INCREMENTAL",
+    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
+    "CC_aarch64_unknown_linux_gnu",
+    "CXX_aarch64_unknown_linux_gnu",
+    "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS",
+}
 MINGW = "gcc-mingw-w64-x86-64"
 
 # Cargo's home, its target directory and the copy of the checkout it builds
@@ -114,6 +143,18 @@ sync(sys.argv[1], sys.argv[2])
 """
 
 
+def _with_variables(ctr: dagger.Container, variables: str) -> dagger.Container:
+    """Set the release service's build variables, a JSON object of strings, in the container."""
+    values = json.loads(variables)
+    if not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+        raise ValueError("Build variables must be a JSON object of strings")
+    for name, value in values.items():
+        if name in RESERVED:
+            raise ValueError(f"Build variable {name} conflicts with the recipe's execution settings")
+        ctr = ctr.with_env_variable(name, value)
+    return ctr
+
+
 def _synced(command: list[str]) -> list[str]:
     """Run `command` in the cache volume's copy of the checkout, after bringing it up to date.
 
@@ -180,7 +221,11 @@ class VerdictRelease:
         With `windows`, also mingw-w64 and the Windows target.
         """
         pin = tomllib.loads(await source.file("rust-toolchain.toml").contents())["toolchain"]
-        ctr = dag.container().from_(f"rust:{pin['channel']}-bookworm")
+        if pin["channel"] != RUST_CHANNEL:
+            raise ValueError(
+                f"rust-toolchain.toml pins {pin['channel']} but .dagger/ pins the image of {RUST_CHANNEL}: change both"
+            )
+        ctr = dag.container().from_(RUST)
         if components := pin.get("components"):
             ctr = ctr.with_exec(["rustup", "component", "add", *components])
         if windows:
@@ -190,7 +235,9 @@ class VerdictRelease:
             )
         return pin["channel"], ctr.with_exec(["useradd", "--create-home", "--uid", "1000", USER])
 
-    async def _rust(self, source: dagger.Directory, cargo: bool = False, windows: bool = False) -> dagger.Container:
+    async def _rust(
+        self, source: dagger.Directory, cargo: bool = False, windows: bool = False, variables: str = "{}"
+    ) -> dagger.Container:
         """A container with the pinned toolchain and the checkout at /src.
 
         Everything runs as an ordinary user, as it would in CI: some tests
@@ -205,6 +252,7 @@ class VerdictRelease:
         Windows check installs mingw-w64.
         """
         channel, ctr = await self._toolchain(source, windows)
+        ctr = _with_variables(ctr, variables)
         if not cargo:
             return ctr.with_directory("/src", source, owner=USER).with_workdir("/src").with_user(USER)
         arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(str(await dag.default_platform()).split("/")[1])
@@ -252,9 +300,14 @@ rm /tmp/{archive}
         return "clippy: ok, no warnings in any target"
 
     @function
-    async def test(self, source: Source) -> str:
-        """Run the workspace tests. Postgres and ClickHouse tests are left to their own checks."""
-        ctr = await self._rust(source, cargo=True)
+    async def test(self, source: Source, platform: str = "", variables: str = "{}") -> str:
+        """Run the workspace tests. Postgres and ClickHouse tests are left to their own checks.
+
+        The release service calls this as the recipe's `test` check, with the
+        release platform and its build variables. The tests run on the
+        engine's own platform whatever `platform` says.
+        """
+        ctr = await self._rust(source, cargo=True, variables=variables)
         # cargo-nextest runs every test cargo test runs except the doc tests,
         # which cargo test --doc then runs; nextest counts ignored tests as skipped.
         ran = ctr.with_exec(_synced(["cargo", "nextest", "run", *NEXTEST_ARGS]))
@@ -423,21 +476,39 @@ rm /tmp/{archive}
         return f"all {len(checks)} checks passed\n{summary}"
 
     @function
-    def build(
-        self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]
+    async def build(
+        self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}"
     ) -> dagger.Directory:
-        """Build the release archive for linux/amd64 or windows/amd64.
+        """Build a release for linux/amd64, linux/arm64 or windows/amd64.
 
-        It holds `oss-verdict`, `oss-verdict-server` and LICENSE.
+        A Linux build returns `oss-verdict`, `oss-verdict-server`, `LICENSE`
+        and `verdict-linux-<arch>.tar.gz`, which holds `bin/oss-verdict`,
+        `bin/oss-verdict-server` and `LICENSE`. Both binaries are run once on
+        the release platform before the build returns. `variables` is a JSON
+        object of environment variables for the build.
         """
         if platform == "windows/amd64":
-            return self._build_windows(source)
-        if platform != "linux/amd64":
+            return self._build_windows(source, variables)
+        if platform not in {"linux/amd64", "linux/arm64"}:
             raise ValueError(f"Unsupported release platform: {platform}")
+        arm = platform == "linux/arm64"
+        name = platform.replace("/", "-")
 
-        return (
-            dag.container(platform=dagger.Platform(platform))
-            .from_("rust:1.85.1-bookworm")
+        # Both Linux releases are compiled in a linux/amd64 container, whatever
+        # the host; arm64 is cross-compiled there.
+        ctr = dag.container(platform=dagger.Platform("linux/amd64")).from_(RUST)
+        if arm:
+            install = (
+                "apt-get update -qq && apt-get install -y -qq --no-install-recommends"
+                " gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross"
+            )
+            ctr = ctr.with_exec(["sh", "-ec", install + " && rm -rf /var/lib/apt/lists/*"]).with_exec(
+                ["rustup", "target", "add", ARM_TARGET]
+            )
+        ctr = (
+            # The image's toolchain, not whatever rust-toolchain.toml would
+            # have rustup download.
+            ctr.with_env_variable("RUSTUP_TOOLCHAIN", RUST_CHANNEL)
             .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
             .with_workdir("/src")
             # Cargo's registry and target directory persist in cache volumes of
@@ -451,48 +522,73 @@ rm /tmp/{archive}
             )
             .with_mounted_cache(
                 "/src/target",
-                dag.cache_volume("oss-verdict-release-target-linux-amd64"),
+                dag.cache_volume(f"oss-verdict-release-target-{name}"),
                 sharing=dagger.CacheSharingMode.LOCKED,
             )
-            .with_exec(["sh", "-ec", TOUCH_SOURCES + """
-cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server
-mkdir -p /out /package
-install -m 755 target/release/oss-verdict /package/oss-verdict
-install -m 755 target/release/oss-verdict-server /package/oss-verdict-server
-install -m 644 LICENSE /package/LICENSE
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /package -cf /tmp/verdict.tar oss-verdict oss-verdict-server LICENSE
-gzip -n -c /tmp/verdict.tar > /out/verdict-linux-amd64.tar.gz
-"""])
-            .directory("/out")
         )
+        if arm:
+            ctr = (
+                ctr.with_env_variable("CARGO_BUILD_TARGET", ARM_TARGET)
+                .with_env_variable("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
+                .with_env_variable("CC_aarch64_unknown_linux_gnu", "aarch64-linux-gnu-gcc")
+                .with_env_variable("CXX_aarch64_unknown_linux_gnu", "aarch64-linux-gnu-g++")
+            )
+        built = "target/" + (ARM_TARGET + "/" if arm else "") + "release"
+        compiled = _with_variables(ctr, variables).with_exec(["sh", "-ec", TOUCH_SOURCES + f"""
+cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server
+mkdir -p /output /payload/bin
+install -m 755 {built}/oss-verdict /output/oss-verdict
+install -m 755 {built}/oss-verdict-server /output/oss-verdict-server
+install -m 644 LICENSE /output/LICENSE
+install -m 755 /output/oss-verdict /output/oss-verdict-server /payload/bin/
+install -m 644 LICENSE /payload/LICENSE
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /payload -cf /tmp/verdict.tar bin LICENSE
+gzip -n -c /tmp/verdict.tar > /output/verdict-{name}.tar.gz
+"""])
+        # Run what was built where it will run. The server, started with no
+        # settings, says which one it needs and stops.
+        await (
+            dag.container(platform=dagger.Platform(platform))
+            .from_(SMOKE)
+            .with_file("/usr/local/bin/oss-verdict", compiled.file("/output/oss-verdict"))
+            .with_file("/usr/local/bin/oss-verdict-server", compiled.file("/output/oss-verdict-server"))
+            .with_exec(["oss-verdict", "--version"])
+            .with_exec(["sh", "-ec", "oss-verdict-server 2>&1 | grep -q OSS_VERDICT_CREDENTIALS"])
+            .sync()
+        )
+        return compiled.directory("/output")
 
-    def _build_windows(self, source: dagger.Directory) -> dagger.Directory:
-        """verdict-windows-amd64.zip: oss-verdict.exe, oss-verdict-server.exe and LICENSE, cross-built with mingw-w64.
+    def _build_windows(self, source: dagger.Directory, variables: str = "{}") -> dagger.Directory:
+        """verdict-windows-amd64.zip: bin/oss-verdict.exe, bin/oss-verdict-server.exe and LICENSE, cross-built with mingw-w64.
 
         Built in a linux/amd64 container like the Linux release, whatever the host,
         and without a timestamp, so the same files give the same archive. The
         build directory and the crates it downloaded are removed in the same
         step, so Dagger's cache keeps only the archive.
         """
-        return (
+        ctr = (
             dag.container(platform=dagger.Platform("linux/amd64"))
-            .from_("rust:1.85.1-bookworm")
+            .from_(RUST)
             .with_exec([
                 "sh", "-ec",
                 f"apt-get update -qq && apt-get install -y -qq --no-install-recommends {MINGW}"
                 " && rm -rf /var/lib/apt/lists/*",
             ])
             .with_exec(["rustup", "target", "add", WINDOWS_TARGET])
+            .with_env_variable("RUSTUP_TOOLCHAIN", RUST_CHANNEL)
             .with_directory("/src", source, exclude=[".git", "target", "node_modules"])
             .with_workdir("/src")
             # Without this the linker stamps the build time into the .exe.
             .with_env_variable(
                 "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS", "-C link-arg=-Wl,--no-insert-timestamp"
             )
+        )
+        return (
+            _with_variables(ctr, variables)
             .with_exec(["sh", "-ec", f"""
 cargo build --locked --release -p oss-verdict-cli -p oss-verdict-server --target {WINDOWS_TARGET}
-python3 scripts/package-release.py --target {WINDOWS_TARGET} --bin oss-verdict --bin oss-verdict-server --output /out/verdict-windows-amd64.zip
+python3 scripts/package-release.py --target {WINDOWS_TARGET} --bin oss-verdict --bin oss-verdict-server --output /output/verdict-windows-amd64.zip
 rm -rf target /usr/local/cargo/registry
 """])
-            .directory("/out")
+            .directory("/output")
         )
