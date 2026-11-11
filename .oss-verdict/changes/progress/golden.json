@@ -1,0 +1,65 @@
+{
+  "accepted_scope": {
+    "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+    "coverage": "all mandatory obligations supported",
+    "environment_id": "progress-golden"
+  },
+  "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+  "contract_id": 1,
+  "contract_version": 1,
+  "decision": "accept",
+  "environment_id": "progress-golden",
+  "evaluator_version": "oss-verdict-evaluator-1",
+  "id": 1,
+  "issued_at": "<time>",
+  "limitations": [],
+  "obligations": [
+    {
+      "evidence_ids": [
+        1
+      ],
+      "obligation_id": "o1-slow",
+      "reason": "1 fresh view(s) weighed",
+      "state": "supported"
+    },
+    {
+      "evidence_ids": [
+        2
+      ],
+      "obligation_id": "o2-fast-fail",
+      "reason": "1 fresh view(s) weighed",
+      "state": "contradicted"
+    },
+    {
+      "evidence_ids": [
+        3
+      ],
+      "obligation_id": "o3-mid",
+      "reason": "1 fresh view(s) weighed",
+      "state": "supported"
+    },
+    {
+      "evidence_ids": [
+        4
+      ],
+      "obligation_id": "o4-slow-again",
+      "reason": "1 fresh view(s) weighed",
+      "state": "supported"
+    },
+    {
+      "evidence_ids": [
+        5
+      ],
+      "obligation_id": "o5-no-expect",
+      "reason": "1 fresh view(s) weighed",
+      "state": "contradicted"
+    }
+  ],
+  "principal_issuer": "local",
+  "principal_subject": "oss-verdict-cli",
+  "redo_reason": null,
+  "revises": null,
+  "revision": 1,
+  "runner_id": "oss-verdict-cli att-<attempt>",
+  "tenant_id": "local"
+}
