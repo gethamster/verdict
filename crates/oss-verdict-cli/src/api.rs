@@ -30,6 +30,14 @@ pub const TOKEN_VAR: &str = "OSS_VERDICT_TOKEN";
 /// How long a write waits for an identical request in flight elsewhere.
 const IN_FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a write whose reply was lost waits before each time it is sent
+/// again; after the last, it gives up.
+const SEND_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
 enum Transport {
     /// The service's router over a store opened in this process.
     Memory {
@@ -188,6 +196,13 @@ impl Api {
 
     /// POST with an Idempotency-Key derived from the path and body, so sending
     /// the same request again is a replay rather than a second write.
+    ///
+    /// When a running service's reply is lost (the connection failed after
+    /// the request was sent, or the reply could not be read), the service may
+    /// have stored the write. The same request is then sent again, a few
+    /// times, a short wait apart: the service answers a replay if it stored
+    /// the first, and stores this one if it did not, so nothing is stored
+    /// twice. A service that stays out of reach is an error.
     pub async fn post(
         &self,
         path: &str,
@@ -201,9 +216,29 @@ impl Api {
         // An identical request in flight elsewhere (another process sending
         // the same write) finishes in moments: wait for it, then read its
         // outcome as a replay.
-        let started = std::time::Instant::now();
+        let mut started = std::time::Instant::now();
+        // The first reply that was lost, and how often the request was sent
+        // again since.
+        let mut lost: Option<String> = None;
+        let mut again = 0;
         loop {
-            let reply = self.send(Method::POST, path, Some(body.clone())).await?;
+            let reply = match self.send(Method::POST, path, Some(body.clone())).await {
+                Ok(reply) => reply,
+                Err(e) if self.may_have_arrived(&e, lost.is_some()) => {
+                    let Some(wait) = SEND_AGAIN_AFTER.get(again) else {
+                        return Err(Error::Unavailable(format!(
+                            "{what}: the reply was lost ({}) and the service did not answer                              the same request sent again {again} times, so whether it was                              stored is not known; run the command again to find out",
+                            lost.unwrap_or_else(|| reason(&e))
+                        )));
+                    };
+                    lost.get_or_insert_with(|| reason(&e));
+                    tokio::time::sleep(*wait).await;
+                    again += 1;
+                    started = std::time::Instant::now();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             match (reply.status, reply.code().as_deref()) {
                 (200..=299, _) => return reply.json(what).map(Written::Done),
                 (409, Some("conflict")) => return Ok(Written::Conflict(reply.message())),
@@ -219,6 +254,19 @@ impl Api {
                 _ => return Err(self.fail(&reply, what)),
             }
         }
+    }
+
+    /// Whether the service may have received a write that failed with `e`:
+    /// it was sent to a running service and no reply came back whole. A
+    /// service that could not be reached at all received nothing, unless an
+    /// earlier try already lost its reply (`lost`).
+    fn may_have_arrived(&self, e: &Error, lost: bool) -> bool {
+        matches!(self.0, Transport::Remote { .. })
+            && match e {
+                Error::Unavailable(_) => true,
+                Error::NoService(_) => lost,
+                _ => false,
+            }
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<String>) -> Result<Reply> {
@@ -462,6 +510,14 @@ pub fn segment(s: &str) -> String {
         .remove(b'~')
         .remove(b':');
     utf8_percent_encode(s, SEGMENT).to_string()
+}
+
+/// Why a request got no reply, without the error's own lead-in.
+fn reason(e: &Error) -> String {
+    match e {
+        Error::Unavailable(why) => why.clone(),
+        e => e.to_string(),
+    }
 }
 
 /// The innermost cause of an HTTP error, without the library's wrapping.

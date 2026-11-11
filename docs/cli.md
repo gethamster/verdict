@@ -241,7 +241,7 @@ A verdict is for one contract, one set of files and one environment. Once files 
 
 The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`).
 
-A run records in one request: its attempt, one piece of evidence per obligation and its verdict are stored together, or none of them is, and the verdict weighs only that run's evidence, never evidence stored earlier for the same files by a run that stopped part way or by an API caller. If two runs of the same files race in one environment, the first to finish records and the other records nothing, exits 2 and says another run issued the verdict first; run it again to read that verdict.
+A run records in one request: its attempt, one piece of evidence per obligation and its verdict are stored together, or none of them is, and the verdict weighs only that run's evidence, never evidence stored earlier for the same files by a run that stopped part way or by an API caller. If two runs of the same files race in one environment, the first to finish records and the other records nothing, exits 2 and says another run issued the verdict first; run it again to read that verdict. If the reply to that request is lost on the way back, the run sends the same request again, a few times at most, which stores nothing twice and runs no check again, and then reports its own verdict as usual. Only when the service stays out of reach does the run exit 4; run it again then, and it shows the verdict if it was stored.
 
 ### Redoing a verdict
 
