@@ -1,0 +1,137 @@
+# The CLI keeps file hashes between runs so that a big repository is not
+# read again on every run, and starts git less often. What it keeps must
+# never stand in for bytes it should have read: the digest of any files is
+# what it was before, a check that changes the judged files is still caught,
+# and what is kept lives under $HOME, is not trusted when damaged, and is
+# not used with --server or --no-cache.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 2 is version 1 moved into the repository. Where version 1 compared
+# with the CLI of b9f2d9c (the commit before the change), the scenarios now
+# hold what that CLI gave for their fixed projects: the digests in
+# same-digest and cache-place, and the exit codes in checks-change-files.
+# `faster` still times that commit's release build, which it builds from the
+# repository's history; its limits are wall-clock ratios, so it no longer
+# blocks a verdict.
+# The scenarios use their own scratch folders and hold a timing lock for
+# what they time, so they may run at once.
+project = "oss-verdict"
+thread = "digest-speed"
+version = 2
+parallel = true
+
+[[check]]
+id = "same-digest"
+run = "./.oss-verdict/changes/digest-speed/same-digest.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/digest-speed/same-digest.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/digest-speed/gen.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/digest-speed"]
+
+[[check]]
+id = "checks-change-files"
+run = "./.oss-verdict/changes/digest-speed/checks-change-files.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/digest-speed/checks-change-files.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/digest-speed/gen.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/digest-speed"]
+
+[[check]]
+id = "cache-place"
+run = "./.oss-verdict/changes/digest-speed/cache-place.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/digest-speed/cache-place.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/digest-speed/gen.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/digest-speed"]
+
+[[check]]
+id = "git-starts"
+run = "./.oss-verdict/changes/digest-speed/git-starts.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/digest-speed/git-starts.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/digest-speed/gen.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/digest-speed"]
+
+[[check]]
+id = "faster"
+run = "./.oss-verdict/changes/digest-speed/faster.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/digest-speed/faster.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/digest-speed/gen.py", ".oss-verdict/changes/digest-speed/timeit.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/digest-speed"]
+
+[[check]]
+id = "standing-v3"
+run = "./.oss-verdict/changes/digest-speed/standing-v3.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/digest-speed/standing-v3.sh", ".oss-verdict/changes/digest-speed/standing-v2.toml"]
+inputs = [".oss-verdict/contract.toml", ".oss-verdict/changes/digest-speed/standing-v3.sh", ".oss-verdict/changes/digest-speed/standing-v2.toml"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/digest-speed/documented.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/digest-speed/documented.sh"]
+inputs = ["docs/cli.md", ".oss-verdict/changes/digest-speed/documented.sh"]
+
+[[obligation]]
+id = "same-digest"
+claim = "Whatever the CLI keeps between runs, the digest is what it was before it kept anything. A committed project (300 files, an executable, a symlink, an ignored build folder) goes through twelve steps; after each, the CLI's digest (run -q --store memory --format json) taken twice in a row and once with --no-cache equals the digest the CLI at b9f2d9c, which kept nothing, gave the same files (a constant in the scenario for each step): (0) as committed; (1) a file rewritten with other bytes of the same size and its mtime set back to the nanosecond; (2) chmod +x; (3) a file replaced by a symlink; (4) a file deleted; (5) an untracked file added; (6) a file renamed; (7) within the same second after a run, a file rewritten with the same size and its mtime set back; (8) an ignored file changed; (9) a file rewritten with the same bytes; (10) a file whose size changes while its mtime is set back; (11) as (1) on another file, with what earlier runs left under HOME moved away. The digest changes at each step but (8) and (9)."
+falsifier = "Any digest of the CLI differs from the one expected: what it kept stood in for bytes it should have read."
+check = "same-digest"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "checks-change-files"
+claim = "A check that changes the judged files is caught as before, however little it changes. After a run that changed nothing, a check that (1) rewrites a tracked file with other bytes of the same size and sets its mtime back, (2) does so changing the size, or (3) only touches a file: the CLI exits 3, 3 and 0, as the CLI at b9f2d9c did, and in (1) and (2) its stderr names the changed file."
+falsifier = "The CLI's exit code differs from those in a case, or it does not name the changed file."
+check = "checks-change-files"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cache-place"
+claim = "What the CLI keeps between runs lives under $HOME, never in the judged files, never decides a digest when damaged, and is never used with --server or --no-cache. On a committed 200-file project with a SQLite store outside HOME: after two runs and a show, git status --porcelain --ignored and the project's file list are unchanged and at least one file was kept under HOME; with every kept file overwritten with random bytes, the next two digests equal the one the CLI at b9f2d9c gave the same files (a constant in the scenario), and so does the next with each emptied; with them removed, a --no-cache run leaves no file under HOME and gives that digest; and a run against the judged server (its HOME elsewhere) accepts, records that digest and leaves no file under HOME."
+falsifier = "The project changes, nothing is kept under HOME, a damaged record changes a digest, or --no-cache or --server leaves a file under HOME."
+check = "cache-place"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "git-starts"
+claim = "On a committed project with an ignored folder and an untracked file, whose one check is `true`, show starts git at most 3 times and run -q --store memory at most 3 times, counted by a logging git first on PATH (the CLI at b9f2d9c started it 6 times for each). show exits 2 (no verdict) and run accepts."
+falsifier = "Either starts git more than 3 times, or no longer works."
+check = "git-starts"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "faster"
+claim = "On 30,000 committed files of 8 KiB, medians of 5 alternating runs against main, the release build of b9f2d9c (the commit before the change), under the timing lock: show after a run left what the CLI keeps takes at most 0.5 of main's show; show --no-cache at most 1.25 of it (main timed against itself gave 0.88); run -q --store memory --no-cache at most 0.8 of main's run; and run -q --store memory with what earlier runs kept at most 0.5 of main's run. Every run accepts and every show exits 2."
+falsifier = "A ratio is above its limit, or a run or show ends otherwise."
+check = "faster"
+kind = "outcome"
+origin = "maintainer_request"
+mandatory = false
+limitations = "Wall-clock times on a shared machine; the limits leave room for noise, but a loaded machine can miss them with no fault in the files, so it does not block a verdict. Builds that commit once from the repository's own history, into a cache outside the repository; exits 127 where the commit is not in the clone's history or does not build."
+
+[[obligation]]
+id = "standing-v3"
+claim = "The repository's own .oss-verdict/contract.toml has version 3 and parallel = true, and is otherwise its version 2 (standing-v2.toml beside the scenario, the file as it was at b9f2d9c) field for field (same project, thread, checks and obligations)."
+falsifier = "It is not version 3, lacks parallel = true, or anything else differs from version 2."
+check = "standing-v3"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md describes what the CLI keeps between runs and --no-cache (a paragraph holding --no-cache and cache), and how a --server run treats it (a paragraph holding --server and cache)."
+falsifier = "Either paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

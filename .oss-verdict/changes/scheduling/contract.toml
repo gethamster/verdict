@@ -1,0 +1,90 @@
+# Under `parallel = true` the longest check should never wait behind shorter
+# ones, and running out of memory only because checks ran together should
+# not cost the run:
+#  1. Checks start longest first, by how long each took when last recorded
+#     for the contract; without `parallel = true`, in the contract's order.
+#  2. On Linux, when the kernel killed a process for lack of memory while
+#     more than one check was allowed at once, the run runs every check
+#     again, once, one at a time, and records that attempt.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds. longest-first runs on
+# this machine (see ../../lib/lib.sh); retry-oom and no-false-positive run in
+# size-limited Linux containers (see linux.sh and box.sh).
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path, and longest-first shows that the longest
+# check no longer waits from the order the checks start in, not from how
+# long the run took.
+# The scenarios use their own scratch folders; the container scenarios hold
+# the docker lock and the timed runs the timing lock, so they may run at once.
+project = "oss-verdict"
+thread = "scheduling"
+version = 2
+parallel = true
+
+[[check]]
+id = "longest-first"
+run = "./.oss-verdict/changes/scheduling/longest-first.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/scheduling/longest-first.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/stamp.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/scheduling"]
+
+[[check]]
+id = "retry-oom"
+run = "./.oss-verdict/changes/scheduling/retry-oom.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/scheduling/retry-oom.sh", ".oss-verdict/changes/scheduling/linux.sh", ".oss-verdict/changes/scheduling/box.sh", ".oss-verdict/changes/scheduling/expect.py", ".oss-verdict/changes/scheduling/rec.py", ".oss-verdict/changes/scheduling/await.sh", ".oss-verdict/changes/scheduling/alloc.c", ".oss-verdict/changes/scheduling/probe.rs", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/scheduling"]
+
+[[check]]
+id = "no-false-positive"
+run = "./.oss-verdict/changes/scheduling/no-false-positive.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/scheduling/no-false-positive.sh", ".oss-verdict/changes/scheduling/linux.sh", ".oss-verdict/changes/scheduling/box.sh", ".oss-verdict/changes/scheduling/expect.py", ".oss-verdict/changes/scheduling/rec.py", ".oss-verdict/changes/scheduling/await.sh", ".oss-verdict/changes/scheduling/alloc.c", ".oss-verdict/changes/scheduling/probe.rs", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/scheduling"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/scheduling/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/scheduling/documented.sh"]
+inputs = ["docs/cli.md", ".oss-verdict/changes/scheduling/documented.sh"]
+
+[[obligation]]
+id = "longest-first"
+claim = "Under parallel = true checks start longest first, by how long each took when last recorded for this contract in the store (any environment); checks with no recorded time first, in contract order; ties in contract order. Without parallel, contract order. On a SQLite store, checks a, b, c of 1 s and d of 3 s: p1 (--jobs 2, no history) starts a and b first; p2 (--jobs 2, history) starts d and a first, at once, then b, then c, with its evidence in contract order; p3 (--jobs 1) starts d, a, b, c. Without parallel, q1 and q2 (--jobs 2) start a, b, c, d. With --store memory (no history), a, b, c, d. With a failing after 0.5 s, r1 (--jobs 2 --fail-fast) records only a, and r2 (--jobs 1) starts b, c, d, then a. Every run but r1 and r2 accepts; those reject."
+falsifier = "A run starts its checks in another order (main: contract order always, so p2 starts a and b first and p3 starts a, b, c, d), the evidence is out of contract order, or a run ends otherwise."
+check = "longest-first"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "retry-oom"
+claim = "Running out of memory with checks at once is retried one at a time, once. In Linux containers with swap off, under parallel = true and --jobs 2: at 2 CPUs and 2 GiB, cargo test and make test each holding 1200 MiB for 3 s (killed together) end in an accept (exit 0) recording one attempt, a pass for each with jobs 1, and one verdict, accept, and a stderr line holds memory and one at a time; at 1 CPU and 1 GiB, a check holding 1100 MiB beside true is killed together and again alone (at least two kills), and the run exits 3, records nothing, says memory and says nothing of --jobs. Without parallel the same checks are killed exactly once (no second attempt), exit 3 and record nothing."
+falsifier = "The pair does not accept as described (main exits 3 recording nothing), the run that does not fit alone is not tried again alone, records something or suggests --jobs, or a contract without parallel is tried twice."
+check = "retry-oom"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Needs Docker with a cgroup v2 VM and the rust:1.85.1-bookworm image; exits 127 without them, when Docker does not apply the limits, or when a kill a case needs does not happen."
+
+[[obligation]]
+id = "no-false-positive"
+claim = "A run without an OOM kill in its own cgroup still records as before, with no out-of-memory line: after an earlier kill in the container, with a cache-heavy check that hits the limit without a kill, and beside kills in another container."
+falsifier = "A run is stopped or retried, or says it ran out of memory, without a kill in its own cgroup."
+check = "no-false-positive"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Needs Docker with a cgroup v2 VM and the rust:1.85.1-bookworm image; exits 127 without them, when Docker does not apply the limits, or when a kill a case needs does not happen."
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md says checks start longest first (a paragraph holding longest) and that a run that ran out of memory with checks at once runs them again one at a time (a paragraph holding one at a time, memory, and again or retr)."
+falsifier = "Either paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

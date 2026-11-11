@@ -1,0 +1,74 @@
+# An agent's own loop should read only what failed. `run --brief` shows the
+# progress lines and nothing a passing check printed, and the last lines of
+# a check that failed or could not run; a failed check's last lines are kept
+# with its evidence either way, and `show` prints them. An obligation's
+# `limitations` may be a list of strings.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 3 is version 2 moved into the repository: the scenarios find the
+# repository from their own path.
+# The scenarios use their own scratch folders and stores, so they may run at
+# once.
+project = "oss-verdict"
+thread = "brief-output"
+version = 3
+parallel = true
+
+[[check]]
+id = "brief"
+run = "./.oss-verdict/changes/brief-output/brief.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/brief-output/brief.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/brief-output"]
+
+[[check]]
+id = "limitations"
+run = "./.oss-verdict/changes/brief-output/limitations.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/brief-output/limitations.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/brief-output"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/brief-output/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/brief-output/documented.sh"]
+inputs = ["docs/cli.md", "docs/coding-agents.md", "skills/oss-verdict/SKILL.md", "docs/server.md", ".oss-verdict/changes/brief-output/documented.sh"]
+
+[[obligation]]
+id = "brief"
+claim = "`run --brief` (or OSS_VERDICT_BRIEF=1) shows on stderr the progress lines, none of the output of a check that passed, and the last 50 lines of a check that failed or could not run, with a line saying how many earlier lines were left out; stdout holds the verdict as before. Without it every line is shown as before. OSS_VERDICT_BRIEF=0 turns it off, and any other value but 1, true, 0 or false exits 3 before any check runs."
+falsifier = "A passing check's output is shown with --brief, a failed check's last lines are not, or the default output changes (main: --brief is not an option)."
+check = "brief"
+kind = "outcome"
+origin = "review_finding"
+
+[[obligation]]
+id = "tail-kept"
+claim = "A failed check's last 50 lines are kept in its evidence's observation as `output_tail` (text), with or without --brief; a check that passed has none. `show` prints a failed check's kept lines."
+falsifier = "A failed check's evidence has no output_tail or a passing one's has, or show does not print it."
+check = "brief"
+kind = "outcome"
+origin = "review_finding"
+limitations = "The kept lines are whatever the check printed; nothing removes a secret a check prints."
+
+[[obligation]]
+id = "limitations-list"
+claim = "An obligation's `limitations` may be a list of strings: it freezes to the same digest as the one string of them joined with \"; \", and show --format in-toto holds that string. A list holding anything but non-empty strings makes freeze exit 3 naming limitations."
+falsifier = "A list does not freeze, freezes to another digest, or a bad list freezes (main: a list is a parse error)."
+check = "limitations"
+kind = "outcome"
+origin = "review_finding"
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md describes --brief, output_tail and that limitations may be a list; the agent docs or the shipped skill mention --brief; and the docs say the kept lines may hold a secret a check prints."
+falsifier = "A paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

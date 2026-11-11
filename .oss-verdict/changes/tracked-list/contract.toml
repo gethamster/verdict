@@ -1,0 +1,49 @@
+# A work tree that has no git index, such as `git archive` unpacked in a
+# sandbox, can be judged as a checkout of its commit is: `--tracked-list
+# FILE` names the files the commit tracks, so a tracked file that git would
+# call ignored there is still judged.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path.
+# The scenarios use their own scratch folders and stores, so they may run at
+# once.
+project = "oss-verdict"
+thread = "tracked-list"
+version = 2
+parallel = true
+
+[[check]]
+id = "tracked"
+run = "./.oss-verdict/changes/tracked-list/tracked.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/tracked-list/tracked.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/tracked-list"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/tracked-list/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/tracked-list/documented.sh"]
+inputs = ["docs/cli.md", "docs/ci-and-gates.md", ".oss-verdict/changes/tracked-list/documented.sh"]
+
+[[obligation]]
+id = "tracked-list"
+claim = "`run` and `show` with `--tracked-list FILE` (or OSS_VERDICT_TRACKED_LIST) judge a file the list names even when git ignores it. A tree unpacked from `git archive HEAD` and `git init`ed, given the list from `git ls-tree -r --name-only HEAD`, has the artifact digest of the checkout it came from: `show` there finds the checkout's verdict (exit 0) where without the list it finds none (exit 2), and a run there records that digest. Ignored files the list does not name change nothing; a listed file that changes changes the digest; a listed file a check changes stops the run with exit 3, naming it. A list naming a path the tree lacks is fine. A list with an absolute path or a `..`, a list file that does not exist, and the list with --commit are exit 3."
+falsifier = "With the list the tree's digest differs from the checkout's, an unlisted ignored file is judged, a changed listed file is not noticed, or a bad list is accepted (main: --tracked-list is not an option)."
+check = "tracked"
+kind = "outcome"
+origin = "review_finding"
+limitations = "The list is given per command: a show without the list a run used looks for another digest."
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md describes --tracked-list and that it stands in for git's index, and the docs say how to make the list."
+falsifier = "A paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

@@ -1,0 +1,119 @@
+# Running checks at once must be the contract author's promise, not the
+# machine's choice: two checks that share a file would otherwise accept on a
+# 1-CPU machine and reject on a bigger one, and both verdicts are final.
+#  1. A contract may say `parallel = true` at the top level. It is frozen
+#     with the contract: a contract without it, or with `parallel = false`,
+#     freezes to the same digest as before, and adding it needs a new
+#     version. Anything but a boolean is refused.
+#  2. Without `parallel = true`, run runs the checks one at a time, whatever
+#     --jobs or $OSS_VERDICT_JOBS say, and says how to opt in.
+#  3. With it, the default, --jobs and $OSS_VERDICT_JOBS decide how many run
+#     at once.
+#  4. `oss-verdict init` writes `parallel = true`, with a comment on what it
+#     promises.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path.
+project = "oss-verdict"
+thread = "parallel-opt-in"
+version = 2
+
+[[check]]
+id = "serial-by-default"
+run = "./.oss-verdict/changes/parallel-opt-in/serial-by-default.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/serial-by-default.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/stamp.sh", ".oss-verdict/lib/peak.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-opt-in"]
+
+[[check]]
+id = "parallel-opt-in"
+run = "./.oss-verdict/changes/parallel-opt-in/parallel-opt-in.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/parallel-opt-in.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/stamp.sh", ".oss-verdict/lib/peak.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-opt-in"]
+
+[[check]]
+id = "shared-file"
+run = "./.oss-verdict/changes/parallel-opt-in/shared-file.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/shared-file.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-opt-in"]
+
+[[check]]
+id = "frozen-flag"
+run = "./.oss-verdict/changes/parallel-opt-in/frozen-flag.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/frozen-flag.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-opt-in"]
+
+[[check]]
+id = "init-template"
+run = "./.oss-verdict/changes/parallel-opt-in/init-template.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/init-template.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/parallel-opt-in"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/parallel-opt-in/documented.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/parallel-opt-in/documented.sh"]
+inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".oss-verdict/changes/parallel-opt-in/documented.sh"]
+
+[[obligation]]
+id = "serial-by-default"
+claim = "A contract without `parallel = true` runs its checks one at a time, whatever --jobs or $OSS_VERDICT_JOBS say. Four checks of 2 s each log their start and end, SQLite store, each run its own environment id. With no setting: at most 1 runs at once, the run accepts, every piece of evidence has `jobs` 1, no limitation speaks of concurrency (`at a time`, `at once`, `concurren`, `parallel`), the first stderr line says `1 at a time` or `one at a time`, some stderr line holds `parallel = true`, and none holds `--jobs`, `more CPUs` or `more memory`. With --jobs 4, and with $OSS_VERDICT_JOBS=4: at most 1 at once, `jobs` 1, accept, and some stderr line holds `parallel = true`. With -q --jobs 4: at most 1 at once, accept, nothing on stderr. --jobs 0 still exits 3 before any check starts."
+falsifier = "More than one check runs at once (main: four, with no setting and with 4), a run does not accept, the evidence or limitations say otherwise, the header does not say 1 at a time, stderr does not say how to opt in or suggests --jobs or a bigger machine, -q prints, or --jobs 0 is accepted."
+check = "serial-by-default"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "parallel-opt-in"
+claim = "A contract with `parallel = true` runs its checks at once as main does. Four checks of 2 s each, SQLite store, each run its own environment id, each accepting: with no setting, at most and at least 4 run at once (where the default is 4 or more), the first stderr line says `4 at a time`, every piece of evidence has `jobs` 4 and the verdict one limitation with `at a time` or `at once` and 4; with --jobs 2, 2 and `jobs` 2; with $OSS_VERDICT_JOBS=3, 3 and `jobs` 3. The same checks with `parallel = false` instead, --jobs 4: 1 at once, `jobs` 1."
+falsifier = "The most at once, the header, `jobs` or the limitation differ from the above, a run does not accept, or `parallel = false` is refused or runs checks at once."
+check = "parallel-opt-in"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default jobs is below 4."
+
+[[obligation]]
+id = "shared-file"
+claim = "Two checks that share a file decide the same on any machine unless the contract opts in. Check a writes `a` to a file outside the judged files, sleeps 2 s and requires it still to read `a`; check b sleeps 1 s and writes `b` to it. Without `parallel`, the run accepts with no setting, with --jobs 2 and with $OSS_VERDICT_JOBS=4. With `parallel = true` and --jobs 2, it rejects (exit 1), a's evidence is a fail, and the verdict has a limitation with `at a time` or `at once` and 2."
+falsifier = "The contract without parallel does not accept in one of the three runs (main rejects with no setting and with --jobs 2 or 4), or the contract with parallel = true does not reject as described."
+check = "shared-file"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "frozen-flag"
+claim = "`parallel` is frozen with the contract, and contracts without it freeze as before. A fixed one-check contract T0 without `parallel`, frozen into a fresh SQLite store, prints the digest main at 3632963 prints (sha256:b33dd7cf…); T0 with `parallel = false` prints the same; T0 with `parallel = true` prints another. Where T0 is frozen as v1, freezing T0 with `parallel = true` (still v1) exits 3 saying it is already frozen, and run on it exits 3 recording no attempt or verdict. `parallel = \"yes\"` and `parallel = 1` each make freeze exit 3 naming `parallel`. Against the judged server with credentials, a contract with `parallel = true` and three checks of `sleep 1` freezes, `run --jobs 2` accepts, and `show --format in-toto` gives three pieces of evidence with `jobs` 2."
+falsifier = "A contract without parallel, or with parallel = false, freezes to another digest than main's, parallel = true does not change the digest or can be added without a new version, a non-boolean is accepted, or the server refuses or loses the flag (main refuses `parallel` as an unknown field)."
+check = "frozen-flag"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "init-template"
+claim = "New contracts from `oss-verdict init` opt in. For a Rust crate, a Go module, a Python project, a Node package and a folder with none of them, init exits 0 and writes a contract whose top-level `parallel` is true (read as TOML), with a comment line among the three above `parallel = true` that mentions sharing (`share`, any case), and that contract freezes (exit 0)."
+falsifier = "A template lacks top-level parallel = true or the comment, does not parse, or does not freeze."
+check = "init-template"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "The change is documented: in docs/cli.md, a paragraph holds `parallel = true` and check, and the paragraph giving the default of `--jobs N` mentions parallel; in skills/oss-verdict/SKILL.md, which agents read before writing a contract, a line holds `parallel = true`."
+falsifier = "One of those is missing (main mentions parallel nowhere)."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

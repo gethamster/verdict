@@ -1,0 +1,140 @@
+# A run records its attempt, its evidence and its verdict in one request, so
+# a run that loses a race or is cut short leaves nothing behind, and a
+# verdict weighs only the evidence its own run recorded:
+#  1. `run` sends one write (POST /v1/runs); the service stores all of it in
+#     one transaction or none of it.
+#  2. Of two runs racing on the same files, only the one whose verdict is
+#     issued records anything.
+#  3. Evidence other runs left for the same files is not weighed.
+#  4. The time each check last took is read without listing every earlier
+#     run's evidence.
+#  5. A service too old for this stops the run before any check, saying to
+#     upgrade it.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path, and old-service builds the older server
+# from the repository's history instead of using a kept binary.
+# The scenarios use their own scratch folders, stores, ports and containers,
+# so they may run at once.
+project = "oss-verdict"
+thread = "recording"
+version = 2
+parallel = true
+
+[[check]]
+id = "one-write"
+run = "./.oss-verdict/changes/recording/one-write.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/one-write.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/proxy.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "race"
+run = "./.oss-verdict/changes/recording/race.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/race.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "own-evidence"
+run = "./.oss-verdict/changes/recording/own-evidence.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/own-evidence.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "history"
+run = "./.oss-verdict/changes/recording/history.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/history.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/lib/stamp.sh", ".oss-verdict/lib/proxy.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "old-service"
+run = "./.oss-verdict/changes/recording/old-service.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/old-service.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "tokens"
+run = "./.oss-verdict/changes/recording/tokens.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/tokens.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/recording/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/recording/documented.sh"]
+inputs = ["docs/cli.md", "docs/server.md", ".oss-verdict/changes/recording/documented.sh"]
+
+[[obligation]]
+id = "one-write"
+claim = "A run records with one write request. Through a logging proxy in front of the judged server (SQLite, one token allowed every operation), `run --env e1` of a project with checks a and b (true) exits 0, sends exactly one POST, and leaves for e1 one attempt, two pieces of evidence and one verdict, which cites exactly those two. A second run of the same files in e1 sends no POST."
+falsifier = "The run sends more than one POST (main: four), records other than one attempt, two pieces of evidence and one verdict, or its verdict cites other evidence."
+check = "one-write"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "race-records-once"
+claim = "Of two runs racing to judge the same files in the same environment, only the one that issues the verdict records anything. Two runs of a project with checks a (sleep 2) and b (true) start together in e1: one exits 0, the other 2 saying another run issued the verdict first, and the store holds one attempt, two pieces of evidence and one verdict for e1. On one SQLite store in process, and through the judged server on Postgres 17."
+falsifier = "The exits are not 0 and 2, the loser does not say why, or the store holds more (main: two attempts and four pieces of evidence)."
+check = "race"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The Postgres half needs Docker and the postgres:17 image; the scenario exits 127 without them."
+
+[[obligation]]
+id = "own-evidence-only"
+claim = "A run's verdict weighs only the evidence that run recorded, and the separate write routes still work. Through the judged server on SQLite and on Postgres 17: after a fail for obligation a is posted for the same files in e2 through POST /v1/attempts and /v1/evidence (as an aborted run would leave it), `run --env e2` accepts and its verdict cites one piece of evidence per obligation, never that fail, which stays stored and listed. In e3, an attempt and two passes posted through the separate routes, then POST /v1/verdicts, give a verdict that accepts and cites those two passes."
+falsifier = "The run weighs the earlier fail (main rejects), cites more than its own evidence, the fail is gone, or the separate routes no longer record and issue as before."
+check = "own-evidence"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The Postgres half needs Docker and the postgres:17 image; the scenario exits 127 without them."
+
+[[obligation]]
+id = "bounded-history"
+claim = "A run reads how long each check last took without listing every earlier run's evidence. Through a logging proxy in front of the judged server, a parallel contract with checks a (no wait) and b (2 s) run with --jobs 1 in e1, e2 and e3 on different files, then in e4 on new files: e4 exits 0, starts b before a, and no reply it gets holds more than two pieces of evidence."
+falsifier = "e4 starts a first, fails, or gets a reply listing more than two pieces of evidence (main at 6a88ad4: six)."
+check = "history"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "old-service"
+claim = "A run against a service without one-request recording (the server of 6a88ad4, the commit before the change) exits 3 before any check runs, its stderr saying to upgrade the service, and records nothing."
+falsifier = "The run records anything, runs a check, exits otherwise, or does not say to upgrade the service (main's CLI accepts there)."
+check = "old-service"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Builds that commit once from the repository's own history, into a cache outside the repository; exits 127 where the commit is not in the clone's history or does not build."
+
+[[obligation]]
+id = "tokens"
+claim = "A token needs the same operations to record a run as before, and one that lacks them or is bound to other environments is refused before any check runs, with nothing recorded: a token without verdict:issue gets exit 3 naming verdict:issue; one bound to e1 gets exit 3 in e2 and records a run (one attempt, two pieces of evidence, one verdict) in e1."
+falsifier = "A refused token runs a check or records anything, the refusal does not name verdict:issue, or the bound token cannot record in e1."
+check = "tokens"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md says a run records in one request and its verdict weighs only that run's evidence (a paragraph holding one request, only and evidence); docs/server.md describes it with the operations it needs (a paragraph holding one request or one transaction, attempt:write, evidence:write and verdict:issue); and one of them says to upgrade the service (a paragraph holding upgrade, and service or server)."
+falsifier = "A paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"
