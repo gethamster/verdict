@@ -1,0 +1,273 @@
+# Live progress and timing for `oss-verdict run`. It runs on machines from
+# 1 vCPU and 1 GB to 8 vCPUs and 32 GB. Slow on a small machine is fine, but
+# the user must see what is running, what is waiting and for how long, and
+# that a machine with more CPUs would run more checks at once. Without -q,
+# `run` prints on stderr: a header before any check starts (how many checks,
+# how many run at once, the CPUs and memory it sees); a progress line
+# whenever a check starts or ends (elapsed time, the checks running now,
+# how many are waiting; an end also gives the check's result and duration);
+# a heartbeat with the same content at least every 30 s while nothing
+# changes; and, when the checks end, a summary with the wall time and the
+# total time checks waited for a free slot, which says more CPUs would run
+# more checks at once when that time is above zero. stdout, the records and
+# -q are unchanged.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh
+# and common.sh; header-in-container runs in size-limited Linux containers,
+# see box.sh). stderr is a pipe in every scenario, as it is in CI, never a
+# terminal.
+#
+# The wording is free. progress.py (its docstring is the reference) reads
+# only: a check's id as a whole word; durations (a number with a time unit,
+# or a clock time such as 0:05); memory sizes (a number with a unit, binary
+# or decimal); the count nearest a word; and these words, any case: "check"
+# and "CPU" beside their counts in the header, which is one line;
+# "waiting", "queued", "queue" or "pending" beside the waiting count;
+# "pass(ed)" or "fail(ed)" for a check's result; a word starting with "wait"
+# in the summary; and "CPU" in the summary for the hint. The scenario
+# checks touch marker files as they start and end, and stamp.py notes when
+# each marker and each stderr line arrived, so every line is checked
+# against what was really running and waiting at that moment.
+#
+# Out of scope: how progress looks when stderr is a terminal; a per-check
+# waiting time on a start line; how often heartbeats come beyond "at least
+# every 30 s"; what is printed when the files already have a verdict and no
+# check runs; what the summary says about how a run ended on the fail-fast,
+# could-not-run and Ctrl-C paths (beyond giving no result to a check that
+# did not end); how many "run at once" the header gives when --jobs is above
+# the number of checks; Windows.
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path. Checks now run one at a time unless the
+# contract says `parallel = true`, so the scenario contracts that run checks
+# at once, or that expect the summary to speak of CPUs, say it. The golden
+# stdout and the SQLite schema of the commit before this work are text files
+# beside the scripts, with only what later changes added to every record
+# (`jobs`, `output_tail`, the verdict's revision). The stop scenarios show
+# that a run stopped from the markers that never appear, not from how long
+# it took.
+# The scenarios use their own scratch folders; the timed runs hold the
+# timing lock and the container scenario the docker lock, so they may run at
+# once.
+project = "oss-verdict"
+thread = "progress"
+version = 2
+parallel = true
+
+[[check]]
+id = "header"
+run = "./.oss-verdict/changes/progress/header.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/header.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py", ".oss-verdict/changes/progress/machine.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "header-in-container"
+run = "./.oss-verdict/changes/progress/header-in-container.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/progress/header-in-container.sh", ".oss-verdict/changes/progress/box.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py", ".oss-verdict/changes/progress/probe.rs", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "progress-lines"
+run = "./.oss-verdict/changes/progress/progress-lines.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/progress-lines.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "heartbeat"
+run = "./.oss-verdict/changes/progress/heartbeat.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/heartbeat.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "summary"
+run = "./.oss-verdict/changes/progress/summary.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/summary.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "jobs-one"
+run = "./.oss-verdict/changes/progress/jobs-one.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/jobs-one.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "no-interleaving"
+run = "./.oss-verdict/changes/progress/no-interleaving.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/no-interleaving.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/stamp.py", ".oss-verdict/changes/progress/progress.py", ".oss-verdict/changes/progress/talk.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "quiet"
+run = "./.oss-verdict/changes/progress/quiet.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/quiet.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "stdout-unchanged"
+run = "./.oss-verdict/changes/progress/stdout-unchanged.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/stdout-unchanged.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/normalize.py", ".oss-verdict/changes/progress/golden.md", ".oss-verdict/changes/progress/golden.json", ".oss-verdict/changes/progress/golden.in-toto.json"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "same-record"
+run = "./.oss-verdict/changes/progress/same-record.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/same-record.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/changes/progress/compare-records.py", ".oss-verdict/changes/progress/machine.py", ".oss-verdict/changes/progress/sqlite-schema.txt"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "fail-fast-still-stops"
+run = "./.oss-verdict/changes/progress/fail-fast-still-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/fail-fast-still-stops.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/lib/verdict.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "could-not-run-still-stops"
+run = "./.oss-verdict/changes/progress/could-not-run-still-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/could-not-run-still-stops.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[check]]
+id = "ctrl-c-still-stops"
+run = "./.oss-verdict/changes/progress/ctrl-c-still-stops.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".oss-verdict/changes/progress/ctrl-c-still-stops.sh", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py", ".oss-verdict/changes/progress/common.sh", ".oss-verdict/lib/interrupt.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/progress"]
+
+[[obligation]]
+id = "header"
+claim = "Without -q, before any check starts and before any line naming a check, run prints on stderr one header line giving the number of checks it will run (each check once, however many obligations name it), how many run at once, and the machine size: the CPUs it sees (what std::thread::available_parallelism returns, as for the default --jobs) and the memory it sees (the lowest cgroup memory limit on its cgroup or a parent when one is below the system total, else the system total). The line names checks with the word `check` and CPUs with `CPU` (any case), each beside its count, and gives the memory as a number with a unit; the rest of the wording is free (for example `oss-verdict: 5 checks, 3 at a time (16 CPUs, 128 GB)`). On a contract that says parallel = true, of five checks named by six obligations: with --jobs 3 the line says 5 checks, 3 at a time; with $OSS_VERDICT_JOBS=2, 2 at a time; with --jobs 1, 1 at a time; and in every run, including the default, the CPU count and memory are what machine.py computes for this machine (memory within 5%, or within one unit of its last printed digit, read in powers of 1024 or of 1000)."
+falsifier = "No stderr line mentions CPUs; the header comes after a check started or after a line naming a check; the count beside `check` is not 5; the count beside `CPU` or the memory is not this machine's; or the number run at once is missing or wrong."
+check = "header"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The truth for CPUs and memory is machine.py's reading of this machine (sysconf and hw.memsize on macOS; affinity, cgroup quota and limits, and MemTotal on Linux), which follows the definitions above; on a Linux host whose cgroup quota is fractional it rounds down, as available_parallelism does."
+
+[[obligation]]
+id = "header-in-container"
+claim = "Inside a size-limited container, the header shows the container's limits, not the host's or the Docker VM's. The repository's CLI, built for Linux in rust:1.85.1-bookworm, runs as a non-root user without network in a container limited by `--cpus 2 --memory 4g`, on five checks that each sleep 2 s, under a contract that says parallel = true: with the default number of jobs the header says 5 checks, 2 at a time, 2 CPUs and 4 GiB, and since checks wait, the summary gives the waiting total and mentions CPUs; with --jobs 3 it says 5 checks, 3 at a time, 2 CPUs, 4 GiB. In a container limited by `--cpus 1 --memory 1g`, the default run's header says 5 checks, 1 at a time, 1 CPU, 1 GiB, and its summary gives the waiting total and mentions CPUs. Every run accepts. Read as in the header and summary obligations."
+falsifier = "A run does not accept, has no header, or its header gives a CPU count, memory, number at once or number of checks other than the limits and settings above; or a default run's summary is missing, gives a wrong waiting total, or does not mention CPUs."
+check = "header-in-container"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Needs Docker with cgroup v2 limits and the rust:1.85.1-bookworm image (pulled if missing), and network for the build container to fetch crates the first time (cached in target/linux-sched/ of the repository). Without them, when the Docker VM has under 4 GiB of memory, or when the container's cpu.max and memory.max do not show the limits, the check exits 127 (could not run), which stops the whole run, so judge this contract where Docker is available. Each container has a name made for the run, is started with --rm and is removed by that name; nothing else in Docker is touched. The build container is limited to 4 CPUs and 3 GB, so the first build takes a few minutes."
+
+[[obligation]]
+id = "progress-lines"
+claim = "Without -q, run prints a progress line on stderr whenever a check starts and whenever one ends, including a check that starts after waiting for a free slot. Every progress line gives the elapsed run time (counted from the process start or from the header), names every check running at that moment and no other (a line may also name the check that just started or ended), and gives how many checks are still waiting, as a count beside `waiting`, `queued`, `queue` or `pending`. An end line also says the check's result, `pass(ed)` or `fail(ed)`, and its own duration. Under parallel = true with --jobs 2, on alpha1 (passes after 2 s), bravo2 (fails after 9 s, optional), charlie3 and delta4 (pass after 2 s): every start and end has its line, within 1.5 s; the waiting count goes 2, 1, 0 as charlie3 and delta4 start; and every line's elapsed time, running checks and waiting count match the moment it arrived, as the checks' markers show (progress.py --events)."
+falsifier = "A start or end has no line naming the check within 1.5 s; an end line lacks the result or the check's duration; or a progress line lacks the elapsed time or the waiting count, gets either wrong, leaves out a running check, or names a check that was waiting or had ended."
+check = "progress-lines"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Times are allowed 1.5 s of slack (a loaded machine, rounding to whole seconds); waiting checks are counted, not named."
+
+[[obligation]]
+id = "heartbeat"
+claim = "While nothing changes, run prints a heartbeat at least every 30 s, with the same content as a progress line, so a long check never looks stuck. Pinned on a real 35 s check with no test-only setting: under parallel = true with --jobs 1, slow5 sleeps 35 s while after6 waits. From 1 s after slow5 starts to 0.5 s before it ends, at least one progress line names slow5, gives the right elapsed time and 1 waiting, and names no other check; and from slow5's start to its end, no more than 31 s pass without a progress line."
+falsifier = "No progress line arrives while slow5 runs; a heartbeat's elapsed time, running checks or waiting count is wrong; or more than 31 s pass without a progress line while slow5 runs."
+check = "heartbeat"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The run takes about 37 s. A heartbeat interval shorter than 30 s also passes; how often heartbeats come beyond that is for review."
+
+[[obligation]]
+id = "summary"
+claim = "Without -q, when the checks end, run prints a summary line on stderr, after the last end line, with a word starting with `wait`, the run's wall time and the total time checks spent waiting for a free slot (the sum over the checks of how long each one waited). When that total is above zero under a contract that says parallel = true, the line mentions CPUs (any case), saying that more CPUs would run more checks at once; when nothing waited it gives a waiting time of 0 and nothing after the last end line mentions CPUs. On the contract of progress-lines: with --jobs 2, charlie3 waits 2 s and delta4 4 s, so the summary gives a waiting total of about 6 s (within 1.4 s) and a wall time of about 9 s, and mentions CPUs; with --jobs 4 nothing waits, so it gives the wall time and a waiting time of at most 0.5 s, and no line after the checks end mentions CPUs."
+falsifier = "No such summary line; its wall time or waiting total is wrong; the hint is missing when checks waited; or a line after the checks end mentions CPUs when nothing waited."
+check = "summary"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The hint is read only as the line mentioning CPUs; what it says beyond that is for review."
+
+[[obligation]]
+id = "jobs-one"
+claim = "Progress works the same with --jobs 1, the realistic 1-vCPU case, where waiting time adds up across the queue. Three checks of a contract that says parallel = true, one at a time, one1 (passes after 4 s), two2 (passes after 2 s) and three3 (fails after 2 s, optional): every start and end has its progress line, right as in progress-lines, with 2, then 1, then 0 waiting; and the summary gives a wall time of about 8 s, a waiting total of about 10 s (two2 waited 4 s and three3 6 s, within 1.4 s), and mentions CPUs."
+falsifier = "A start or end has no line, a progress line is wrong, or the summary's wall time, waiting total or hint is wrong or missing."
+check = "jobs-one"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "no-interleaving"
+claim = "Progress never interleaves with check output: every stderr line is whole, as in the parallel-checks attribution rule. Under parallel = true with --jobs 3, alpha and bravo print through talk.sh at the same time (40 lines each, written in pieces, a 1000-character line and a last line without a newline) while blip1 to blip6 start and end beside them. Every line alpha and bravo print is shown once, whole, alone on its line, tagged with its check's id and in order; a line holding check output holds nothing else (no other check's id or waiting count before it, nothing after it); every check still has its start and end lines and every progress line is right, as in progress-lines; and stderr holds no carriage return or escape sequence and ends with a newline."
+falsifier = "A check output line is missing, split, repeated, out of order, untagged or shares its line with progress; a start or end line is missing or a progress line is wrong (cut or merged); or stderr holds a carriage return or escape sequence, or ends without a newline."
+check = "no-interleaving"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "quiet"
+claim = "-q shows none of it: a run with -q that accepts prints nothing on stderr. Both on the contract of progress-lines with --jobs 2 -q (changes, waiting, a summary that would mention CPUs) and on a 35 s check with --jobs 1 -q --format in-toto beside one that waits (long enough for a heartbeat), the run accepts and its stderr is empty."
+falsifier = "Either run does not accept or prints anything on stderr."
+check = "quiet"
+kind = "preservation"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "stdout-unchanged"
+claim = "stdout is unchanged in every format. On a fixed project (the parallel-checks same-record contract, which does not say parallel = true, so its checks run one at a time and wait) judged with --store memory --env progress-golden, in each format (markdown, json, in-toto) a run without -q, a run with -q and a run without -q under --jobs 1 each print on stdout exactly the golden file beside the scripts (golden.md, golden.json and golden.in-toto.json), once times, durations, the attempt id and the commit are replaced (normalize.py). The golden files are what the CLI printed before progress was shown (commit 21d2e84) plus only the fields later changes added: `jobs` in every observation, `output_tail` on a failed check that printed, and `revision`, `revises` and `redo_reason` on the verdict."
+falsifier = "Any run's normalized stdout differs from the golden file in any byte, or a run does not accept."
+check = "stdout-unchanged"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "A later change to what stdout prints would need the golden files made again, with a new version of this contract."
+
+[[obligation]]
+id = "same-record"
+claim = "The stored records don't change. On the parallel-checks same-record contract (accept, with two optional checks failing; it does not say parallel = true, so every run records `jobs` 1), the in-toto statement of a run that shows progress, with the default jobs and with --jobs 1, equals the -q run's once ids, timestamps, durations, the attempt, the runner id and the commit are dropped and evidence ids are replaced by the obligation and check they name (compare-records.py); so do the records two SQLite stores keep, one written by a --jobs 1 run with progress shown and one by a -q run, read back with `show --format in-toto`. No value in the printed statements, the stored verdict as JSON or any row of either store mentions CPUs, memory or parallelism, or holds this machine's memory in bytes, and both stores' schema is the one in sqlite-schema.txt beside the scripts: the schema before progress was shown (commit 21d2e84) plus only the verdict revision columns a later change added."
+falsifier = "The records differ in anything but the dropped fields, an observation has another field, a record mentions the machine size, or the schema differs."
+check = "same-record"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "A later migration of the SQLite store would need sqlite-schema.txt made again, with a new version of this contract."
+
+[[obligation]]
+id = "fail-fast-still-stops"
+claim = "Fail-fast behaves as before with progress shown (no -q). Under parallel = true, a mandatory check, breaker, failing after 0.5 s beside sleeper, which would pass after 20 s writing a marker from a background subshell, makes `run --fail-fast` exit 1; the Markdown and the stored verdict say it stopped early and name sleeper; sleeper's obligation is unknown with no evidence; the SQLite store holds one attempt, one verdict and evidence for breaker only; and the marker never appears. With --jobs 1 --fail-fast, a check after the failing mandatory one never starts and its obligation is unknown, named by the stopped-early note. On stderr, no line gives a check that was stopped or never started a result: no `pass(ed)` or `fail(ed)` is nearest its id on a line. The summary may say how the run ended."
+falsifier = "A run exits other than 1, a stopped check's marker appears or it has evidence, the store or the verdicts differ from the above, or stderr gives a stopped or never-started check a result."
+check = "fail-fast-still-stops"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Needs at least 2 CPUs and 4 GiB of memory for the first case's checks to run at once by default."
+
+[[obligation]]
+id = "could-not-run-still-stops"
+claim = "A check that could not run still stops the run as before, with progress shown: exit 3, an error naming the check, nothing recorded (show finds no verdict and the SQLite store holds no attempt, evidence, verdict or check run), and the other checks killed with their process groups. Three cases: under parallel = true, a check exiting 127 after 0.6 s beside one whose background subshell would write a marker after 20 s, one that would fail after 1.5 s and an optional one that fails after 0.2 s exits 3 and the marker never appears; the same with --jobs 1, where the check after the one that could not run never starts; and, under parallel = true with $OSS_VERDICT_FAIL_FAST=1, a check with timeout_secs = 1 that would sleep 30 s exits 3 with an error saying it timed out. No stderr line gives a result, `pass(ed)` or `fail(ed)` nearest its id, to a check that could not run, was killed or never started."
+falsifier = "A run exits other than 3, does not name the check or the timeout, records anything, a marker appears, or stderr gives such a check a result."
+check = "could-not-run-still-stops"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Needs at least 2 CPUs and 4 GiB of memory for the first case's checks to run at once by default."
+
+[[obligation]]
+id = "ctrl-c-still-stops"
+claim = "Ctrl-C still stops every running check with progress shown, and progress does not keep the run alive. Three checks of a contract that says parallel = true each run a heartbeat loop, one in a background subshell; once they beat, SIGINT goes to the oss-verdict process alone, as Ctrl-C in a terminal reaches it. Every heartbeat stays still from 2 s after SIGINT on, the run exits 3, nothing is recorded (show finds no verdict and the SQLite store holds no attempt, evidence, verdict or check run), and no stderr line gives a check a result."
+falsifier = "A heartbeat still grows 2 s after SIGINT, the run exits other than 3, anything is recorded, or stderr gives a check a result."
+check = "ctrl-c-still-stops"
+kind = "lifecycle"
+origin = "maintainer_request"

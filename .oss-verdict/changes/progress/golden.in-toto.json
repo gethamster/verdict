@@ -1,0 +1,324 @@
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "predicate": {
+    "commit": "<commit>",
+    "contract": {
+      "author_model": "unspecified",
+      "checks": [
+        {
+          "expect": "slow-ok",
+          "id": "slow-pass",
+          "run": "sleep 1.5; echo slow-ok",
+          "timeout_secs": 600
+        },
+        {
+          "id": "fast-fail",
+          "run": "exit 3",
+          "timeout_secs": 600
+        },
+        {
+          "id": "mid-pass",
+          "run": "sleep 0.5",
+          "timeout_secs": 600
+        },
+        {
+          "expect": "wanted",
+          "id": "no-expect",
+          "run": "echo nope",
+          "timeout_secs": 600
+        }
+      ],
+      "content_hashes": {},
+      "decision_refs": [],
+      "digest": "sha256:1945dc726f3a556db1e7f9161726b8ab34d0c6a1ee579dfd7763945728ec95f0",
+      "frozen_at": "<time>",
+      "id": 1,
+      "key": {
+        "project": "p",
+        "tenant": "local",
+        "thread": "main",
+        "version": 1
+      },
+      "obligations": [
+        {
+          "acceptance_rule": "the check passes",
+          "applicability": "always",
+          "claim": "slow-pass passes",
+          "evidence_requirement": {
+            "producer": "slow-pass",
+            "required_coverage": "the check passes"
+          },
+          "falsifier": "it fails",
+          "id": "o1-slow",
+          "kind": "outcome",
+          "limitations": "",
+          "mandatory": true,
+          "origin": "explicit_user_requirement",
+          "scope": ""
+        },
+        {
+          "acceptance_rule": "the check passes",
+          "applicability": "always",
+          "claim": "fast-fail passes",
+          "evidence_requirement": {
+            "producer": "fast-fail",
+            "required_coverage": "the check passes"
+          },
+          "falsifier": "it fails",
+          "id": "o2-fast-fail",
+          "kind": "outcome",
+          "limitations": "",
+          "mandatory": false,
+          "origin": "explicit_user_requirement",
+          "scope": ""
+        },
+        {
+          "acceptance_rule": "the check passes",
+          "applicability": "always",
+          "claim": "mid-pass passes",
+          "evidence_requirement": {
+            "producer": "mid-pass",
+            "required_coverage": "the check passes"
+          },
+          "falsifier": "it fails",
+          "id": "o3-mid",
+          "kind": "outcome",
+          "limitations": "",
+          "mandatory": true,
+          "origin": "explicit_user_requirement",
+          "scope": ""
+        },
+        {
+          "acceptance_rule": "the check passes",
+          "applicability": "always",
+          "claim": "slow-pass passes, seen by a second obligation",
+          "evidence_requirement": {
+            "producer": "slow-pass",
+            "required_coverage": "the check passes"
+          },
+          "falsifier": "it fails",
+          "id": "o4-slow-again",
+          "kind": "outcome",
+          "limitations": "",
+          "mandatory": true,
+          "origin": "explicit_user_requirement",
+          "scope": ""
+        },
+        {
+          "acceptance_rule": "the check passes",
+          "applicability": "always",
+          "claim": "no-expect prints what it should",
+          "evidence_requirement": {
+            "producer": "no-expect",
+            "required_coverage": "the check passes"
+          },
+          "falsifier": "it does not",
+          "id": "o5-no-expect",
+          "kind": "outcome",
+          "limitations": "",
+          "mandatory": false,
+          "origin": "explicit_user_requirement",
+          "scope": ""
+        }
+      ]
+    },
+    "evidence": [
+      {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "artifact_match": true,
+        "attempt_id": "att-<attempt>",
+        "collected_at": "<time>",
+        "collection_status": "complete",
+        "contract_id": 1,
+        "environment_id": "progress-golden",
+        "id": 1,
+        "limitations": [],
+        "obligation_id": "o1-slow",
+        "observation": {
+          "duration_ms": <ms>,
+          "exit_code": 0,
+          "jobs": 1,
+          "result": "pass"
+        },
+        "principal_issuer": "local",
+        "principal_subject": "oss-verdict-cli",
+        "procedure_id": "slow-pass",
+        "procedure_version": "sh-check/1",
+        "producer_identity": "oss-verdict-cli",
+        "tenant_id": "local"
+      },
+      {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "artifact_match": true,
+        "attempt_id": "att-<attempt>",
+        "collected_at": "<time>",
+        "collection_status": "complete",
+        "contract_id": 1,
+        "environment_id": "progress-golden",
+        "id": 2,
+        "limitations": [],
+        "obligation_id": "o2-fast-fail",
+        "observation": {
+          "duration_ms": <ms>,
+          "exit_code": 3,
+          "jobs": 1,
+          "result": "fail"
+        },
+        "principal_issuer": "local",
+        "principal_subject": "oss-verdict-cli",
+        "procedure_id": "fast-fail",
+        "procedure_version": "sh-check/1",
+        "producer_identity": "oss-verdict-cli",
+        "tenant_id": "local"
+      },
+      {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "artifact_match": true,
+        "attempt_id": "att-<attempt>",
+        "collected_at": "<time>",
+        "collection_status": "complete",
+        "contract_id": 1,
+        "environment_id": "progress-golden",
+        "id": 3,
+        "limitations": [],
+        "obligation_id": "o3-mid",
+        "observation": {
+          "duration_ms": <ms>,
+          "exit_code": 0,
+          "jobs": 1,
+          "result": "pass"
+        },
+        "principal_issuer": "local",
+        "principal_subject": "oss-verdict-cli",
+        "procedure_id": "mid-pass",
+        "procedure_version": "sh-check/1",
+        "producer_identity": "oss-verdict-cli",
+        "tenant_id": "local"
+      },
+      {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "artifact_match": true,
+        "attempt_id": "att-<attempt>",
+        "collected_at": "<time>",
+        "collection_status": "complete",
+        "contract_id": 1,
+        "environment_id": "progress-golden",
+        "id": 4,
+        "limitations": [],
+        "obligation_id": "o4-slow-again",
+        "observation": {
+          "duration_ms": <ms>,
+          "exit_code": 0,
+          "jobs": 1,
+          "result": "pass"
+        },
+        "principal_issuer": "local",
+        "principal_subject": "oss-verdict-cli",
+        "procedure_id": "slow-pass",
+        "procedure_version": "sh-check/1",
+        "producer_identity": "oss-verdict-cli",
+        "tenant_id": "local"
+      },
+      {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "artifact_match": true,
+        "attempt_id": "att-<attempt>",
+        "collected_at": "<time>",
+        "collection_status": "complete",
+        "contract_id": 1,
+        "environment_id": "progress-golden",
+        "id": 5,
+        "limitations": [],
+        "obligation_id": "o5-no-expect",
+        "observation": {
+          "duration_ms": <ms>,
+          "exit_code": 0,
+          "jobs": 1,
+          "note": "expected output missing",
+          "output_tail": "nope",
+          "result": "fail"
+        },
+        "principal_issuer": "local",
+        "principal_subject": "oss-verdict-cli",
+        "procedure_id": "no-expect",
+        "procedure_version": "sh-check/1",
+        "producer_identity": "oss-verdict-cli",
+        "tenant_id": "local"
+      }
+    ],
+    "verdict": {
+      "accepted_scope": {
+        "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+        "coverage": "all mandatory obligations supported",
+        "environment_id": "progress-golden"
+      },
+      "artifact_digest": "sha256:5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9",
+      "contract_id": 1,
+      "contract_version": 1,
+      "decision": "accept",
+      "environment_id": "progress-golden",
+      "evaluator_version": "oss-verdict-evaluator-1",
+      "id": 1,
+      "issued_at": "<time>",
+      "limitations": [],
+      "obligations": [
+        {
+          "evidence_ids": [
+            1
+          ],
+          "obligation_id": "o1-slow",
+          "reason": "1 fresh view(s) weighed",
+          "state": "supported"
+        },
+        {
+          "evidence_ids": [
+            2
+          ],
+          "obligation_id": "o2-fast-fail",
+          "reason": "1 fresh view(s) weighed",
+          "state": "contradicted"
+        },
+        {
+          "evidence_ids": [
+            3
+          ],
+          "obligation_id": "o3-mid",
+          "reason": "1 fresh view(s) weighed",
+          "state": "supported"
+        },
+        {
+          "evidence_ids": [
+            4
+          ],
+          "obligation_id": "o4-slow-again",
+          "reason": "1 fresh view(s) weighed",
+          "state": "supported"
+        },
+        {
+          "evidence_ids": [
+            5
+          ],
+          "obligation_id": "o5-no-expect",
+          "reason": "1 fresh view(s) weighed",
+          "state": "contradicted"
+        }
+      ],
+      "principal_issuer": "local",
+      "principal_subject": "oss-verdict-cli",
+      "redo_reason": null,
+      "revises": null,
+      "revision": 1,
+      "runner_id": "oss-verdict-cli att-<attempt>",
+      "tenant_id": "local"
+    }
+  },
+  "predicateType": "https://github.com/gethamster/oss-verdict/blob/main/docs/verdict-predicate-v1.md",
+  "subject": [
+    {
+      "digest": {
+        "ossVerdictManifestSha256": "5c95269cda2e761a55577059c29f7c45f0504aa4afc266ed0aa0714597e5e6f9"
+      },
+      "name": "p"
+    }
+  ]
+}
