@@ -13,8 +13,9 @@
 # size-limited Linux containers (see linux.sh and box.sh).
 #
 # Version 2 is version 1 moved into the repository: the scenarios find the
-# repository from their own path, and longest-first, whose claim has
-# wall-clock bounds, no longer blocks a verdict.
+# repository from their own path, and longest-first shows that the longest
+# check no longer waits from the order the checks start in, not from how
+# long the run took.
 # The scenarios use their own scratch folders; the container scenarios hold
 # the docker lock and the timed runs the timing lock, so they may run at once.
 project = "oss-verdict"
@@ -56,13 +57,11 @@ inputs = ["docs/cli.md", ".oss-verdict/changes/scheduling/documented.sh"]
 
 [[obligation]]
 id = "longest-first"
-claim = "Under parallel = true checks start longest first, by how long each took when last recorded for this contract in the store (any environment); checks with no recorded time first, in contract order; ties in contract order. Without parallel, contract order. On a SQLite store, checks a, b, c of 1 s and d of 3 s: p1 (--jobs 2, no history) starts a and b first; p2 (--jobs 2, history) takes under 3.6 s and at least 0.4 s less than p1, with its evidence in contract order; p3 (--jobs 1) starts d, a, b, c. Without parallel, q1 and q2 (--jobs 2) start a, b, c, d. With --store memory (no history), a, b, c, d. With a failing after 0.5 s, r1 (--jobs 2 --fail-fast) records only a, and r2 (--jobs 1) starts b, c, d, then a. Every run but r1 and r2 accepts; those reject."
-falsifier = "A run starts its checks in another order (main: contract order always, so p2 takes about as long as p1 and p3 starts a, b, c, d), p2 is not faster, the evidence is out of contract order, or a run ends otherwise."
+claim = "Under parallel = true checks start longest first, by how long each took when last recorded for this contract in the store (any environment); checks with no recorded time first, in contract order; ties in contract order. Without parallel, contract order. On a SQLite store, checks a, b, c of 1 s and d of 3 s: p1 (--jobs 2, no history) starts a and b first; p2 (--jobs 2, history) starts d and a first, at once, then b, then c, with its evidence in contract order; p3 (--jobs 1) starts d, a, b, c. Without parallel, q1 and q2 (--jobs 2) start a, b, c, d. With --store memory (no history), a, b, c, d. With a failing after 0.5 s, r1 (--jobs 2 --fail-fast) records only a, and r2 (--jobs 1) starts b, c, d, then a. Every run but r1 and r2 accepts; those reject."
+falsifier = "A run starts its checks in another order (main: contract order always, so p2 starts a and b first and p3 starts a, b, c, d), the evidence is out of contract order, or a run ends otherwise."
 check = "longest-first"
 kind = "outcome"
 origin = "maintainer_request"
-mandatory = false
-limitations = "Its bounds on p2's time (under 3.6 s, 0.4 s less than p1) are wall-clock time, which a loaded machine can miss with no fault in the files, so it does not block a verdict."
 
 [[obligation]]
 id = "retry-oom"

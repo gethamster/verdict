@@ -18,8 +18,7 @@
 # Version 2 is version 1 moved into the repository: the scenarios find the
 # repository from their own path, jobs-recorded's contract says
 # `parallel = true` (without it checks now run one at a time), and
-# store-password, whose claim has a wall-clock bound, no longer blocks a
-# verdict.
+# store-password no longer bounds how long a refusal takes.
 project = "oss-verdict"
 thread = "check-env"
 version = 2
@@ -66,13 +65,11 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "store-password"
-claim = "run refuses a password on its command line. With nothing listening on 127.0.0.1:1 and one check that writes a marker: `run --store` with postgres://u:PW@127.0.0.1:1/db, postgresql://u:PW@…, postgres://u@…/db?password=PW and postgres://u@…/db?sslmode=disable&password=PW each exits 3 within 10 s, its stderr holds `--store` and `password` (any case), PW is in neither stdout nor stderr, and the check did not run. As on main: `run --store postgres://u@127.0.0.1:1/db` (no password) exits 4 with no `password` on stderr; $OSS_VERDICT_STORE=postgres://u:PW@127.0.0.1:1/db with no flag exits 4 without printing PW; `run --server http://u:PW@127.0.0.1:1` exits 3 without printing PW; and in none of them did the check run."
+claim = "run refuses a password on its command line. With nothing listening on 127.0.0.1:1 and one check that writes a marker: `run --store` with postgres://u:PW@127.0.0.1:1/db, postgresql://u:PW@…, postgres://u@…/db?password=PW and postgres://u@…/db?sslmode=disable&password=PW each exits 3, its stderr holds `--store` and `password` (any case), PW is in neither stdout nor stderr, and the check did not run. As on main: `run --store postgres://u@127.0.0.1:1/db` (no password) exits 4 with no `password` on stderr; $OSS_VERDICT_STORE=postgres://u:PW@127.0.0.1:1/db with no flag exits 4 without printing PW; `run --server http://u:PW@127.0.0.1:1` exits 3 without printing PW; and in none of them did the check run."
 falsifier = "A --store URL with a password is not refused (main: exit 4, after trying to connect), is refused without naming --store and password, prints PW or lets the check run; or a case kept as on main changes."
 check = "store-password"
 kind = "outcome"
 origin = "maintainer_request"
-mandatory = false
-limitations = "Its bound of 10 s is wall-clock time, which a loaded machine can miss with no fault in the files, so it does not block a verdict."
 
 [[obligation]]
 id = "jobs-recorded"

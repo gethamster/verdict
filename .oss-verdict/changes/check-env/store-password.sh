@@ -4,7 +4,7 @@
 # marker outside the judged files. Nothing listens on 127.0.0.1:1.
 # Refused: `run --store` with postgres://u:PW@…, postgresql://u:PW@…,
 # postgres://u@…?password=PW and postgres://u@…?sslmode=disable&password=PW.
-# Each exits 3 within 10 s, its stderr has `--store` and `password` (any
+# Each exits 3, its stderr has `--store` and `password` (any
 # case), PW is in neither stdout nor stderr, and the check did not run.
 # Not refused, as on main: `run --store postgres://u@127.0.0.1:1/db` (no
 # password) exits 4 (nothing answers) with no `password` on stderr;
@@ -28,8 +28,6 @@ outcome() {
   if [ "${3:-}" = refused ]; then
     grep -q -e '--store' "$W/$oname.err" || fail "$oname: stderr does not name --store"
     grep -qi 'password' "$W/$oname.err" || fail "$oname: stderr does not say password"
-    python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 10 else 1)' "$SECS" \
-      || fail "$oname: took ${SECS}s, want under 10 s"
   fi
 }
 

@@ -7,9 +7,9 @@
 # below is its own environment id on the same files, SQLite store; checks log
 # their start and end.
 # (1) Project p, parallel = true: a, b, c of 1 s and d of 3 s, in that order.
-#     p1 (--jobs 2, no history): starts a and b first (contract order) and
-#     takes about 4 s. p2 (--jobs 2, history from p1): takes under 3.6 s and
-#     at least 0.4 s less than p1, since d starts at once. p3 (--jobs 1):
+#     p1 (--jobs 2, no history): starts a and b first (contract order), so
+#     d waits behind them. p2 (--jobs 2, history from p1): d and a start first, at once
+#     (their stamps in either order), then b, then c. p3 (--jobs 1):
 #     starts d, a, b, c. Each accepts, and in p2 the evidence (by id) is in
 #     contract order.
 # (2) Project q, without parallel, the same checks: q1 then q2 (--jobs 2,
@@ -49,11 +49,10 @@ order() {
 run() { rname=$1; shift; cli "$rname" --lock "$OV" run -q "$@"; }
 
 # (1)
-run p1 --store "sqlite://$STORE" --env p1 --jobs 2 "$P"; order p1 0 -; p1s=$SECS
+run p1 --store "sqlite://$STORE" --env p1 --jobs 2 "$P"; order p1 0 -
 case "$got" in a,b,*|b,a,*) ;; *) fail "p1 started $got, want a and b first (contract order)" ;; esac
-run p2 --store "sqlite://$STORE" --env p2 --jobs 2 "$P"; order p2 0 -; p2s=$SECS
-python3 -I -c 'import sys; a, b = float(sys.argv[1]), float(sys.argv[2]); sys.exit(0 if b < 3.6 and b <= a - 0.4 else 1)' "$p1s" "$p2s" \
-  || fail "p2 took ${p2s}s (p1 ${p1s}s), want under 3.6 s and at least 0.4 s less than p1"
+run p2 --store "sqlite://$STORE" --env p2 --jobs 2 "$P"; order p2 0 -
+case "$got" in d,a,b,c|a,d,b,c) ;; *) fail "p2 started $got, want d and a first (d took longest), then b, then c" ;; esac
 run p3 --store "sqlite://$STORE" --env p3 --jobs 1 "$P"; order p3 0 d,a,b,c
 evorder=$(python3 -I -c 'import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
