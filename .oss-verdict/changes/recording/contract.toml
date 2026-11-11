@@ -17,11 +17,15 @@
 # Version 2 is version 1 moved into the repository: the scenarios find the
 # repository from their own path, and old-service builds the older server
 # from the repository's history instead of using a kept binary.
+# Version 3 adds lost-reply: accepted work came back with a run that, when
+# the reply to its one write was lost, said the service was unavailable (or
+# that another run issued the verdict first) although its own verdict had
+# been stored.
 # The scenarios use their own scratch folders, stores, ports and containers,
 # so they may run at once.
 project = "oss-verdict"
 thread = "recording"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -79,6 +83,14 @@ expect = "PASS"
 timeout_secs = 600
 files = [".oss-verdict/changes/recording/documented.sh"]
 inputs = ["docs/cli.md", "docs/server.md", ".oss-verdict/changes/recording/documented.sh"]
+
+[[check]]
+id = "lost-reply"
+run = "./.oss-verdict/changes/recording/lost-reply.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/recording/lost-reply.sh", ".oss-verdict/changes/recording/drop-proxy.py", ".oss-verdict/lib/lib.sh", ".oss-verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".oss-verdict/lib", ".oss-verdict/changes/recording"]
 
 [[obligation]]
 id = "one-write"
@@ -138,3 +150,11 @@ falsifier = "A paragraph is missing."
 check = "documented"
 kind = "outcome"
 origin = "maintainer_request"
+
+[[obligation]]
+id = "lost-reply"
+claim = "A run whose reply is lost still reports its own verdict. Through a proxy that passes the run's POST /v1/runs to the judged server and then closes the connection without sending the reply back, `run --env e1` of a project with checks a and b exits 0 with the verdict on stdout, does not say another run issued the verdict, runs each check once, and leaves for e1 one attempt, two pieces of evidence and one verdict."
+falsifier = "The run exits other than 0 (main: 4, unavailable), says another run issued its verdict, runs a check twice, or the store holds more or less than one attempt, two pieces of evidence and one verdict."
+check = "lost-reply"
+kind = "outcome"
+origin = "boomerang"
