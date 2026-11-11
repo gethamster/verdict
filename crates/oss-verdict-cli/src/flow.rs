@@ -24,7 +24,9 @@
 //! records, in one request, a fresh attempt, one piece of evidence per
 //! obligation, in the contract's order, and the verdict, which weighs only
 //! that evidence. The service stores all of it or, when another run issued
-//! (or redid) the verdict first, none of it. A service too old to record a run this way
+//! (or redid) the verdict first, none of it. When the reply is lost, the
+//! request is sent again as it was, which stores nothing twice, and the
+//! verdict read back is this run's when it names this run's attempt. A service too old to record a run this way
 //! is refused before any check runs. How many checks
 //! ran at once is recorded with the evidence and, above one, as a limitation
 //! of the verdict. With
@@ -772,38 +774,52 @@ async fn judge(
         redo: redo.clone(),
     };
     let what = "recording the run";
-    // A conflict (or a replay, which this run never sends) means another run
-    // issued the verdict for these files first, or redid it first, and
-    // nothing of this run was stored. `Err` then; otherwise the ids of the evidence stored.
-    let stored_ids: std::result::Result<BTreeSet<i64>, Error> =
-        match api.post("/v1/runs", &request, what).await? {
-            crate::api::Written::Done(reply) if reply["replayed"] != true => {
-                let run: StoredRun = parse(&reply, what)?;
-                Ok(run.evidence.iter().map(|e| e.id).collect())
-            }
-            crate::api::Written::Done(_) => Err(Error::Protocol {
-                what,
-                detail: "the run was recorded but its verdict cannot be read back".into(),
-            }),
-            crate::api::Written::Conflict(message) => Err(Error::Api {
-                what,
-                status: 409,
-                code: "conflict".into(),
-                message,
-            }),
-        };
+    let recorded = match api.post("/v1/runs", &request, what).await? {
+        crate::api::Written::Done(reply) if reply["replayed"] != true => {
+            let run: StoredRun = parse(&reply, what)?;
+            Recorded::Now(run.evidence.iter().map(|e| e.id).collect())
+        }
+        crate::api::Written::Done(_) => Recorded::Earlier,
+        crate::api::Written::Conflict(message) => Recorded::Refused(Error::Api {
+            what,
+            status: 409,
+            code: "conflict".into(),
+            message,
+        }),
+    };
     let Some(record) = get_verdict(api, p, artifact.digest(), &opts.env).await? else {
         // With no verdict to show, a refused run was refused for another
         // reason, which is the error.
-        return Err(stored_ids.err().unwrap_or(Error::Protocol {
-            what,
-            detail: "the verdict was issued but cannot be read back".into(),
-        }));
+        return Err(match recorded {
+            Recorded::Refused(e) => e,
+            Recorded::Now(_) => Error::Protocol {
+                what,
+                detail: "the verdict was issued but cannot be read back".into(),
+            },
+            Recorded::Earlier => Error::Protocol {
+                what,
+                detail: "the run was recorded but its verdict cannot be read back".into(),
+            },
+        });
     };
     let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
-    match stored_ids {
-        Ok(ids) => settle(&mut r, &ids),
-        Err(_) if redo.is_some() => {
+    // Without the reply that lists what was stored, the verdict itself says
+    // whose it is: this run's names this run's attempt.
+    let recorded_earlier = matches!(recorded, Recorded::Earlier);
+    let stored = match recorded {
+        Recorded::Now(ids) => Some(ids),
+        Recorded::Earlier | Recorded::Refused(_) => own_evidence(&r, &request),
+    };
+    match (stored, recorded_earlier, &redo) {
+        (Some(ids), _, _) => settle(&mut r, &ids),
+        (None, true, _) => {
+            r.settled = false;
+            r.notes.push(format!(
+                "this run was recorded, and another run has redone the verdict for these files                  in {} since, so this run does not settle the verdict shown, which is the                  newest revision: the run exits {EXIT_UNDECIDED}.",
+                opts.env
+            ));
+        }
+        (None, false, Some(_)) => {
             r.settled = false;
             r.notes.push(format!(
                 "another run redid the verdict for these files in {} first, so nothing of this \
@@ -812,7 +828,7 @@ async fn judge(
                 opts.env
             ));
         }
-        Err(_) => {
+        (None, false, None) => {
             r.settled = false;
             r.notes.push(format!(
                 "another run issued the verdict for these files in {} first, so nothing of this \
@@ -824,6 +840,31 @@ async fn judge(
         }
     }
     Ok(r)
+}
+
+/// What the service said about the one request a run records with.
+enum Recorded {
+    /// Stored by this request: the ids of the evidence.
+    Now(BTreeSet<i64>),
+    /// Stored by the same request sent earlier, whose reply was lost. The
+    /// reply to a request sent again says only that.
+    Earlier,
+    /// Not stored by this request, because the files already have a verdict
+    /// (or, for a redo, a newer one). That verdict is another run's, or this
+    /// run's own, stored by an earlier request whose reply was lost.
+    Refused(Error),
+}
+
+/// The ids of the evidence this run stored, when the verdict in `r` is the
+/// one `request` asked for: it names this run's attempt, which is new for
+/// every run, and cites only that attempt's evidence. `None` when the
+/// verdict is another run's.
+fn own_evidence(r: &Report, request: &RecordRunRequest) -> Option<BTreeSet<i64>> {
+    let own = r.verdict.verdict.runner_id == request.runner_id
+        && r.evidence
+            .iter()
+            .all(|e| e.evidence.attempt_id == request.attempt.id);
+    own.then(|| r.evidence.iter().map(|e| e.id).collect())
 }
 
 /// The observation key holding a check's inputs digest.
