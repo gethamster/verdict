@@ -1,0 +1,82 @@
+# The release build follows the release service's recipe convention, so the
+# service, and a product that ships oss-verdict inside its own artifact, can
+# take it like any other component: a whole release.json, a build that takes
+# platform, source and variables, raw binaries beside an archive laid out as
+# bin/ and LICENSE, linux/amd64 and linux/arm64, images named by digest, and
+# the binaries run once before the build returns.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds.
+# The two builds share Dagger's engine and compile for a long time; they and
+# the other scenarios keep to their own scratch folders, so they may run at
+# once.
+project = "oss-verdict"
+thread = "release-recipe"
+version = 1
+parallel = true
+
+[[check]]
+id = "recipe"
+run = "./.oss-verdict/changes/release-recipe/recipe.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".oss-verdict/changes/release-recipe/recipe.sh"]
+inputs = ["release.json", ".dagger", "dagger.json", "rust-toolchain.toml", ".oss-verdict/changes/release-recipe/recipe.sh"]
+
+[[check]]
+id = "build-amd64"
+run = "./.oss-verdict/changes/release-recipe/build.sh linux/amd64"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/release-recipe/build.sh"]
+inputs = ["crates", "contract", "skills", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", ".dagger", "dagger.json", ".oss-verdict/changes/release-recipe/build.sh"]
+
+[[check]]
+id = "build-arm64"
+run = "./.oss-verdict/changes/release-recipe/build.sh linux/arm64"
+expect = "PASS"
+timeout_secs = 7200
+files = [".oss-verdict/changes/release-recipe/build.sh"]
+inputs = ["crates", "contract", "skills", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", ".dagger", "dagger.json", ".oss-verdict/changes/release-recipe/build.sh"]
+
+[[check]]
+id = "documented"
+run = "./.oss-verdict/changes/release-recipe/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".oss-verdict/changes/release-recipe/documented.sh"]
+inputs = ["docs/releasing.md", ".agent/skills/release", "AGENTS.md", ".oss-verdict/changes/release-recipe/documented.sh"]
+
+[[obligation]]
+id = "recipe"
+claim = "release.json declares the module, `build`, the check `test`, `variables_argument` and source_paths that exist. `build` and `test` take platform, source and variables. Every image the module starts from is a constant, and the toolchain and the smoke image are named by digest; the toolchain constant is rust-toolchain.toml's channel. The build refuses a variable naming a setting the recipe owns, variables that are not an object of strings, and an unknown platform, each before compiling anything."
+falsifier = "A field is missing or names a file that does not exist, a function lacks an argument, an image is named by tag alone, or a refused build runs (main: no checks, variables_argument or source_paths; `build` takes no variables; rust:1.85.1-bookworm by tag)."
+check = "recipe"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Read from the files and from Dagger's refusals; the release service itself is not run. The images of the services the tests talk to are named by tag."
+
+[[obligation]]
+id = "linux-amd64"
+claim = "`build --platform linux/amd64` with a variables object returns exactly oss-verdict, oss-verdict-server, LICENSE and verdict-linux-amd64.tar.gz. The archive holds bin/oss-verdict, bin/oss-verdict-server and LICENSE, with the bytes of the files beside it, owner 0 and time 0. Both binaries are x86-64 ELF executables, and the build ran them on linux/amd64 before returning."
+falsifier = "The build fails, returns another set of files, or the archive is laid out otherwise (main: only the archive, with the binaries at its top level)."
+check = "build-amd64"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "linux-arm64"
+claim = "The same for `build --platform linux/arm64`: verdict-linux-arm64.tar.gz, AArch64 ELF executables, run on linux/arm64 before the build returns."
+falsifier = "The build fails or returns anything else (main: `Unsupported release platform: linux/arm64`)."
+check = "build-arm64"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "On a host that is not arm64 the binaries are run under emulation."
+
+[[obligation]]
+id = "documented"
+claim = "docs/releasing.md describes the recipe, the build's output and layout, both Linux platforms, images by digest and that a tag does nothing; a `release` skill in .agent/skills says how to change the build without breaking the convention, and AGENTS.md lists it."
+falsifier = "A paragraph or the skill is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

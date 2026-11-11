@@ -3,13 +3,13 @@
 
     scripts/package-release.py --target aarch64-apple-darwin --output dist-native/verdict-darwin-arm64.tar.gz
     scripts/package-release.py --target x86_64-pc-windows-gnu --bin oss-verdict --bin oss-verdict-server \
-        --output /out/verdict-windows-amd64.zip
+        --output /output/verdict-windows-amd64.zip
 
 The binaries (`--bin`, default `oss-verdict`) are read from $CARGO_TARGET_DIR
-(default `target`)/TARGET/release. A .tar.gz holds them and `LICENSE` exactly
-as the Linux build packs them (GNU tar, owner 0, mtime 0, gzip without a name
-or time); a .zip holds the `.exe` files and `LICENSE`. Packing the same
-binaries again gives the same bytes.
+(default `target`)/TARGET/release. Every archive holds them under `bin/`, and
+`LICENSE` beside it, as the Linux build's does: a .tar.gz with owner 0, mtime
+0 and gzip without a name or time; a .zip with the `.exe` files. Packing the
+same binaries again gives the same bytes.
 """
 import argparse
 import gzip
@@ -23,7 +23,7 @@ ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
 
 def members(binaries):
-    return [(path.name, path, 0o755) for path in binaries] + [('LICENSE', Path('LICENSE'), 0o644)]
+    return [('bin/' + path.name, path, 0o755) for path in binaries] + [('LICENSE', Path('LICENSE'), 0o644)]
 
 
 def write_tar_gz(entries, output):
