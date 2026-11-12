@@ -205,6 +205,7 @@ mod tests {
             tenant: "local".into(),
             contract: ContractFile::parse(&template(kind, "my-project")).unwrap(),
             file: FILE.into(),
+            source: None,
         }
         .digest()
         .unwrap()
