@@ -9,8 +9,8 @@
 #    model, the variable still gives the harness.
 #  - d: `--harness only`: the harness alone; the model is absent.
 #  - e: both variables set but empty: as not given, both absent.
-#  - g: a label of exactly 200 bytes, and one with spaces around it, are
-#    recorded as given.
+#  - g: a label of exactly 200 bytes with spaces around it is recorded, and
+#    so is `--harness " padded "`: each without the spaces around it.
 #  - h: `run --all --model am` on a project with a change contract: each
 #    contract's attempt holds the label.
 # No run sets model_provider.
@@ -39,8 +39,8 @@ same d "model=None harness='only' provider=None" "$(attempts "$W/d.db")"
 judged e OSS_VERDICT_MODEL= OSS_VERDICT_HARNESS= --
 same e "model=None harness=None provider=None" "$(attempts "$W/e.db")"
 LONG=$(python3 -I -c 'print("x" * 200)')
-judged g -- --model "$LONG" --harness " padded "
-same g "model='$LONG' harness=' padded ' provider=None" "$(attempts "$W/g.db")"
+judged g -- --model "  $LONG " --harness " padded "
+same g "model='$LONG' harness='padded' provider=None" "$(attempts "$W/g.db")"
 
 project "$W/h"
 check b true | mk "$W/h" .oss-verdict/changes/one/contract.toml one

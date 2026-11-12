@@ -63,7 +63,7 @@ inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".oss-verdict/changes/mo
 
 [[obligation]]
 id = "recorded"
-claim = "`run --model NAME --harness NAME` records the labels on the attempt the run makes: the model as its model_version, the harness as its toolset_version, as given. Without a flag, OSS_VERDICT_MODEL and OSS_VERDICT_HARNESS give them; a flag wins over its variable; a variable that is empty gives none. Either may be given alone, and with --all every contract's attempt holds them."
+claim = "`run --model NAME --harness NAME` records the labels on the attempt the run makes: the model as its model_version, the harness as its toolset_version, each with the whitespace around it removed and otherwise as given. Without a flag, OSS_VERDICT_MODEL and OSS_VERDICT_HARNESS give them; a flag wins over its variable; a variable that is empty gives none. Either may be given alone, and with --all every contract's attempt holds them."
 falsifier = "A label given by flag or variable is not on the attempt, is in another field, or is changed; a variable wins over its flag (main: --model is not an option, and every attempt has the fields empty)."
 check = "recorded"
 kind = "outcome"
@@ -71,7 +71,7 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "labels"
-claim = "A label that is blank, longer than 200 bytes or holds a control character, from a flag or a variable, stops the run with exit 3 and one line on stderr, before any check runs and with nothing recorded. A run given no label records an attempt with no model and no harness, `show` after it prints no Attempt row, and `run` prints the same with labels as without."
+claim = "A label that, with the whitespace around it removed, is blank, longer than 200 bytes or holds a control character, from a flag or a variable, stops the run with exit 3 and one line on stderr, before any check runs and with nothing recorded. A run given no label records an attempt with no model and no harness, `show` after it prints no Attempt row, and `run` prints the same with labels as without."
 falsifier = "A bad label is recorded, a check runs before it is refused, the refusal is not exit 3 with one line, or a run without labels records or prints something new."
 check = "labels"
 kind = "outcome"

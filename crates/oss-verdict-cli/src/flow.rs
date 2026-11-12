@@ -211,8 +211,9 @@ const LABEL_MAX: usize = 200;
 
 /// The label given for the work a run judges, when one is: `given` (from
 /// `flag`, `--model` or `--harness`) if given, else `$var` unless it is
-/// unset or empty. A label is recorded as it is given, so it must say
-/// something, in at most [`LABEL_MAX`] bytes and with no control character.
+/// unset or empty. A label is recorded without the whitespace around it, so
+/// that ` x ` and `x` are one label; what is left must say something, in at
+/// most [`LABEL_MAX`] bytes and with no control character.
 pub fn label(flag: &str, var: &str, given: Option<String>) -> Result<Option<String>> {
     let (from, value) = match (given, std::env::var_os(var)) {
         (Some(v), _) => (flag.to_owned(), v),
@@ -220,14 +221,15 @@ pub fn label(flag: &str, var: &str, given: Option<String>) -> Result<Option<Stri
         (None, Some(v)) => (format!("${var}"), v.to_string_lossy().into_owned()),
         (None, None) => return Ok(None),
     };
-    let problem = if value.trim().is_empty() {
+    let value = value.trim();
+    let problem = if value.is_empty() {
         "is blank".to_owned()
     } else if value.len() > LABEL_MAX {
         format!("is {} bytes long", value.len())
     } else if value.chars().any(char::is_control) {
         "holds a control character".to_owned()
     } else {
-        return Ok(Some(value));
+        return Ok(Some(value.to_owned()));
     };
     Err(Error::Usage(format!(
         "{from} takes a label of 1 to {LABEL_MAX} bytes with no control characters, and this \
@@ -1714,6 +1716,10 @@ mod tests {
             Some("model-x 2 (high)")
         );
         assert_eq!(label(&"x".repeat(200)).unwrap().map(|l| l.len()), Some(200));
+        // The whitespace around a label is not part of it, or of its length.
+        assert_eq!(label(" padded\t\n").unwrap().as_deref(), Some("padded"));
+        let padded = format!("  {}  ", "x".repeat(200));
+        assert_eq!(label(&padded).unwrap().map(|l| l.len()), Some(200));
         for bad in [
             "",
             "  ",
