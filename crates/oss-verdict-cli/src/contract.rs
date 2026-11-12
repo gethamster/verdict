@@ -30,6 +30,9 @@ pub const FILE: &str = ".oss-verdict/contract.toml";
 pub const CHANGES: &str = ".oss-verdict/changes";
 /// A change contract's file name in its folder.
 pub const CHANGE_FILE: &str = "contract.toml";
+/// The line that opens the block holding the contract in a Markdown
+/// document. A line of three backticks closes it.
+pub const DOCUMENT_BLOCK: &str = "```toml oss-verdict-contract";
 
 /// A parsed and validated contract file. [`ContractFile::parse`] is the only
 /// way to make one.
@@ -373,6 +376,9 @@ pub struct Project {
     /// The contract file, as messages name it: from the project folder for
     /// the standing contract and the change contracts.
     pub file: String,
+    /// The SHA-256, in hex, of the Markdown document the contract was read
+    /// from; none for a TOML file.
+    pub source: Option<String>,
 }
 
 /// A listed file that no longer is the one frozen with its contract.
@@ -392,16 +398,33 @@ impl Project {
         Ok(p)
     }
 
-    /// A project whose contract file lives elsewhere.
+    /// A project whose contract file lives elsewhere. A file whose name ends
+    /// in `.md` is a Markdown document that holds the contract
+    /// ([`Project::from_document`]).
     pub fn load_from(dir: &Path, path: &Path, tenant: &str) -> Result<Self> {
         segment_ok("tenant", tenant).map_err(Error::Usage)?;
+        let name = path.display().to_string();
+        if is_document(path) {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| Error::Usage(format!("cannot read {name}: {e}")))?;
+            return Self::from_document(dir, &text, &name, tenant);
+        }
         let text = std::fs::read_to_string(path).map_err(|e| {
             Error::Usage(format!(
-                "cannot read {}: {e}. Create one with `oss-verdict init`.",
-                path.display()
+                "cannot read {name}: {e}. Create one with `oss-verdict init`."
             ))
         })?;
-        Self::from_text(dir, &text, &path.display().to_string(), tenant)
+        Self::from_text(dir, &text, &name, tenant)
+    }
+
+    /// A project whose contract is the one [`DOCUMENT_BLOCK`] block of the
+    /// Markdown document `text`, read as a contract file's text is. `source`
+    /// is the SHA-256 of the whole document.
+    pub fn from_document(dir: &Path, text: &str, name: &str, tenant: &str) -> Result<Self> {
+        let block = document_block(text).map_err(|e| Error::Usage(format!("{name}: {e}")))?;
+        let mut p = Self::from_text(dir, &block, name, tenant)?;
+        p.source = Some(hex::encode(Sha256::digest(text.as_bytes())));
+        Ok(p)
     }
 
     /// The standing contract, then every change contract in the order of
@@ -456,6 +479,7 @@ impl Project {
             tenant: tenant.to_owned(),
             contract,
             file: name.to_owned(),
+            source: None,
         })
     }
 
@@ -686,6 +710,70 @@ fn hash_listed(dir: &Path, path: &str) -> std::result::Result<String, String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Whether a contract file is a Markdown document: its name ends in `.md`.
+pub fn is_document(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "md")
+}
+
+/// A line that opens a fenced code block: the fence's character and length.
+/// Up to three spaces may come before it.
+fn fence(line: &str) -> Option<(char, usize)> {
+    let rest = line.trim_start_matches(' ');
+    let c = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = rest.chars().take_while(|x| *x == c).count();
+    // Backticks after a backtick fence make the line inline code, not a fence.
+    let fenced =
+        line.len() - rest.len() <= 3 && len >= 3 && !(c == '`' && rest[len..].contains('`'));
+    fenced.then_some((c, len))
+}
+
+/// The contract in the Markdown document `text`: what its one
+/// [`DOCUMENT_BLOCK`] block holds, after an empty line for each line of the
+/// document before it, so a TOML error names the document's own line. Other
+/// fenced blocks are skipped whole. An error says what is wrong with the
+/// document, to follow its name.
+fn document_block(text: &str) -> std::result::Result<String, String> {
+    let mut found = Vec::new();
+    // The open block's fence, and its text so far when it is the contract's.
+    let mut open: Option<((char, usize), Option<String>)> = None;
+    for (at, line) in text.split_inclusive('\n').enumerate() {
+        let bare = line.trim_end();
+        match &mut open {
+            None => {
+                if let Some(opened) = fence(bare) {
+                    let ours = bare == DOCUMENT_BLOCK;
+                    open = Some((opened, ours.then(|| "\n".repeat(at + 1))));
+                }
+            }
+            Some(((c, len), body)) => {
+                let closes = bare.trim_start_matches(' ').chars().all(|x| x == *c)
+                    && fence(bare).is_some_and(|(_, n)| n >= *len);
+                if closes {
+                    found.extend(body.take());
+                    open = None;
+                } else if let Some(body) = body {
+                    body.push_str(line);
+                }
+            }
+        }
+    }
+    if matches!(open, Some((_, Some(_)))) {
+        return Err(format!(
+            "its {DOCUMENT_BLOCK} block is not closed: no ``` line follows it"
+        ));
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!(
+            "holds no contract: a Markdown document's contract is its one block that opens \
+             with the line {DOCUMENT_BLOCK}"
+        )),
+        n => Err(format!(
+            "holds {n} {DOCUMENT_BLOCK} blocks: a Markdown document holds one contract"
+        )),
+    }
+}
+
 /// The change contracts in the project folder `dir`, as paths from it, in
 /// the order of their folders' names. Files beside the folders are not
 /// contracts; a folder without a contract is refused.
@@ -830,6 +918,7 @@ mod tests {
             tenant: "local".into(),
             contract: ContractFile::parse(&rust_template()).unwrap(),
             file: FILE.into(),
+            source: None,
         }
     }
 
@@ -1020,6 +1109,57 @@ mod tests {
     }
 
     #[test]
+    fn a_markdown_document_holds_its_contract_in_one_block() {
+        let toml = rust_template();
+        let doc = |blocks: &[&str]| {
+            let mut text = String::from("# Scope\n\nWhat is built.\n\n```toml\nx = 1\n```\n");
+            for block in blocks {
+                text += &format!("\n{DOCUMENT_BLOCK}\n{block}```\n\nMore.\n");
+            }
+            text
+        };
+        let load = |text: &str| Project::from_document(Path::new("."), text, "scope.md", "local");
+        // The block is the contract file: the same digest, and the document's hash.
+        let text = doc(&[&toml]);
+        let p = load(&text).unwrap();
+        assert_eq!(p.digest().unwrap(), template().digest().unwrap());
+        assert_eq!(p.source, Some(hex::encode(Sha256::digest(text.as_bytes()))));
+        assert_eq!(template().source, None);
+        // CRLF line ends, and a block inside a longer fence, which is not one.
+        let crlf = load(&text.replace('\n', "\r\n")).unwrap();
+        assert_eq!(crlf.digest().unwrap(), p.digest().unwrap());
+        let quoted = format!("````md\n{DOCUMENT_BLOCK}\nnot = \"it\"\n```\n````\n{text}");
+        assert_eq!(
+            load(&quoted).unwrap().digest().unwrap(),
+            p.digest().unwrap()
+        );
+        // A TOML error names the document's line: `x` is on line 10.
+        let e = load(&doc(&["x = \n"])).unwrap_err().to_string();
+        assert!(e.starts_with("scope.md: ") && e.contains("line 10"), "{e}");
+        for (text, why) in [
+            (doc(&[]), "holds no contract"),
+            (doc(&[&toml, &toml]), "holds 2 "),
+            (format!("{DOCUMENT_BLOCK}\n{toml}"), "is not closed"),
+            (
+                format!("{DOCUMENT_BLOCK} \n{toml}```\n```toml oss-verdict-contract x\n```\n"),
+                "",
+            ),
+        ] {
+            match load(&text) {
+                Err(Error::Usage(e)) if why.is_empty() => panic!("{e}"),
+                Err(Error::Usage(e)) => {
+                    assert!(e.starts_with("scope.md: ") && e.contains(why), "{e}");
+                    assert_eq!(e.lines().count(), 1, "{e}");
+                }
+                Ok(_) => assert!(why.is_empty(), "accepted: {why}"),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(is_document(Path::new("docs/scope.md")));
+        assert!(!is_document(Path::new("contract.toml")) && !is_document(Path::new("md")));
+    }
+
+    #[test]
     fn contracts_live_at_the_standing_path_and_one_folder_per_change() {
         for path in [FILE, ".oss-verdict/changes/one/contract.toml"] {
             assert!(is_contract_path(path), "{path}");
@@ -1069,6 +1209,7 @@ mod tests {
                 tenant: "local".into(),
                 contract,
                 file: FILE.into(),
+                source: None,
             })
         };
         let digest = |limitations: &str| with(limitations).unwrap().digest().unwrap();

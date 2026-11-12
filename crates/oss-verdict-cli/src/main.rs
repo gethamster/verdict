@@ -469,7 +469,9 @@ struct At {
         help_heading = "Advanced"
     )]
     tenant: String,
-    /// The contract file, if not .oss-verdict/contract.toml in DIR
+    /// The contract file, if not .oss-verdict/contract.toml in DIR. A file
+    /// named *.md is a Markdown document holding the contract in its one
+    /// "```toml oss-verdict-contract" block
     #[arg(
         long,
         value_name = "FILE",
@@ -599,6 +601,7 @@ async fn run(command: Command) -> Result<i32> {
             for p in &projects {
                 frozen = match flow::freeze(&api, p).await {
                     Ok(stored) => {
+                        contract_source(p);
                         let line = format!("{} {}\n", p.label(), stored.contract.digest);
                         emit(line.as_bytes(), "the frozen digest")
                     }
@@ -641,6 +644,7 @@ async fn run(command: Command) -> Result<i32> {
             }
             let projects = at.projects()?;
             let p = &projects[0];
+            contract_source(p);
             let env = flow::env_or_default(env)?;
             let api = at.connect(p).await?;
             let keeps_nothing = at.place()?.keeps_nothing();
@@ -708,7 +712,11 @@ async fn run(command: Command) -> Result<i32> {
                         let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
                         let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
                         let name = format!("{} in {rev}", path.display());
-                        vec![Project::from_text(&at.dir, &text, &name, &at.tenant)?]
+                        vec![if contract::is_document(&path) {
+                            Project::from_document(&at.dir, &text, &name, &at.tenant)?
+                        } else {
+                            Project::from_text(&at.dir, &text, &name, &at.tenant)?
+                        }]
                     };
                     // Off the async runtime, so a stop signal is still heard.
                     let (dir, rev) = (at.dir.clone(), rev.clone());
@@ -985,6 +993,14 @@ fn issued_or_not(
             "no verdict for these files in {env} yet. Run `oss-verdict run`, or pass --env to \
              show another environment's verdict."
         )),
+    }
+}
+
+/// Say, on stderr, which Markdown document the contract was read from and
+/// the SHA-256 of the whole document. Nothing for a TOML contract file.
+fn contract_source(p: &Project) {
+    if let Some(sha256) = &p.source {
+        eprintln!("oss-verdict: contract source: {} sha256:{sha256}", p.file);
     }
 }
 

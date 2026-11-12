@@ -130,6 +130,12 @@ Where the project keeps a contract per change (it has a `.oss-verdict/changes/` 
 
 **Never edit or delete a merged change contract,** or a script it lists: not yours from an earlier task, and not anyone else's. Those contracts are what later work is judged by, and a gate that runs `oss-verdict run --all --base <the target branch>` refuses work that drops one or changes one without a higher frozen version. If an old contract is wrong, or your task must change what it demands, stop and say so; a person decides, and a changed contract gets a new `version` that they freeze.
 
+## A contract inside a Markdown document
+
+When the contract is given to you inside a Markdown document, such as a scope document, pass the document itself: `oss-verdict freeze --contract scope.md`, then `oss-verdict run --contract scope.md`. The name must end in `.md`. The contract is the document's one fenced block that opens with the line ` ```toml oss-verdict-contract ` (exactly that, at the start of the line) and ends at the next ` ``` ` line; it is an ordinary contract, with the same digest as the same text in a `.toml` file. A document with no such block, more than one, or one that is not closed is exit 3.
+
+`freeze` and `run` then print one line on stderr, `oss-verdict: contract source: scope.md sha256:<64 hex>`: the SHA-256 of the whole document. Report it with the verdict, so the document that was approved can be told from an edited one. Never copy the block into a `.toml` file, and never edit the document after it was approved.
+
 ## Where records are kept
 
 - By default, in a SQLite file in your user data folder. Nothing needs to run.

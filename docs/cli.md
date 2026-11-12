@@ -4,7 +4,7 @@
 |---|---|
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
-| `oss-verdict freeze` | Freezes the contract, before the work. With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
+| `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). |
 | `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
@@ -53,6 +53,38 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - At least one obligation must be mandatory. Unknown fields are refused.
 - Defaults never change, so the same file always freezes to the same contract.
 - `init` picks the project's test command (`cargo test`, `go test ./...`, `pytest` or `npm test`). `cargo test` and `go test` pass when a project has no tests, so for Rust and Go it adds a second check, listing the tests without running them, that requires at least one test. For any other project it writes a check that fails until you set it.
+
+### A contract inside a Markdown document
+
+`--contract FILE` on `freeze`, `run` and `show` may name a Markdown document, such as a scope document, instead of a TOML file: a FILE whose name ends in `.md`. The contract is then what the document's one `toml oss-verdict-contract` block holds:
+
+````markdown
+# Redact the logs
+
+What is built, and why.
+
+```toml oss-verdict-contract
+project = "my-project"
+thread = "redact-logs"
+version = 1
+
+[[check]]
+id = "tests"
+run = "cargo test"
+
+[[obligation]]
+id = "tests-pass"
+claim = "The test suite passes."
+falsifier = "any test fails"
+check = "tests"
+```
+````
+
+- The block opens with a line that is exactly three backticks and `toml oss-verdict-contract`, at the start of the line, and ends at the next line of three backticks. Its text is read as a contract file is: the same text in a `.toml` file freezes to the same digest, and every rule above applies. A TOML error names the line in the document.
+- The document must hold exactly one such block. With none, more than one, or one that is never closed, the command exits 3 and says which, after the document's name. Other fenced blocks, such as a plain `toml` or `sh` one, are skipped whole.
+- `freeze` (once the contract is frozen) and `run` (before the checks start) print one line on stderr with the SHA-256 of the whole document, as `oss-verdict: contract source: FILE sha256:` and 64 hex digits, also with `-q` and `--brief`. FILE is the path as you gave it. So a document that was approved by its hash can be told from an edited one, and the text around the block cannot change unseen. `show` does not print the line. The hash is printed only: it is not part of the contract's digest and is not stored with the contract or the verdict.
+- The document is found as a TOML file is: it may be anywhere, inside or outside the project, and with `show --commit` it is a path inside the commit. `--all` reads only `contract.toml` files, so a document is used only when `--contract` names it.
+- A TOML contract file prints no such line: nothing changes for one.
 
 ## Freezing
 
