@@ -457,6 +457,21 @@ impl Project {
         Ok(all)
     }
 
+    /// The contracts of several contract files, each read as
+    /// [`Project::load_from`] reads it, in the order given. Every file is
+    /// read before any is used, so one that cannot be read or is not a
+    /// contract refuses them all. A file named twice is refused, as are two
+    /// contracts for one project and thread.
+    pub fn load_each(dir: &Path, paths: &[PathBuf], tenant: &str) -> Result<Vec<Self>> {
+        named_once(paths, true)?;
+        let all = paths
+            .iter()
+            .map(|path| Self::load_from(dir, path, tenant))
+            .collect::<Result<Vec<_>>>()?;
+        distinct(&all)?;
+        Ok(all)
+    }
+
     /// [`Project::load_all`] from contract files already read, for example
     /// from a commit: `(path from the project folder, text)` each, in any
     /// order. `origin` says where they came from in errors (` in REV`).
@@ -841,9 +856,32 @@ pub fn is_contract_path(path: &str) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
+/// Refuse a contract file that is named twice among `paths`: by the same
+/// path or, with `on_disk`, by two paths to one file.
+pub fn named_once(paths: &[PathBuf], on_disk: bool) -> Result<()> {
+    // A file that cannot be found is told apart by its path as given; reading it says why.
+    let file = |path: &PathBuf| match std::fs::canonicalize(path) {
+        Ok(file) if on_disk => file,
+        _ => path.clone(),
+    };
+    let mut seen: Vec<(PathBuf, &PathBuf)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = file(path);
+        if let Some((_, first)) = seen.iter().find(|(seen, _)| *seen == file) {
+            return Err(Error::Usage(format!(
+                "{} and {} are the same contract file. Pass each contract once.",
+                first.display(),
+                path.display()
+            )));
+        }
+        seen.push((file, path));
+    }
+    Ok(())
+}
+
 /// Refuse two contracts for one project and thread: they would be versions
 /// of each other, and only one could be frozen under a version.
-fn distinct(all: &[Project]) -> Result<()> {
+pub fn distinct(all: &[Project]) -> Result<()> {
     let mut seen: BTreeMap<(&str, &str), &str> = BTreeMap::new();
     for p in all {
         let key = (p.contract.project.as_str(), p.contract.thread.as_str());
@@ -1171,6 +1209,70 @@ mod tests {
         }
         assert!(is_document(Path::new("docs/scope.md")));
         assert!(!is_document(Path::new("contract.toml")) && !is_document(Path::new("md")));
+    }
+
+    #[test]
+    fn several_contract_files_are_each_a_contract_named_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, thread: &str| {
+            let toml =
+                rust_template().replace("thread = \"main\"", &format!("thread = \"{thread}\""));
+            assert!(
+                toml.contains(thread),
+                "the template has no thread to replace"
+            );
+            let path = dir.path().join(name);
+            let text = if is_document(&path) {
+                format!("# Doc\n\n{DOCUMENT_BLOCK}\n{toml}```\n")
+            } else {
+                toml
+            };
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (scope, decision, plain) = (
+            file("scope.md", "scope"),
+            file("decision.md", "decision"),
+            file("plain.toml", "plain"),
+        );
+        let load = |paths: &[&PathBuf]| {
+            let paths: Vec<PathBuf> = paths.iter().map(|p| (*p).clone()).collect();
+            Project::load_each(dir.path(), &paths, "local")
+        };
+        // In the order given, each as it loads alone.
+        let all = load(&[&decision, &plain, &scope]).unwrap();
+        let threads: Vec<&str> = all.iter().map(|p| p.contract.thread.as_str()).collect();
+        assert_eq!(threads, ["decision", "plain", "scope"]);
+        for (p, path) in all.iter().zip([&decision, &plain, &scope]) {
+            let alone = Project::load_from(dir.path(), path, "local").unwrap();
+            assert_eq!(p.digest().unwrap(), alone.digest().unwrap());
+            assert_eq!((&p.source, &p.file), (&alone.source, &alone.file));
+            assert_eq!(p.source.is_some(), is_document(path));
+        }
+        // What refused the files, which names every one of `named`.
+        let refused = |paths: &[&PathBuf], named: &[&PathBuf], why: &str| match load(paths) {
+            Err(Error::Usage(e)) => {
+                assert!(e.contains(why), "{e}");
+                for path in named {
+                    assert!(e.contains(&path.display().to_string()), "{e}");
+                }
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted: {why}"),
+        };
+        // The same file twice, also by another path to it.
+        refused(&[&scope, &scope], &[&scope], "same contract file");
+        let again = dir.path().join(".").join("scope.md");
+        refused(&[&scope, &again], &[&scope, &again], "same contract file");
+        // Two files for one project and thread.
+        let copy = file("copy.md", "scope");
+        refused(&[&scope, &copy], &[&scope, &copy], "thread `scope`");
+        // One bad file refuses them all.
+        let empty = dir.path().join("empty.md");
+        std::fs::write(&empty, "# Nothing\n").unwrap();
+        refused(&[&scope, &empty], &[&empty], "holds no contract");
+        let missing = dir.path().join("missing.md");
+        refused(&[&scope, &missing], &[&missing], "cannot read");
     }
 
     #[test]

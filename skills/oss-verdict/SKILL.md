@@ -140,6 +140,8 @@ When the contract is given to you inside a Markdown document, such as a scope do
 
 `freeze` and `run` then print one line on stderr, `oss-verdict: contract source: scope.md sha256:<64 hex>`: the SHA-256 of the whole document. Report it with the verdict, so the document that was approved can be told from an edited one. Never copy the block into a `.toml` file, and never edit the document after it was approved.
 
+When several documents apply, such as a scope document and its decision documents, pass `--contract` once per document, to `freeze` and then to `run`: `oss-verdict run --contract scope.md --contract decision-a.md`. Each document is a contract of its own with its own verdict. `run` prints one `contract source:` line per document on stderr, in the order given, and one line per contract on stdout (`local/my-project/redact-logs v1 accept`), and exits 0 only when every contract accepts and 1 when any rejects. A document that cannot be read or has no single contract block, the same document twice, or two documents for the same project and thread is exit 3, and nothing is frozen or judged.
+
 ## Where records are kept
 
 - By default, in a SQLite file in your user data folder. Nothing needs to run.
