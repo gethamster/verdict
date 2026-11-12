@@ -63,6 +63,14 @@ fn markdown_with(r: &Report, tails: bool) -> String {
     let _ = writeln!(s, "| Environment | {} |", code(&v.verdict.environment_id));
     let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
     let _ = writeln!(s, "| Verdict | #{} |", v.id);
+    // What did the work, when the run that made the verdict said.
+    if let Some(l) = &r.labels {
+        let by: Vec<String> = [("model", &l.model), ("harness", &l.harness)]
+            .into_iter()
+            .filter_map(|(name, label)| Some(format!("{name} {}", code(label.as_ref()?))))
+            .collect();
+        let _ = writeln!(s, "| Attempt | {} |", by.join(", "));
+    }
     // A verdict that was redone says so: which revision it is, the verdict
     // it replaced and why.
     if v.revision > 1 {

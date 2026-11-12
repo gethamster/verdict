@@ -177,6 +177,26 @@ enum Command {
             help_heading = "Advanced"
         )]
         trace_thread: Option<String>,
+        /// The model that did the work being judged, recorded on this run's
+        /// attempt: a label of your choosing, such as the model's id.
+        /// Default: $OSS_VERDICT_MODEL
+        #[arg(
+            long,
+            value_name = "NAME",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        model: Option<String>,
+        /// The harness (the agent or tooling) that did the work being
+        /// judged, recorded on this run's attempt: a label of your choosing.
+        /// Default: $OSS_VERDICT_HARNESS
+        #[arg(
+            long,
+            value_name = "NAME",
+            hide_short_help = true,
+            help_heading = "Advanced"
+        )]
+        harness: Option<String>,
         /// Run every check again for files that already have a verdict in
         /// this environment, and record the result as a new revision of it,
         /// with REASON (say why, such as a flaky test or a missing tool).
@@ -626,6 +646,8 @@ async fn run(command: Command) -> Result<i32> {
             tracked,
             env,
             trace_thread,
+            model,
+            harness,
             redo,
             base,
             no_reuse,
@@ -633,6 +655,8 @@ async fn run(command: Command) -> Result<i32> {
             Place::no_password_in_flag(at.store.as_deref())?;
             let tracked = flow::tracked_list(tracked.tracked_list)?;
             let redo = flow::redo_reason(redo)?;
+            let model = flow::label("--model", "OSS_VERDICT_MODEL", model)?;
+            let harness = flow::label("--harness", "OSS_VERDICT_HARNESS", harness)?;
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let brief = flow::brief_or_default(brief)?;
@@ -661,6 +685,8 @@ async fn run(command: Command) -> Result<i32> {
                 // Only a store that keeps nothing may freeze for the run.
                 freeze: keeps_nothing,
                 trace_thread: trace_thread_of(trace_thread)?,
+                model,
+                harness,
                 redo,
                 reuse: !no_reuse && !keeps_nothing,
             };

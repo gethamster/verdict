@@ -10,7 +10,7 @@ run ───────▶ attempt ──▶ evidence (one per obligation) ─
 ```
 
 1. A **contract** is frozen before the work. It lists **obligations**: claims the finished work must make true, each with a falsifier and a check.
-2. After the work, an **attempt** records one try. The files are identified by an **artifact** digest.
+2. After the work, an **attempt** records one try. It can name the model and the harness that did the work ([model and harness](cli.md#model-and-harness)). The files are identified by an **artifact** digest.
 3. Each check's result is attached as **evidence** about one obligation and that artifact.
 4. The **verdict** gives every obligation a state and makes one decision from the mandatory ones.
 
