@@ -36,7 +36,7 @@ pub const DOCUMENT_BLOCK: &str = "```toml oss-verdict-contract";
 
 /// A parsed and validated contract file. [`ContractFile::parse`] is the only
 /// way to make one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContractFile {
     pub project: String,
     pub thread: String,
@@ -116,7 +116,7 @@ pub struct FrozenFile {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ObligationSpec {
     pub id: String,
@@ -280,6 +280,20 @@ impl ContractFile {
         };
         c.validate()?;
         Ok(c)
+    }
+
+    /// The contract the file at `path` holds, with no project around it: a
+    /// TOML contract file, or a Markdown document (a name ending in `.md`)
+    /// with its one [`DOCUMENT_BLOCK`] block. An error names the file.
+    pub fn read(path: &Path) -> Result<Self> {
+        let name = path.display().to_string();
+        let usage = |e: String| Error::Usage(format!("{name}: {e}"));
+        let mut text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Usage(format!("cannot read {name}: {e}")))?;
+        if is_document(path) {
+            text = document_block(&text).map_err(usage)?;
+        }
+        Self::parse(&text).map_err(usage)
     }
 
     fn validate(&self) -> std::result::Result<(), String> {
