@@ -7,7 +7,6 @@
 //! - `postgres://…` or `postgresql://…`: tables in the `oss_verdict` schema,
 //!   so an existing database can host them beside its own.
 
-use crate::pg::MIGRATOR;
 use crate::{FactStore, MemStore, PgFactStore, PgStore, SqliteStore, Store};
 use sqlx::migrate::MigrateError;
 use std::path::PathBuf;
@@ -117,10 +116,16 @@ impl StoreUrl {
                 Ok((Arc::new(s), None))
             }
             Self::Postgres(url) => {
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(10)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect(url)
+                let max_conns =
+                    crate::pg::max_connections_from_env(crate::pg::DEFAULT_MAX_CONNECTIONS)
+                        .map_err(|reason| OpenError::Refused {
+                            at: at.clone(),
+                            reason,
+                        })?;
+                let opts =
+                    crate::pg::parse_connect_options(url).map_err(|e| refused(&reason(&e)))?;
+                let pool = crate::pg::pg_pool_options(max_conns, Duration::from_secs(5))
+                    .connect_with(opts)
                     .await
                     .map_err(|e| match &e {
                         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => {
@@ -129,7 +134,7 @@ impl StoreUrl {
                         _ => refused(&reason(&e)),
                     })?;
                 if migrate {
-                    MIGRATOR.run(&pool).await.map_err(schema)?;
+                    crate::pg::migrate_pool(&pool).await.map_err(schema)?;
                 }
                 Ok((
                     Arc::new(PgStore::from_pool(pool.clone())),
@@ -236,5 +241,25 @@ mod tests {
         ] {
             assert_eq!(redact_url(url), shown, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn missing_sslrootcert_is_refused_as_tls_not_unreachable() {
+        let url = StoreUrl::parse(
+            "postgresql://verdict@127.0.0.1:1/studio?sslmode=verify-full&sslrootcert=/nonexistent/ca.crt",
+        )
+        .unwrap();
+        match url.open(false).await {
+            Err(OpenError::Refused { reason, .. }) => {
+                assert_eq!(reason, "the TLS connection failed");
+            }
+            other => panic!("expected TLS refusal, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_store_reports_current_migration_version() {
+        let store = StoreUrl::Memory.open(true).await.unwrap();
+        assert_eq!(store.migration_version().await.unwrap(), Some(12));
     }
 }

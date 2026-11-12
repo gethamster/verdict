@@ -549,3 +549,233 @@ async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn least_privilege_role_shares_database_without_create_or_public(pool: sqlx::PgPool) {
+    use oss_verdict_store::StoreUrl;
+    use sqlx::Row;
+
+    let db_name: String = sqlx::query("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+    let role = format!(
+        "ov_lp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    );
+    let password = "least-priv-verdict-pw-1234";
+
+    // Simulate a shared database whose public schema is locked down and already
+    // holds another application's _sqlx_migrations table at version 999.
+    for stmt in [
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC".to_string(),
+        "CREATE TABLE public._sqlx_migrations (version BIGINT PRIMARY KEY, success BOOL NOT NULL)"
+            .to_string(),
+        "INSERT INTO public._sqlx_migrations VALUES (999, true)".to_string(),
+        "CREATE TABLE public.neighbor_private (secret TEXT)".to_string(),
+        format!(
+            "CREATE ROLE {role} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD '{password}'"
+        ),
+        format!("GRANT CONNECT, TEMPORARY ON DATABASE \"{db_name}\" TO {role}"),
+        format!("REVOKE CREATE ON DATABASE \"{db_name}\" FROM {role}"),
+        format!("REVOKE CREATE ON DATABASE \"{db_name}\" FROM PUBLIC"),
+        format!("CREATE SCHEMA oss_verdict AUTHORIZATION {role}"),
+        "REVOKE ALL ON SCHEMA oss_verdict FROM PUBLIC".to_string(),
+        format!("GRANT ALL ON SCHEMA oss_verdict TO {role}"),
+        format!(
+            "ALTER ROLE {role} IN DATABASE \"{db_name}\" SET search_path = oss_verdict, pg_catalog"
+        ),
+    ] {
+        sqlx::query(&stmt).execute(&pool).await.unwrap();
+    }
+
+    let opts = pool.connect_options();
+    let host = opts.get_host();
+    let port = opts.get_port();
+    let url = format!("postgresql://{role}:{password}@{host}:{port}/{db_name}");
+
+    let res = async {
+        let store_url = StoreUrl::parse(&url).unwrap();
+        let (store, facts) = store_url.open_with_facts(true).await.unwrap();
+        let facts = facts.expect("Postgres opens a FactStore");
+        assert_eq!(store.migration_version().await.unwrap(), Some(12));
+        // Second open_with_facts(true) is idempotent without CREATE on database.
+        let (again, _) = store_url.open_with_facts(true).await.unwrap();
+        assert_eq!(again.migration_version().await.unwrap(), Some(12));
+
+        let c = store.insert_contract(contract()).await.unwrap();
+        let run = NewRun {
+            attempt: attempt(c.id),
+            artifact: artifact(),
+            evidence: vec![evidence(c.id)],
+            verdict: NewVerdict {
+                contract_id: c.id,
+                contract_version: 1,
+                artifact_digest: "sha256:deadbeef".into(),
+                environment_id: "env_4".into(),
+                evaluator_version: "oss-verdict-evaluator-1".into(),
+                decision: "accept".into(),
+                accepted_scope: Some(serde_json::json!({})),
+                limitations: vec![],
+                next_action: None,
+                runner_id: "runner".into(),
+                tenant_id: "org_1".into(),
+                principal_issuer: "iss".into(),
+                principal_subject: "sub".into(),
+                obligations: vec![VerdictObligationRow {
+                    obligation_id: "o1".into(),
+                    state: "supported".into(),
+                    evidence_ids: vec![],
+                    reason: None,
+                }],
+            },
+            weighed: vec![vec![0]],
+            redo: None,
+        };
+        let stored = store.record_run(run).await.unwrap();
+        assert_eq!(stored.verdict.revision, 1);
+        assert_eq!(facts.span_count().await.unwrap(), 0);
+
+        // Revoking SELECT on a table surfaces as Internal via read_err, not a
+        // retryable Unavailable.
+        sqlx::query(&format!(
+            "REVOKE SELECT ON oss_verdict.eval_contracts FROM {role}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let denied = store.get_contract(&contract().key).await;
+        assert!(
+            matches!(denied, Err(StoreError::Internal(_))),
+            "expected Internal on privilege error, got {denied:?}"
+        );
+    }
+    .await;
+
+    // Drop owned objects in this temporary database so the role can be dropped cleanly.
+    let _ = sqlx::query("DROP SCHEMA IF EXISTS oss_verdict CASCADE")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(&format!("REVOKE ALL ON DATABASE \"{db_name}\" FROM {role}"))
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(&format!(
+        "ALTER ROLE {role} IN DATABASE \"{db_name}\" RESET ALL"
+    ))
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
+        .execute(&pool)
+        .await;
+
+    res
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+#[ignore = "needs Postgres via DATABASE_URL"]
+async fn concurrent_record_run_and_redo_serialize_without_orphan_rows(pool: sqlx::PgPool) {
+    use oss_verdict_store::{REDO_STALE, VERDICT_EXISTS};
+    use sqlx::Row;
+    use std::sync::Arc;
+
+    let s = Arc::new(PgStore::from_pool(pool.clone()));
+    let c = s.insert_contract(contract()).await.unwrap();
+
+    let make_run = |idx: usize, redo: Option<Redo>| {
+        let mut att = attempt(c.id);
+        att.id = format!("attempt_{idx}");
+        let mut ev = evidence(c.id);
+        ev.attempt_id = att.id.clone();
+        NewRun {
+            attempt: att,
+            artifact: artifact(),
+            evidence: vec![ev],
+            verdict: NewVerdict {
+                contract_id: c.id,
+                contract_version: 1,
+                artifact_digest: "sha256:deadbeef".into(),
+                environment_id: "env_4".into(),
+                evaluator_version: "oss-verdict-evaluator-1".into(),
+                decision: "accept".into(),
+                accepted_scope: Some(serde_json::json!({})),
+                limitations: vec![],
+                next_action: None,
+                runner_id: "runner".into(),
+                tenant_id: "org_1".into(),
+                principal_issuer: "iss".into(),
+                principal_subject: "sub".into(),
+                obligations: vec![VerdictObligationRow {
+                    obligation_id: "o1".into(),
+                    state: "supported".into(),
+                    evidence_ids: vec![],
+                    reason: None,
+                }],
+            },
+            weighed: vec![vec![0]],
+            redo,
+        }
+    };
+
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let store = s.clone();
+        let run = make_run(i, None);
+        tasks.push(tokio::spawn(async move { store.record_run(run).await }));
+    }
+    let mut winners = Vec::new();
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(stored) => winners.push(stored),
+            Err(StoreError::Conflict(msg)) => assert_eq!(msg, VERDICT_EXISTS),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let first_id = winners[0].verdict.id;
+    assert_eq!(winners[0].verdict.revision, 1);
+
+    // Exactly 1 attempt and 1 evidence row were stored (losers stopped at the
+    // advisory lock before inserting attempt/evidence rows).
+    let attempts_n: i64 = sqlx::query("SELECT count(*) FROM oss_verdict.attempts")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+    let evidence_n: i64 = sqlx::query("SELECT count(*) FROM oss_verdict.evidence")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!((attempts_n, evidence_n), (1, 1));
+
+    // Concurrent redos of `first_id`: one advances to revision 2, the other 7
+    // receive REDO_STALE (never a raw unique-constraint message).
+    let mut redo_tasks = Vec::new();
+    for i in 10..18 {
+        let store = s.clone();
+        let run = make_run(
+            i,
+            Some(Redo {
+                revises: first_id,
+                reason: "concurrent redo".into(),
+            }),
+        );
+        redo_tasks.push(tokio::spawn(async move { store.record_run(run).await }));
+    }
+    let mut redo_winners = Vec::new();
+    for t in redo_tasks {
+        match t.await.unwrap() {
+            Ok(stored) => redo_winners.push(stored),
+            Err(StoreError::Conflict(msg)) => assert_eq!(msg, REDO_STALE),
+            other => panic!("unexpected redo result: {other:?}"),
+        }
+    }
+    assert_eq!(redo_winners.len(), 1);
+    assert_eq!(redo_winners[0].verdict.revision, 2);
+}

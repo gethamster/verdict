@@ -193,7 +193,7 @@ impl Store for MemStore {
     }
     async fn migration_version(&self) -> Result<Option<i64>, StoreError> {
         self.up()?;
-        Ok(Some(9))
+        Ok(Some(12))
     }
 
     async fn insert_contract_with_obligations(

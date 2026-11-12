@@ -17,6 +17,7 @@ For anything but a try on your own machine, give it [credentials](#authenticatio
 | `OSS_VERDICT_CREDENTIALS` | Who may do what: a JSON array of [credentials](#authentication), on one line. Every route but `/health` then needs a token |
 | `OSS_VERDICT_AUTH=none` | Serve without authentication instead. One of the two is required |
 | `DATABASE_URL` | The store: `sqlite://PATH` or `postgres://…` |
+| `OSS_VERDICT_DB_MAX_CONNS` | Maximum Postgres pool connections (1 to 200). Default 10 |
 | `OSS_VERDICT_ADDR` | The address to listen on. Default `0.0.0.0:8080` with credentials, and `127.0.0.1:8080` (this machine only) with `OSS_VERDICT_AUTH=none` |
 | `OSS_VERDICT_MIGRATE=0` | Do not apply migrations on start (they are applied by default) |
 
