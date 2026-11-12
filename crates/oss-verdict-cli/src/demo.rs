@@ -61,6 +61,8 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         fail_fast: false,
         freeze: true,
         trace_thread: None,
+        model: None,
+        harness: None,
         redo: None,
         reuse: false,
     };

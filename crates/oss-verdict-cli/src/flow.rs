@@ -206,6 +206,37 @@ pub fn tracked_list(file: Option<PathBuf>) -> Result<Option<TrackedList>> {
     TrackedList::read(&file).map(Some)
 }
 
+/// The most bytes a `--model` or `--harness` label may hold.
+const LABEL_MAX: usize = 200;
+
+/// The label given for the work a run judges, when one is: `given` (from
+/// `flag`, `--model` or `--harness`) if given, else `$var` unless it is
+/// unset or empty. A label is recorded without the whitespace around it, so
+/// that ` x ` and `x` are one label; what is left must say something, in at
+/// most [`LABEL_MAX`] bytes and with no control character.
+pub fn label(flag: &str, var: &str, given: Option<String>) -> Result<Option<String>> {
+    let (from, value) = match (given, std::env::var_os(var)) {
+        (Some(v), _) => (flag.to_owned(), v),
+        (None, Some(v)) if v.is_empty() => return Ok(None),
+        (None, Some(v)) => (format!("${var}"), v.to_string_lossy().into_owned()),
+        (None, None) => return Ok(None),
+    };
+    let value = value.trim();
+    let problem = if value.is_empty() {
+        "is blank".to_owned()
+    } else if value.len() > LABEL_MAX {
+        format!("is {} bytes long", value.len())
+    } else if value.chars().any(char::is_control) {
+        "holds a control character".to_owned()
+    } else {
+        return Ok(Some(value.to_owned()));
+    };
+    Err(Error::Usage(format!(
+        "{from} takes a label of 1 to {LABEL_MAX} bytes with no control characters, and this \
+         one {problem}. No check ran and nothing was recorded."
+    )))
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The environment id this run's evidence is collected in.
@@ -247,6 +278,12 @@ pub struct Options {
     /// attempt so a later correction in that thread finds this verdict.
     /// `None` records the contract's thread.
     pub trace_thread: Option<String>,
+    /// The model that did the work this run judges (from `--model`, see
+    /// [`label`]), recorded on the run's attempt as `model_version`.
+    pub model: Option<String>,
+    /// The harness, the agent tooling, that did the work (from `--harness`),
+    /// recorded on the run's attempt as `toolset_version`.
+    pub harness: Option<String>,
     /// Redo the verdict these files already have in `env`, for this reason
     /// (from `--redo`, see [`redo_reason`]): run every check again and
     /// record the result as the next revision. `None` judges files that
@@ -290,9 +327,19 @@ pub struct Report {
     /// Whether this run settles the verdict: it weighed all of this run's
     /// evidence. `show` reports are settled.
     pub settled: bool,
+    /// The model and the harness recorded on the attempt behind the
+    /// verdict, when [`show`] found one with either.
+    pub labels: Option<Labels>,
     /// What the reader should know that is not in the records; printed to
     /// stderr.
     pub notes: Vec<String>,
+}
+
+/// What an attempt says did its work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labels {
+    pub model: Option<String>,
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +632,20 @@ async fn judge(
                 r.record["id"]
             ));
         }
+        // An attempt is never changed, so the verdict keeps the labels of
+        // the run that made it.
+        let given = match (&opts.model, &opts.harness) {
+            (Some(_), Some(_)) => Some("the model and the harness given were"),
+            (Some(_), None) => Some("the model given was"),
+            (None, Some(_)) => Some("the harness given was"),
+            (None, None) => None,
+        };
+        if let Some(given) = given {
+            r.notes.push(format!(
+                "{given} not recorded: the verdict was made by an earlier run, and keeps the \
+                 model and harness of that run"
+            ));
+        }
         settle(&mut r, &BTreeSet::new());
         return Ok(r);
     }
@@ -750,9 +811,9 @@ async fn judge(
             id: attempt_id.clone(),
             thread_id: opts.trace_thread.clone(),
             model_provider: None,
-            model_version: None,
+            model_version: opts.model.clone(),
             generation_settings: None,
-            toolset_version: None,
+            toolset_version: opts.harness.clone(),
             shim_policy_version: None,
             active_shims: Vec::new(),
             budget: None,
@@ -1485,6 +1546,7 @@ pub async fn show_artifact(
     };
     let mut r = report(api, record, contract, contract_raw, artifact, env).await?;
     r.settled = true;
+    r.labels = labels(api, p, &r).await?;
     if !p.matches(&r.contract)? {
         r.notes.push(format!(
             "{} differs from the frozen {}; this shows what was judged.",
@@ -1493,6 +1555,26 @@ pub async fn show_artifact(
         ));
     }
     Ok(Some(r))
+}
+
+/// The model and the harness of the attempt behind the verdict in `r`: the
+/// one attempt all the evidence it weighed is from. `None` when the evidence
+/// is from several attempts or none, or the attempt names neither.
+async fn labels(api: &Api, p: &Project, r: &Report) -> Result<Option<Labels>> {
+    let mut attempts = r.evidence.iter().map(|e| e.evidence.attempt_id.as_str());
+    let Some(id) = attempts.next().filter(|id| attempts.all(|a| a == *id)) else {
+        return Ok(None);
+    };
+    let path = format!("/v1/attempts/{}/{}", segment(&p.tenant), segment(id));
+    let Some(attempt) = api.get(&path, "reading the attempt").await? else {
+        return Ok(None);
+    };
+    let text = |key: &str| attempt[key].as_str().map(str::to_owned);
+    let labels = Labels {
+        model: text("model_version"),
+        harness: text("toolset_version"),
+    };
+    Ok((labels.model.is_some() || labels.harness.is_some()).then_some(labels))
 }
 
 /// A new attempt id for every run: an attempt is one bounded effort.
@@ -1616,6 +1698,7 @@ async fn report(
         evidence,
         artifact,
         settled: false,
+        labels: None,
         notes: Vec::new(),
     })
 }
@@ -1623,6 +1706,38 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_says_something_short_with_no_control_character() {
+        // A variable no environment sets, so only the flag's value counts.
+        let label = |v: &str| label("--model", "OSS_VERDICT_TEST_NO_SUCH", Some(v.into()));
+        assert_eq!(
+            label("model-x 2 (high)").unwrap().as_deref(),
+            Some("model-x 2 (high)")
+        );
+        assert_eq!(label(&"x".repeat(200)).unwrap().map(|l| l.len()), Some(200));
+        // The whitespace around a label is not part of it, or of its length.
+        assert_eq!(label(" padded\t\n").unwrap().as_deref(), Some("padded"));
+        let padded = format!("  {}  ", "x".repeat(200));
+        assert_eq!(label(&padded).unwrap().map(|l| l.len()), Some(200));
+        for bad in [
+            "",
+            "  ",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}",
+            &"x".repeat(201),
+            &"é".repeat(101),
+        ] {
+            let e = label(bad).unwrap_err().to_string();
+            assert!(e.starts_with("--model takes a label"), "{bad:?}: {e}");
+            assert!(!e.contains('\n'), "{e}");
+        }
+        assert_eq!(
+            super::label("--model", "OSS_VERDICT_TEST_NO_SUCH", None).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn the_default_runs_one_check_per_cpu_and_2_gib() {

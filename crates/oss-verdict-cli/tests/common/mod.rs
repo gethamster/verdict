@@ -150,6 +150,8 @@ pub fn opts(env: &str, source: Source) -> Options {
         fail_fast: false,
         freeze: true,
         trace_thread: None,
+        model: None,
+        harness: None,
         redo: None,
         reuse: true,
     }
@@ -160,6 +162,8 @@ pub fn kept(env: &str, source: Source) -> Options {
     Options {
         freeze: false,
         trace_thread: None,
+        model: None,
+        harness: None,
         ..opts(env, source)
     }
 }
