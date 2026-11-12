@@ -71,7 +71,9 @@ enum Command {
     /// A frozen contract never changes. To change it, bump `version` in the
     /// file and freeze again. The files a check lists (`files`) are frozen
     /// with it, by their SHA-256. With --all, freezes the standing contract
-    /// and every change contract, and prints a line for each.
+    /// and every change contract, and prints a line for each. With more
+    /// than one --contract, freezes each of those files' contracts, and
+    /// prints a line for each.
     Freeze {
         #[command(flatten)]
         at: At,
@@ -110,6 +112,10 @@ enum Command {
     /// 4 if the service was unavailable for one, else 2. With --fail-fast,
     /// also stops at the first contract that does not accept: the later ones
     /// are not judged.
+    ///
+    /// With more than one --contract, judges the files against each of
+    /// those files' contracts, in the order given, and prints and exits as
+    /// with --all.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
@@ -228,7 +234,8 @@ enum Command {
     ///
     /// Exits like `run`, and 2 when these files have no verdict yet. With
     /// --all, prints one line per contract as `run --all` does, the
-    /// verdicts themselves on stderr, and exits as it does. With --checks,
+    /// verdicts themselves on stderr, and exits as it does; so too with
+    /// more than one --contract, for those files' contracts. With --checks,
     /// prints instead one line per check, `ID WORD`, saying what `run`
     /// would do with it now: `judged` (these files already have a verdict,
     /// so nothing would run), `reuse` (its recorded pass would be reused)
@@ -528,14 +535,16 @@ struct At {
     tenant: String,
     /// The contract file, if not .oss-verdict/contract.toml in DIR. A file
     /// named *.md is a Markdown document holding the contract in its one
-    /// "```toml oss-verdict-contract" block
+    /// "```toml oss-verdict-contract" block. May be given more than once:
+    /// each FILE is then a contract of its own, taken in the order given
+    /// and reported one line per contract, as with --all
     #[arg(
         long,
         value_name = "FILE",
         hide_short_help = true,
         help_heading = "Advanced"
     )]
-    contract: Option<PathBuf>,
+    contract: Vec<PathBuf>,
     /// Every contract of the project: .oss-verdict/contract.toml, then each
     /// .oss-verdict/changes/<name>/contract.toml in the order of the names
     #[arg(long, conflicts_with = "contract")]
@@ -544,20 +553,29 @@ struct At {
 
 impl At {
     fn project(&self) -> Result<Project> {
-        match &self.contract {
+        match self.contract.first() {
             Some(path) => Project::load_from(&self.dir, path, &self.tenant),
             None => Project::load(&self.dir, &self.tenant),
         }
     }
 
     /// The contracts the command is about: the one [`At::project`] names,
-    /// or with --all the standing contract, then the change contracts.
+    /// with --all the standing contract, then the change contracts, or the
+    /// ones several --contract name, in the order given.
     fn projects(&self) -> Result<Vec<Project>> {
         if self.all {
             Project::load_all(&self.dir, &self.tenant)
+        } else if self.contract.len() > 1 {
+            Project::load_each(&self.dir, &self.contract, &self.tenant)
         } else {
             Ok(vec![self.project()?])
         }
+    }
+
+    /// Whether the command is about several contracts, each reported on a
+    /// line of its own: with --all, or with more than one --contract.
+    fn several(&self) -> bool {
+        self.all || self.contract.len() > 1
     }
 
     fn place(&self) -> Result<Place> {
@@ -705,7 +723,7 @@ async fn run(command: Command) -> Result<i32> {
             }
             let projects = at.projects()?;
             let p = &projects[0];
-            contract_source(p);
+            projects.iter().for_each(contract_source);
             let env = flow::env_or_default(env)?;
             let api = at.connect(p).await?;
             let keeps_nothing = at.place()?.keeps_nothing();
@@ -727,7 +745,7 @@ async fn run(command: Command) -> Result<i32> {
                 redo,
                 reuse: !no_reuse && !keeps_nothing,
             };
-            if at.all {
+            if at.several() {
                 let code = flow::run_all(&api, &projects, &opts, &mut |p, ended| {
                     print_one_of_all(p, ended, (!quiet).then_some(format), render::output)
                 })
@@ -772,14 +790,25 @@ async fn run(command: Command) -> Result<i32> {
                         let origin = format!(" in {rev}");
                         Project::all_from_texts(&at.dir, &held, &origin, &at.tenant)?
                     } else {
-                        let path = at.contract.clone().unwrap_or_else(|| PathBuf::from(FILE));
-                        let text = artifact::file_in_tree(&at.dir, &tree, rev, &path)?;
-                        let name = format!("{} in {rev}", path.display());
-                        vec![if contract::is_document(&path) {
-                            Project::from_document(&at.dir, &text, &name, &at.tenant)?
+                        let standing = [PathBuf::from(FILE)];
+                        let paths = if at.contract.is_empty() {
+                            &standing[..]
                         } else {
-                            Project::from_text(&at.dir, &text, &name, &at.tenant)?
-                        }]
+                            &at.contract[..]
+                        };
+                        contract::named_once(paths, false)?;
+                        let mut projects = Vec::with_capacity(paths.len());
+                        for path in paths {
+                            let text = artifact::file_in_tree(&at.dir, &tree, rev, path)?;
+                            let name = format!("{} in {rev}", path.display());
+                            projects.push(if contract::is_document(path) {
+                                Project::from_document(&at.dir, &text, &name, &at.tenant)?
+                            } else {
+                                Project::from_text(&at.dir, &text, &name, &at.tenant)?
+                            });
+                        }
+                        contract::distinct(&projects)?;
+                        projects
                     };
                     // Off the async runtime, so a stop signal is still heard.
                     let (dir, rev) = (at.dir.clone(), rev.clone());
@@ -790,9 +819,14 @@ async fn run(command: Command) -> Result<i32> {
                     (projects, Some(exported))
                 }
             };
+            if checks && projects.len() > 1 {
+                return Err(Error::Usage(
+                    "--checks is about one contract: pass one --contract, not several".into(),
+                ));
+            }
             let p = &projects[0];
             let api = at.connect(p).await?;
-            if at.all {
+            if at.several() {
                 let code = show_all(
                     &api,
                     &projects,
@@ -1086,7 +1120,8 @@ fn contract_source(p: &Project) {
     }
 }
 
-/// One contract of `run --all` or `show --all`: its line on stdout, and on
+/// One contract of several (`run` or `show` with --all, or with more than
+/// one --contract): its line on stdout, and on
 /// stderr its notes, what stopped it, and its verdict in `details`' format
 /// if that is wanted, as `render` renders it.
 fn print_one_of_all(
