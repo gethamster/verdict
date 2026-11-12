@@ -1,10 +1,13 @@
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use oss_verdict_cli::artifact::{self, Source};
-use oss_verdict_cli::contract::{self, Project, FILE};
+use oss_verdict_cli::contract::{self, ContractFile, Project, FILE};
 use oss_verdict_cli::flow::{self, Ended, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
-use oss_verdict_cli::{cache, check, demo, init, Error, Result, EXIT_ERROR, EXIT_UNDECIDED};
+use oss_verdict_cli::{
+    cache, check, demo, extends, init, Error, Result, EXIT_ACCEPT, EXIT_ERROR, EXIT_REJECT,
+    EXIT_UNDECIDED,
+};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -23,6 +26,10 @@ Start here:
 
 const EXIT_CODES: &str = "\
 Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
+
+const EXTENDS_EXIT_CODES: &str = "\
+Exit codes: 0 NEW extends OLD, 1 it does not, 3 error (a file that cannot be \
+read or is not a contract, or two contracts for different projects or threads).";
 
 const TRACE_EXIT_CODES: &str = "\
 Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
@@ -284,6 +291,27 @@ enum Command {
         #[arg(long, short)]
         quiet: bool,
     },
+    /// Say whether a new version of a contract only adds to the old one
+    ///
+    /// OLD and NEW are two versions of one contract, each a TOML contract
+    /// file or a Markdown document that holds one. NEW extends OLD when it
+    /// has a higher `version` and keeps every obligation and check of OLD
+    /// with what it demands unchanged; it may add obligations and checks,
+    /// and tighten the ones it keeps. Prints one line saying what NEW adds,
+    /// or one line per reason it does not extend OLD. Reads only the two
+    /// files: it needs no store and runs no check.
+    #[command(after_help = EXTENDS_EXIT_CODES)]
+    Extends {
+        /// The contract as it was
+        #[arg(value_name = "OLD")]
+        old: PathBuf,
+        /// The contract as it is now
+        #[arg(value_name = "NEW")]
+        new: PathBuf,
+        /// How to print the result
+        #[arg(long, value_enum, default_value_t = ExtendsFormat::Text)]
+        format: ExtendsFormat,
+    },
     /// Print a shell completion script
     ///
     /// For example, in zsh: `oss-verdict completions zsh > ~/.zfunc/_oss-verdict`.
@@ -356,6 +384,15 @@ enum Command {
     /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
     /// .claude/skills/oss-verdict/SKILL.md`.
     Skill,
+}
+
+/// How to print what `extends` found.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExtendsFormat {
+    /// One line saying what NEW adds, or one line per reason
+    Text,
+    /// One object with the same facts
+    Json,
 }
 
 /// How to print a trace summary.
@@ -829,6 +866,25 @@ async fn run(command: Command) -> Result<i32> {
                     Ok(EXIT_UNDECIDED)
                 }
             }
+        }
+        Command::Extends { old, new, format } => {
+            let found = extends::compare(&ContractFile::read(&old)?, &ContractFile::read(&new)?)
+                .map_err(|e| {
+                    Error::Usage(format!("{} and {}: {e}", old.display(), new.display()))
+                })?;
+            let text = match format {
+                ExtendsFormat::Text => found.text(),
+                ExtendsFormat::Json => {
+                    let json = serde_json::to_value(&found).expect("a comparison serializes");
+                    format!("{json:#}\n")
+                }
+            };
+            emit(text.as_bytes(), "the comparison")?;
+            Ok(if found.extends {
+                EXIT_ACCEPT
+            } else {
+                EXIT_REJECT
+            })
         }
         Command::Completions { shell } => {
             // Generated into memory: the generator panics on a write error.

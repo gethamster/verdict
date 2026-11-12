@@ -12,6 +12,7 @@ pub mod cache;
 pub mod check;
 pub mod contract;
 pub mod demo;
+pub mod extends;
 pub mod flow;
 pub mod init;
 pub mod intoto;

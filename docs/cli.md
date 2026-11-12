@@ -7,6 +7,7 @@
 | `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)). |
 | `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
+| `oss-verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
@@ -131,6 +132,46 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 - `show --all` prints the same line per contract for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
 - Without `--all`, `freeze`, `run` and `show` are about the standing contract alone, or the one file `--contract` names, as before. `--all` with `--contract` is an error (exit 3).
 - Every folder in `.oss-verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.oss-verdict/changes/` are ignored.
+
+## Comparing two versions of a contract
+
+`oss-verdict extends OLD NEW` says whether the contract in NEW only adds to or tightens the contract in OLD. A tightened contract can then be let through by a script, and a loosened one sent to a person. OLD and NEW are each a TOML contract file or [a Markdown document](#a-contract-inside-a-markdown-document) that holds one (a name ending in `.md`). The command reads the two files and nothing else: it needs no store, no service and no project directory, and it runs no check.
+
+```text
+$ oss-verdict extends v1.toml v2.toml
+my-project/main v2 extends v1: adds 1 obligation (no-secret-in-logs) and 1 check (log-redaction)
+$ oss-verdict extends v1.toml v3.toml
+obligation `tests-pass`: `claim` changed
+check `tests`: `expect` was removed
+```
+
+NEW extends OLD when all of this holds:
+
+- **One contract:** both have the same `project` and `thread`. Otherwise they are not versions of one contract, which is an error (exit 3).
+- **A higher version:** NEW's `version` is higher than OLD's. Two files that hold the same contract, with the same `version` and every field equal once the defaults are filled in, also exit 0, as `the same contract`. A contract that changed with the same or a lower `version` does not extend OLD (exit 1).
+- **Every obligation of OLD is in NEW,** under the same `id`, and demands what it did (the table below).
+- **Every check of OLD is in NEW,** under the same `id`, and runs and passes as it did (the table below), whether or not an obligation names it.
+- NEW may add any obligations and checks. A renamed `id` is one obligation or check that went missing and one that was added, so it does not extend OLD.
+
+| Field | A new version | Why |
+|---|---|---|
+| obligation `claim`, `falsifier`, `acceptance_rule`, `applicability`, `scope`, `required_coverage` | must be unchanged | They are the words that say what a pass proves, when it applies and how much evidence is enough. |
+| obligation `kind` | must be unchanged | It says what the obligation is about. It never changes a verdict, but kinds organize coverage, so a relabeled obligation counts as covering something else. |
+| obligation `check` | must be unchanged | It names the check whose result is the obligation's evidence. |
+| obligation `mandatory` | may go from `false` to `true`, never back | Only mandatory obligations block a verdict. |
+| obligation `origin`, `limitations`, `decision_ref` | may change | They say where the obligation came from, what its evidence does not show and which decision it enforces. No verdict reads them. |
+| check `run` | must be unchanged | It is the command that runs. |
+| check `expect` | must be unchanged; one may be added where there was none | A pass must print it, so adding one only makes a pass harder. |
+| check `files` | every file listed stays listed; more may be listed | A listed file is frozen with the contract, and `run` refuses when it changed. Dropping one lets it change unseen. |
+| check `inputs` | may cover more, or be removed; never cover less, and never be added to a check that had none | While its inputs are unchanged a check's recorded pass is reused instead of running it, so fewer inputs mean it runs less often. A check without inputs runs every time. A folder covers everything under it. |
+| check `timeout_secs` | may change | A check that times out could not run, which stops the run with exit 3 and is never a pass or a fail. |
+| `parallel` | may change | It says whether the checks may run at once, not what passes. |
+| `author`, `decision_refs` | may change | They are labels. |
+
+- **Listed files are compared by path only.** Their bytes are hashed when a contract is frozen, from the project directory, which this command does not read. A new version is frozen with the files as they are then.
+- Nothing else at the top of a contract file changes what passing means: fail-fast and the environment are given to `run`, not written in the contract.
+- **Output:** when NEW extends OLD, stdout has one line: `PROJECT/THREAD vN extends vM: adds …`, with how many obligations and checks were added and their ids, then `; tightened: …` naming what became stricter, if anything did. When it does not, stdout has one line per reason, in OLD's order, each naming the obligation or check by its `id` and what changed or is missing. `--format json` prints the same facts as one object: `extends`, `same`, `project`, `thread`, `old_version`, `new_version`, `added_obligations`, `added_checks`, `tightened` and `reasons`, the last two as lists of `{"on", "id", "what"}` with `on` one of `obligation`, `check` or `contract`.
+- **Exit codes:** 0 when NEW extends OLD, 1 when it does not, 3 for an error: a file that cannot be read or is not a valid contract, or two contracts for different projects or threads. An error is one message on stderr that names the file, with nothing on stdout.
 
 ## Checks
 
@@ -342,6 +383,8 @@ In Markdown, `show` also prints, under the obligations, the last lines each fail
 | 2 | undecided. From `run`: another run of these files issued the verdict first, or, with `--redo`, redid it first. From `show`: these files have no verdict yet | Run again without `--redo` to read the settled verdict, or `oss-verdict run` for a first one. |
 | 3 | error, including invalid arguments, a token the service refused, and a `--redo` with an empty reason, with no verdict to redo, or without `verdict:redo`; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
+
+`extends` exits 0 when the new contract extends the old one, 1 when it does not and 3 for an error ([comparing two versions](#comparing-two-versions-of-a-contract)).
 
 `run --all` and `show --all` exit 0 only when every contract accepts and 1 when any rejects; otherwise 3 if a contract could not be judged, else 4, else 2 ([change contracts](#change-contracts)). A contract that is not frozen, a listed file that changed and a contract that `--base` misses are all exit 3, before any check runs.
 
