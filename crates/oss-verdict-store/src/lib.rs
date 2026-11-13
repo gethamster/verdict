@@ -136,7 +136,142 @@ pub struct NewAttempt {
 pub struct StoredAttempt {
     #[serde(flatten)]
     pub attempt: NewAttempt,
+    #[serde(flatten)]
+    pub work: AttemptWork,
     pub started_at: DateTime<Utc>,
+}
+
+/// What an attempt's work was and what it took, stored on the attempt beside
+/// its model and harness. Each field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttemptWork {
+    /// The kind of work, such as `fix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What the attempt cost, in US dollars: a finite number, 0 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// How long the work took, in seconds: a finite number, 0 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+}
+
+impl AttemptWork {
+    /// Refuse a cost or a duration that is not a finite number of 0 or more.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let ok = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v >= 0.0);
+        if !ok(self.cost_usd) {
+            return Err("cost_usd must be a finite number, 0 or more");
+        }
+        if !ok(self.duration_secs) {
+            return Err("duration_secs must be a finite number, 0 or more");
+        }
+        Ok(())
+    }
+}
+
+/// The attempt label that [`group_attempts`] groups by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptLabel {
+    Model,
+    Harness,
+    Kind,
+}
+
+impl AttemptLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Harness => "harness",
+            Self::Kind => "kind",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "model" => Some(Self::Model),
+            "harness" => Some(Self::Harness),
+            "kind" => Some(Self::Kind),
+            _ => None,
+        }
+    }
+}
+
+/// One attempt as [`Store::attempt_tallies`] reads it: its labels, what it
+/// took, the decision of the verdict its run issued (none for an attempt
+/// recorded without a run, or by a version that did not link the two), and
+/// whether that verdict accepted and has a boomerang outcome.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttemptTally {
+    pub model: Option<String>,
+    pub harness: Option<String>,
+    pub work: AttemptWork,
+    pub decision: Option<String>,
+    pub boomerang: bool,
+}
+
+/// The attempts that share one value of a label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttemptGroup {
+    /// The label's value; `(none)` for attempts without one.
+    pub key: String,
+    pub attempts: i64,
+    /// Attempts whose verdict accepted.
+    pub accepted: i64,
+    /// Attempts whose verdict rejected.
+    pub rejected: i64,
+    /// Accepted attempts whose verdict has a boomerang outcome.
+    pub boomerangs: i64,
+    /// The total of the costs recorded; attempts without one add nothing.
+    pub cost_usd: f64,
+    /// The total of the durations recorded; attempts without one add nothing.
+    pub duration_secs: f64,
+}
+
+/// The key of the group of attempts that have no value for the label.
+pub const NO_LABEL: &str = "(none)";
+
+/// Group `tallies` by `by`, one group per value, ordered by value with
+/// [`NO_LABEL`] last.
+pub fn group_attempts(tallies: &[AttemptTally], by: AttemptLabel) -> Vec<AttemptGroup> {
+    let mut groups: std::collections::BTreeMap<(bool, String), AttemptGroup> =
+        std::collections::BTreeMap::new();
+    for t in tallies {
+        let value = match by {
+            AttemptLabel::Model => &t.model,
+            AttemptLabel::Harness => &t.harness,
+            AttemptLabel::Kind => &t.work.kind,
+        };
+        let key = value.clone().unwrap_or_else(|| NO_LABEL.to_owned());
+        let g = groups
+            .entry((value.is_none(), key.clone()))
+            .or_insert_with(|| AttemptGroup {
+                key,
+                attempts: 0,
+                accepted: 0,
+                rejected: 0,
+                boomerangs: 0,
+                cost_usd: 0.0,
+                duration_secs: 0.0,
+            });
+        let accepted = t.decision.as_deref() == Some(ACCEPT);
+        g.attempts += 1;
+        g.accepted += i64::from(accepted);
+        g.rejected += i64::from(t.decision.as_deref() == Some(REJECT));
+        g.boomerangs += i64::from(accepted && t.boomerang);
+        g.cost_usd += t.work.cost_usd.unwrap_or(0.0);
+        g.duration_secs += t.work.duration_secs.unwrap_or(0.0);
+    }
+    // Sums of decimal amounts are kept to nine places, so 0.01 + 0.2 is 0.21.
+    let round = |x: f64| (x * 1e9).round() / 1e9;
+    groups
+        .into_values()
+        .map(|g| AttemptGroup {
+            cost_usd: round(g.cost_usd),
+            duration_secs: round(g.duration_secs),
+            ..g
+        })
+        .collect()
 }
 
 /// Record an Artifact. `artifact_digest` is opaque and stored
@@ -255,6 +390,8 @@ pub struct VerdictObligationRow {
 
 /// The decision text a verdict that accepted carries.
 pub const ACCEPT: &str = oss_verdict_schema::verdict::Decision::Accept.as_str();
+/// The decision text a verdict that rejected carries.
+pub const REJECT: &str = oss_verdict_schema::verdict::Decision::Reject.as_str();
 
 impl NewVerdict {
     /// Whether this verdict accepted.
@@ -365,6 +502,8 @@ pub const VERDICT_EXISTS: &str =
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewRun {
     pub attempt: NewAttempt,
+    /// What the attempt's work was and what it took, stored on the attempt.
+    pub work: AttemptWork,
     /// The evaluated artifact, registered if its organization has not yet.
     pub artifact: NewArtifact,
     /// The run's evidence, in the order it is stored.
@@ -575,7 +714,23 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<Option<StoredContract>, StoreError>;
 
     /// Register an Attempt. Insert-only; a repeated id is a `Conflict`.
-    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError>;
+    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
+        self.insert_attempt_with(a, AttemptWork::default()).await
+    }
+    /// Register an Attempt with what its work was and what it took, as
+    /// [`Store::insert_attempt`] does.
+    async fn insert_attempt_with(
+        &self,
+        a: NewAttempt,
+        work: AttemptWork,
+    ) -> Result<StoredAttempt, StoreError>;
+    /// This organization's attempts started at or after `since`, each with
+    /// the verdict its run issued (see [`AttemptTally`]), in no set order.
+    async fn attempt_tallies(
+        &self,
+        tenant_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<AttemptTally>, StoreError>;
     /// Attempt ids are unique only within an organization.
     async fn get_attempt(
         &self,

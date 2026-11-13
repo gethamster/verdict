@@ -3483,6 +3483,134 @@ async fn outcomes_feed_the_boomerang_rate() {
     one_line_fix(&r, 3, &["no verdict 99"], "unknown verdict");
 }
 
+/// `run --kind --cost-usd --duration-secs` records the work on the attempt,
+/// a reject included, `show` prints it, and `rate --by` counts attempts by
+/// label.
+#[tokio::test]
+async fn attempts_are_counted_by_label() {
+    let dir = project_dir("by-label", "test -f ok");
+    git_repo(&dir);
+    let records = tempfile::tempdir().unwrap();
+    let store = format!("sqlite://{}/v.db", records.path().display());
+    fn at<'a>(cmd: &[&'a str], store: &'a str) -> Vec<&'a str> {
+        let mut v = cmd.to_vec();
+        v.extend(["--store", store]);
+        v
+    }
+    assert_eq!(cli(&at(&["freeze"], &store), Some(&dir)).await.code, 0);
+
+    // Bad amounts stop the run before any check, from a flag or a variable.
+    for (args, says) in [
+        (vec!["--cost-usd", "-1"], "--cost-usd"),
+        (vec!["--cost-usd", "NaN"], "--cost-usd"),
+        (vec!["--duration-secs", "inf"], "--duration-secs"),
+        (vec!["--duration-secs", "12s"], "--duration-secs"),
+        (vec!["--kind", " "], "--kind"),
+    ] {
+        let mut cmd = vec!["run", "--quiet"];
+        cmd.extend(args);
+        let r = cli(&at(&cmd, &store), Some(&dir)).await;
+        one_line_fix(&r, 3, &[says, "nothing was recorded"], says);
+    }
+    let out = bin()
+        .args(["run", "--quiet", "--store", &store])
+        .arg(&*dir)
+        .env("OSS_VERDICT_COST_USD", "lots")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("$OSS_VERDICT_COST_USD"));
+
+    let r = cli(
+        &at(
+            &[
+                "run",
+                "--quiet",
+                "--model",
+                "a",
+                "--kind",
+                "fix",
+                "--cost-usd",
+                "0.01",
+            ],
+            &store,
+        ),
+        Some(&dir),
+    )
+    .await;
+    assert_eq!(r.code, 1, "the first run rejects: {}", r.stderr);
+    std::fs::write(dir.join("ok"), "").unwrap();
+    git(&dir, &["add", "ok"]);
+    git(&dir, &["commit", "-q", "-m", "ok"]);
+    let out = bin()
+        .args(["run", "--quiet", "--store", &store, "--model", "b"])
+        .arg(&*dir)
+        .env("OSS_VERDICT_KIND", "fix")
+        .env("OSS_VERDICT_COST_USD", "0.2")
+        .env("OSS_VERDICT_DURATION_SECS", "12")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "the second run accepts");
+    let r = cli(&at(&["show"], &store), Some(&dir)).await;
+    assert!(
+        r.stdout
+            .contains("| Attempt | model `b`, kind `fix`, cost_usd `0.2`, duration_secs `12` |"),
+        "{}",
+        r.stdout
+    );
+    let r = cli(&at(&["outcome", "2", "boomerang"], &store), None).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+
+    let r = cli(&at(&["rate", "--by", "model", "--json"], &store), None).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let got: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({"by": "model", "since_days": 30, "groups": [
+            {"key": "a", "attempts": 1, "accepted": 0, "rejected": 1, "boomerangs": 0,
+             "cost_usd": 0.01, "duration_secs": 0.0},
+            {"key": "b", "attempts": 1, "accepted": 1, "rejected": 0, "boomerangs": 1,
+             "cost_usd": 0.2, "duration_secs": 12.0},
+        ]})
+    );
+    let r = cli(
+        &at(
+            &["rate", "--by", "harness", "--since-days", "7", "--json"],
+            &store,
+        ),
+        None,
+    )
+    .await;
+    let got: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(got["since_days"], 7);
+    assert_eq!(got["groups"][0]["key"], "(none)");
+    assert_eq!(got["groups"][0]["attempts"], 2);
+    assert_eq!(got["groups"][0]["cost_usd"], 0.21);
+    let r = cli(&at(&["rate", "--by", "kind"], &store), None).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("| `fix` | 2 | 1 | 1 | 1 | 0.21 | 12 |"),
+        "{}",
+        r.stdout
+    );
+
+    // Without --by, rate is the Boomerang Rate as before; --since-days needs
+    // --by, and --last does not go with it.
+    let r = cli(&at(&["rate", "--json"], &store), None).await;
+    let got: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(got["pending"], 1);
+    for bad in [
+        vec!["rate", "--since-days", "7"],
+        vec!["rate", "--by", "model", "--last", "5"],
+        vec!["rate", "--by", "colour"],
+    ] {
+        let r = cli(&at(&bad, &store), None).await;
+        assert_eq!(r.code, 3, "{bad:?}: {}", r.stderr);
+    }
+}
+
 #[tokio::test]
 async fn the_trace_thread_can_come_from_the_environment() {
     let dir = project_dir("trace-env", "true");

@@ -10,8 +10,8 @@ use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use oss_verdict_store::{
-    FactStore, NewOutcome, OutcomeLabel, OutcomeSource, Store, StoreError, StoredOutcome,
-    TraceCorrection,
+    group_attempts, AttemptGroup, AttemptLabel, FactStore, NewOutcome, OutcomeLabel, OutcomeSource,
+    Store, StoreError, StoredOutcome, TraceCorrection,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -210,6 +210,61 @@ pub async fn boomerang_rate(
         came_back: o.came_back,
         boomerang_verdict_ids,
         traces_linked: st.feed.is_some(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptsQuery {
+    pub tenant: Option<String>,
+    pub by: Option<String>,
+    pub since_days: Option<String>,
+}
+
+/// How far back the attempts view reads, by default.
+pub const DEFAULT_SINCE_DAYS: i64 = 30;
+
+/// The attempts started in the last `since_days`, grouped by one label.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AttemptsBy {
+    /// `model`, `harness` or `kind`.
+    pub by: AttemptLabel,
+    pub since_days: i64,
+    /// One group per value of the label, ordered by value, with the attempts
+    /// that have none last, as `(none)`.
+    pub groups: Vec<AttemptGroup>,
+}
+
+/// `GET /v1/metrics/attempts?tenant=T&by=model|harness|kind[&since_days=30]`:
+/// for each value of the label, the attempts started in the last
+/// `since_days`, how many of them a verdict accepted or rejected, how many
+/// accepted ones came back, and their total cost and duration.
+pub async fn attempts_by(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    query: Result<Query<AttemptsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<AttemptsBy>, ApiError> {
+    let bad = |m: &str| ApiError::bad_request(m, &rid.0);
+    let Query(q) = query.map_err(|e| bad(&e.body_text()))?;
+    let tenant = required(q.tenant, "tenant").map_err(|m| bad(&m))?;
+    let by = required(q.by, "by").map_err(|m| bad(&m))?;
+    let by =
+        AttemptLabel::parse(&by).ok_or_else(|| bad("`by` must be `model`, `harness` or `kind`"))?;
+    let since_days = whole(q.since_days.as_deref(), "since_days")
+        .map_err(|m| bad(&m))?
+        .unwrap_or(DEFAULT_SINCE_DAYS);
+    if !(1..=3650).contains(&since_days) {
+        return Err(bad("`since_days` must be from 1 to 3650"));
+    }
+    let tallies = st
+        .store
+        .attempt_tallies(&tenant, Utc::now() - Duration::days(since_days))
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
+    Ok(Json(AttemptsBy {
+        by,
+        since_days,
+        groups: group_attempts(&tallies, by),
     }))
 }
 

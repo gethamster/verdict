@@ -152,6 +152,7 @@ pub fn opts(env: &str, source: Source) -> Options {
         trace_thread: None,
         model: None,
         harness: None,
+        work: Default::default(),
         redo: None,
         reuse: true,
     }

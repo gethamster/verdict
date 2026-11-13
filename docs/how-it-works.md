@@ -96,7 +96,7 @@ The **Boomerang Rate** is the share of accepted work that came back. One piece o
 - Work still inside its window is reported as pending, with how much of it already came back. With nothing fully observed yet, there is no rate rather than 0%.
 - The rate says whether the service answering links trace corrections itself. Boomerangs that another service linked into the same store count either way.
 
-Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`.
+Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`. To compare models, harnesses or kinds of work, `oss-verdict rate --by model` counts attempts instead: accepted, rejected, come back and what they cost, per label ([counting attempts by label](cli.md#counting-attempts-by-label)).
 
 ## Compared with trace and eval tools
 

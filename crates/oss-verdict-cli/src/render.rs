@@ -65,10 +65,17 @@ fn markdown_with(r: &Report, tails: bool) -> String {
     let _ = writeln!(s, "| Verdict | #{} |", v.id);
     // What did the work, when the run that made the verdict said.
     if let Some(l) = &r.labels {
-        let by: Vec<String> = [("model", &l.model), ("harness", &l.harness)]
-            .into_iter()
-            .filter_map(|(name, label)| Some(format!("{name} {}", code(label.as_ref()?))))
-            .collect();
+        let number = |n: Option<f64>| n.map(|n| n.to_string());
+        let by: Vec<String> = [
+            ("model", l.model.clone()),
+            ("harness", l.harness.clone()),
+            ("kind", l.work.kind.clone()),
+            ("cost_usd", number(l.work.cost_usd)),
+            ("duration_secs", number(l.work.duration_secs)),
+        ]
+        .into_iter()
+        .filter_map(|(name, label)| Some(format!("{name} {}", code(&label?))))
+        .collect();
         let _ = writeln!(s, "| Attempt | {} |", by.join(", "));
     }
     // A verdict that was redone says so: which revision it is, the verdict
@@ -242,6 +249,34 @@ pub fn thread_summary(s: &oss_verdict_store::ThreadSummary) -> String {
         }
     }
     out
+}
+
+/// The attempts by label (`GET /v1/metrics/attempts`) for people.
+pub fn attempts_by(r: &oss_verdict_server::outcomes::AttemptsBy) -> String {
+    let by = r.by.as_str();
+    let mut s = format!(
+        "## Attempts by {by}, last {} days\n\n\
+         | {by} | Attempts | Accepted | Rejected | Boomerangs | Cost (USD) | Duration (s) |\n\
+         |---|---|---|---|---|---|---|\n",
+        r.since_days
+    );
+    if r.groups.is_empty() {
+        let _ = writeln!(s, "| none yet | 0 | 0 | 0 | 0 | 0 | 0 |");
+    }
+    for g in &r.groups {
+        let _ = writeln!(
+            s,
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            code(&g.key),
+            g.attempts,
+            g.accepted,
+            g.rejected,
+            g.boomerangs,
+            g.cost_usd,
+            g.duration_secs
+        );
+    }
+    s
 }
 
 /// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.

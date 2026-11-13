@@ -7,11 +7,11 @@ use crate::fact::{
     UpsertOutcome,
 };
 use crate::{
-    next_revision, ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts,
-    OutcomeLabel, OutcomeSource, Redo, Store, StoreError, StoredArtifact, StoredAttempt,
-    StoredContract, StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept,
-    VerdictObligationRow, ACCEPT,
+    next_revision, AttemptTally, AttemptWork, ContractKey, DecisionFilter, EvidenceFilter,
+    IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict,
+    ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Redo, Store, StoreError,
+    StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome, StoredRun,
+    StoredVerdict, TraceAccept, VerdictObligationRow, ACCEPT,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -89,6 +89,14 @@ fn contract_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredContract, StoreE
     })
 }
 
+fn work_from_row(r: &sqlx::postgres::PgRow) -> Result<AttemptWork, StoreError> {
+    Ok(AttemptWork {
+        kind: r.try_get("kind").map_err(decode)?,
+        cost_usd: r.try_get("cost_usd").map_err(decode)?,
+        duration_secs: r.try_get("duration_secs").map_err(decode)?,
+    })
+}
+
 fn attempt_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredAttempt, StoreError> {
     Ok(StoredAttempt {
         attempt: NewAttempt {
@@ -109,6 +117,7 @@ fn attempt_from_row(r: &sqlx::postgres::PgRow) -> Result<StoredAttempt, StoreErr
             input_artifact_digest: r.try_get("input_artifact_digest").map_err(decode)?,
             budget: r.try_get("budget").map_err(decode)?,
         },
+        work: work_from_row(r)?,
         started_at: r.try_get("started_at").map_err(decode)?,
     })
 }
@@ -201,18 +210,20 @@ impl PgStore {
 async fn insert_attempt_row<'c>(
     ex: impl sqlx::PgExecutor<'c>,
     a: &NewAttempt,
+    w: &AttemptWork,
 ) -> Result<StoredAttempt, StoreError> {
+    w.validate().map_err(|m| StoreError::Refused(m.into()))?;
     let row = sqlx::query(
         "INSERT INTO oss_verdict.attempts
              (id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
               principal_subject, model_provider, model_version, generation_settings,
               toolset_version, shim_policy_version, active_shims, environment_id,
-              input_artifact_digest, budget)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+              input_artifact_digest, budget, kind, cost_usd, duration_secs)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
          RETURNING id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
                    principal_subject, model_provider, model_version, generation_settings,
                    toolset_version, shim_policy_version, active_shims, environment_id,
-                   input_artifact_digest, budget, started_at",
+                   input_artifact_digest, budget, kind, cost_usd, duration_secs, started_at",
     )
     .bind(&a.id)
     .bind(&a.thread_id)
@@ -230,6 +241,9 @@ async fn insert_attempt_row<'c>(
     .bind(&a.environment_id)
     .bind(&a.input_artifact_digest)
     .bind(&a.budget)
+    .bind(&w.kind)
+    .bind(w.cost_usd)
+    .bind(w.duration_secs)
     .fetch_one(ex)
     .await
     .map_err(write_err)?;
@@ -262,12 +276,14 @@ async fn register_artifact<'c>(
 }
 
 /// Insert a verdict and its per-obligation rows, in the caller's transaction,
-/// as `revision`: the first, or the one `redo` asks for.
+/// as `revision`: the first, or the one `redo` asks for. `attempt_id` is the
+/// attempt of the run that issued it, if a run did.
 async fn insert_verdict_rows(
     tx: &mut sqlx::PgConnection,
     v: NewVerdict,
     revision: i32,
     redo: Option<Redo>,
+    attempt_id: Option<&str>,
 ) -> Result<StoredVerdict, StoreError> {
     let (revises, redo_reason) = match redo {
         Some(redo) => (Some(redo.revises), Some(redo.reason)),
@@ -278,8 +294,8 @@ async fn insert_verdict_rows(
              (contract_id, contract_version, artifact_digest, environment_id,
               evaluator_version, decision, accepted_scope, limitations, next_action,
               runner_id, tenant_id, principal_issuer, principal_subject,
-              revision, revises, redo_reason)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+              revision, revises, redo_reason, attempt_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          RETURNING id, issued_at",
     )
     .bind(v.contract_id)
@@ -298,6 +314,7 @@ async fn insert_verdict_rows(
     .bind(revision)
     .bind(revises)
     .bind(&redo_reason)
+    .bind(attempt_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(write_err)?;
@@ -361,14 +378,21 @@ async fn insert_run(
     revision: i32,
 ) -> Result<StoredRun, StoreError> {
     let redo = run.redo.take();
-    let attempt = insert_attempt_row(&mut *tx, &run.attempt).await?;
+    let attempt = insert_attempt_row(&mut *tx, &run.attempt, &run.work).await?;
     register_artifact(&mut *tx, &run.artifact).await?;
     let mut evidence = Vec::with_capacity(run.evidence.len());
     for e in &run.evidence {
         evidence.push(insert_evidence_row(&mut *tx, e).await?);
     }
     let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
-    let verdict = insert_verdict_rows(tx, run.verdict_citing(&ids)?, revision, redo).await?;
+    let verdict = insert_verdict_rows(
+        tx,
+        run.verdict_citing(&ids)?,
+        revision,
+        redo,
+        Some(&run.attempt.id),
+    )
+    .await?;
     Ok(StoredRun {
         attempt,
         evidence,
@@ -544,8 +568,46 @@ impl Store for PgStore {
         row.map(|r| contract_from_row(&r)).transpose()
     }
 
-    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
-        insert_attempt_row(&self.pool, &a).await
+    async fn insert_attempt_with(
+        &self,
+        a: NewAttempt,
+        work: AttemptWork,
+    ) -> Result<StoredAttempt, StoreError> {
+        insert_attempt_row(&self.pool, &a, &work).await
+    }
+
+    async fn attempt_tallies(
+        &self,
+        tenant_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<AttemptTally>, StoreError> {
+        sqlx::query(
+            "SELECT a.model_version, a.toolset_version, a.kind, a.cost_usd, a.duration_secs,
+                    v.decision,
+                    EXISTS (SELECT 1 FROM oss_verdict.outcomes o
+                            WHERE o.tenant_id = a.tenant_id AND o.verdict_id = v.id
+                              AND o.label = 'boomerang') AS boomerang
+             FROM oss_verdict.attempts a
+             LEFT JOIN oss_verdict.verdicts v
+                    ON v.tenant_id = a.tenant_id AND v.attempt_id = a.id
+             WHERE a.tenant_id = $1 AND a.started_at >= $2",
+        )
+        .bind(tenant_id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .map(|r| {
+            Ok(AttemptTally {
+                model: r.try_get("model_version").map_err(decode)?,
+                harness: r.try_get("toolset_version").map_err(decode)?,
+                work: work_from_row(r)?,
+                decision: r.try_get("decision").map_err(decode)?,
+                boomerang: r.try_get("boomerang").map_err(decode)?,
+            })
+        })
+        .collect()
     }
 
     async fn get_attempt(
@@ -557,7 +619,7 @@ impl Store for PgStore {
             "SELECT id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
                     principal_subject, model_provider, model_version, generation_settings,
                     toolset_version, shim_policy_version, active_shims, environment_id,
-                    input_artifact_digest, budget, started_at
+                    input_artifact_digest, budget, kind, cost_usd, duration_secs, started_at
              FROM oss_verdict.attempts WHERE tenant_id=$1 AND id=$2",
         )
         .bind(tenant_id)
@@ -688,7 +750,7 @@ impl Store for PgStore {
 
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let stored = insert_verdict_rows(&mut tx, v, 1, None).await?;
+        let stored = insert_verdict_rows(&mut tx, v, 1, None, None).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(stored)
     }

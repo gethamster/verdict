@@ -490,6 +490,7 @@ async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
         },
         weighed: vec![vec![0]],
         redo,
+        work: Default::default(),
     };
     assert!(s
         .record_run(run("plain", None))

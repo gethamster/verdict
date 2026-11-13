@@ -63,6 +63,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
         trace_thread: None,
         model: None,
         harness: None,
+        work: Default::default(),
         redo: None,
         reuse: false,
     };
