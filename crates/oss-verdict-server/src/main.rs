@@ -6,7 +6,10 @@
 //!   token.
 //! - `OSS_VERDICT_AUTH=none`: serve without authentication instead. One of the
 //!   two is required.
-//! - `DATABASE_URL`: where records live, `postgres://…` or `sqlite://PATH`.
+//! - `DATABASE_URL` (or `VERDICT_DATABASE_URL`): where records live,
+//!   `postgres://…` or `sqlite://PATH`.
+//! - `OSS_VERDICT_DB_MAX_CONNS` (or `VERDICT_DB_MAX_CONNS`): maximum Postgres
+//!   pool connections (default 10).
 //! - `OSS_VERDICT_ADDR`: the address to listen on (default `0.0.0.0:8080`, or
 //!   `127.0.0.1:8080` without authentication).
 //! - `OSS_VERDICT_MIGRATE=0`: do not apply migrations on start.
@@ -97,6 +100,7 @@ fn credentials_from_env() -> Result<Option<Credentials>, String> {
 async fn serve() -> Result<(), String> {
     let credentials = credentials_from_env()?;
     let url = std::env::var("DATABASE_URL")
+        .or_else(|_| std::env::var("VERDICT_DATABASE_URL"))
         .map_err(|_| format!("set DATABASE_URL to the store: {FORMS}"))?;
     let url = match StoreUrl::parse(&url) {
         Ok(StoreUrl::Memory) | Err(_) => {

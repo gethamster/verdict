@@ -15,10 +15,116 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    PgPool, Row,
+};
+use std::str::FromStr;
+use std::time::Duration;
 
 /// Embedded numbered migrations (`migrations/NNNN_*.sql`).
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
+
+/// Keeps a pooled connection only when it is outside a server transaction.
+///
+/// sqlx 0.8 leaves `BEGIN` open on the server when a `begin()` future is
+/// dropped before it completes. A bare string runs over the simple protocol,
+/// where `now()` equals `statement_timestamp()` unless an earlier statement
+/// opened a transaction.
+async fn outside_transaction(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    use sqlx::Executor;
+    let idle: bool = conn
+        .fetch_one("SELECT now() = statement_timestamp()")
+        .await?
+        .try_get(0)?;
+    if !idle {
+        tracing::warn!("discarded a pooled Postgres connection left inside a transaction");
+    }
+    Ok(idle)
+}
+
+/// Pool size from `$OSS_VERDICT_DB_MAX_CONNS` (or `$VERDICT_DB_MAX_CONNS`),
+/// else `default`.
+pub fn max_connections_from_env(default: u32) -> Result<u32, String> {
+    for name in ["OSS_VERDICT_DB_MAX_CONNS", "VERDICT_DB_MAX_CONNS"] {
+        if let Ok(raw) = std::env::var(name) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let n: u32 = trimmed
+                .parse()
+                .map_err(|_| format!("{name} must be an integer between 1 and 200: {raw:?}"))?;
+            if !(1..=200).contains(&n) {
+                return Err(format!(
+                    "{name} must be an integer between 1 and 200: {raw:?}"
+                ));
+            }
+            return Ok(n);
+        }
+    }
+    Ok(default)
+}
+
+/// Parse a Postgres URL, validating any custom `sslrootcert` path up front so
+/// a missing or unreadable certificate fails as a TLS error rather than a
+/// network outage.
+pub fn parse_connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    if let Ok(parsed) = url::Url::parse(url) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "sslrootcert" && !v.is_empty() && v != "system" {
+                let pem = std::fs::read(v.as_ref()).map_err(|e| sqlx::Error::Tls(Box::new(e)))?;
+                return PgConnectOptions::from_str(url).map(|o| o.ssl_root_cert_from_pem(pem));
+            }
+        }
+    }
+    PgConnectOptions::from_str(url)
+}
+
+/// Standard `PgPoolOptions` scoping unqualified names (`_sqlx_migrations`) to
+/// `oss_verdict` and discarding connections left inside cancelled transactions.
+pub fn pg_pool_options(max_connections: u32, acquire_timeout: Duration) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(acquire_timeout)
+        .test_before_acquire(false)
+        .before_acquire(|conn, _| Box::pin(outside_transaction(conn)))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::Executor::execute(conn, "SET search_path = oss_verdict, pg_catalog").await?;
+                Ok(())
+            })
+        })
+}
+
+/// Run migrations on a dedicated connection that closes afterwards so session
+/// timeouts and migration locks never leak back into the pool. Ensures
+/// `oss_verdict` exists before `_sqlx_migrations` is created when missing,
+/// without requiring `CREATE` on the database when `oss_verdict` was
+/// pre-created for a least-privilege role.
+pub async fn migrate_pool(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    use sqlx::{Connection, Executor};
+    let mut conn = pool.acquire().await?.detach();
+    let res = async {
+        conn.execute("SET lock_timeout = '10s'; SET statement_timeout = '60s'")
+            .await?;
+        conn.execute(
+            "DO $$
+             BEGIN
+                 IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'oss_verdict') THEN
+                     CREATE SCHEMA oss_verdict;
+                 END IF;
+             END $$",
+        )
+        .await?;
+        MIGRATOR.run(&mut conn).await
+    }
+    .await;
+    let _ = conn.close().await;
+    res
+}
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -178,11 +284,10 @@ async fn insert_evidence_row<'c>(
 
 impl PgStore {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .acquire_timeout(std::time::Duration::from_secs(3))
-            .connect_lazy(url)
-            .map_err(unavailable)?;
+        let max_conns =
+            max_connections_from_env(DEFAULT_MAX_CONNECTIONS).map_err(StoreError::Internal)?;
+        let opts = parse_connect_options(url).map_err(unavailable)?;
+        let pool = pg_pool_options(max_conns, Duration::from_secs(3)).connect_lazy_with(opts);
         Ok(Self { pool })
     }
 
@@ -191,8 +296,7 @@ impl PgStore {
     }
 
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        MIGRATOR
-            .run(&self.pool)
+        migrate_pool(&self.pool)
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))
     }
@@ -329,6 +433,25 @@ async fn insert_verdict_rows(
     })
 }
 
+/// Serialize writers for the same verdict identity inside a transaction so
+/// concurrent runs or redos decide against the committed revision order
+/// before inserting attempt or evidence rows.
+async fn lock_verdict_identity(
+    tx: &mut sqlx::PgConnection,
+    v: &NewVerdict,
+) -> Result<(), StoreError> {
+    let key = format!(
+        "oss_verdict.verdict:{}:{}:{}:{}:{}",
+        v.contract_id, v.contract_version, v.artifact_digest, v.evaluator_version, v.environment_id
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&key)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+    Ok(())
+}
+
 /// The newest verdict for `v`'s contract, artifact, environment and
 /// evaluator, as `(id, revision)`, read in the caller's transaction.
 async fn newest_revision(
@@ -415,7 +538,7 @@ impl PgStore {
         .bind(&ids)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         {
             by_verdict
                 .entry(r.try_get("verdict_id").map_err(decode)?)
@@ -476,8 +599,8 @@ impl Store for PgStore {
         let row = sqlx::query("SELECT max(version) AS v FROM _sqlx_migrations WHERE success")
             .fetch_one(&self.pool)
             .await
-            .map_err(unavailable)?;
-        row.try_get::<Option<i64>, _>("v").map_err(unavailable)
+            .map_err(read_err)?;
+        row.try_get::<Option<i64>, _>("v").map_err(decode)
     }
 
     async fn insert_contract_with_obligations(
@@ -522,7 +645,7 @@ impl Store for PgStore {
         .bind(k.version as i32)
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         row.map(|r| contract_from_row(&r)).transpose()
     }
 
@@ -540,7 +663,7 @@ impl Store for PgStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         row.map(|r| contract_from_row(&r)).transpose()
     }
 
@@ -564,7 +687,7 @@ impl Store for PgStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         row.map(|r| attempt_from_row(&r)).transpose()
     }
 
@@ -626,7 +749,7 @@ impl Store for PgStore {
         .bind(&f.artifact_digest)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         rows.iter().map(evidence_from_row).collect()
     }
 
@@ -653,24 +776,27 @@ impl Store for PgStore {
         .bind(environment_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         rows.iter().map(evidence_from_row).collect()
     }
 
     async fn record_run(&self, run: NewRun) -> Result<StoredRun, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        // Two runs can both find no verdict here, or both find the verdict
-        // they redo to be the newest. The verdict's unique key, which
-        // includes the revision, then lets only one commit: the other waits
-        // for it at its own verdict insert, is refused there and rolls back
-        // whole.
-        let revision = newest_revision(&mut tx, &run.verdict)
-            .await
-            .map_err(read_err)
-            .and_then(|newest| next_revision(newest, run.redo.as_ref()));
-        let stored = match revision {
-            Ok(revision) => insert_run(&mut tx, run, revision).await,
-            Err(refused) => Err(refused),
+        // Serialize runs targeting the same verdict identity so concurrent
+        // runs and redos observe committed revisions in order and never waste
+        // rolled-back attempt/evidence rows.
+        let stored = match lock_verdict_identity(&mut tx, &run.verdict).await {
+            Ok(()) => {
+                let revision = newest_revision(&mut tx, &run.verdict)
+                    .await
+                    .map_err(read_err)
+                    .and_then(|newest| next_revision(newest, run.redo.as_ref()));
+                match revision {
+                    Ok(revision) => insert_run(&mut tx, run, revision).await,
+                    Err(refused) => Err(refused),
+                }
+            }
+            Err(err) => Err(err),
         };
         // A refused run is taken back now, not when the connection is next
         // used, so it holds nothing another writer waits for.
@@ -688,9 +814,29 @@ impl Store for PgStore {
 
     async fn insert_verdict(&self, v: NewVerdict) -> Result<StoredVerdict, StoreError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let stored = insert_verdict_rows(&mut tx, v, 1, None).await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(stored)
+        let stored = match lock_verdict_identity(&mut tx, &v).await {
+            Ok(()) => {
+                let revision = newest_revision(&mut tx, &v)
+                    .await
+                    .map_err(read_err)
+                    .and_then(|newest| next_revision(newest, None));
+                match revision {
+                    Ok(revision) => insert_verdict_rows(&mut tx, v, revision, None).await,
+                    Err(refused) => Err(refused),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        match stored {
+            Ok(stored) => {
+                tx.commit().await.map_err(unavailable)?;
+                Ok(stored)
+            }
+            Err(refused) => {
+                let _ = tx.rollback().await;
+                Err(refused)
+            }
+        }
     }
 
     async fn get_verdict(
@@ -717,7 +863,7 @@ impl Store for PgStore {
         .bind(evaluator_version)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         Ok(self.verdicts_from_rows(rows).await?.pop())
     }
 
@@ -743,7 +889,7 @@ impl Store for PgStore {
         .bind(i64::from(f.limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         self.verdicts_from_rows(rows).await
     }
 
@@ -760,7 +906,7 @@ impl Store for PgStore {
         .bind(id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         Ok(self.verdicts_from_rows(rows).await?.pop())
     }
 
@@ -817,7 +963,7 @@ impl Store for PgStore {
         .bind(verdict_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .iter()
         .map(|r| {
             Ok(StoredOutcome {
@@ -869,7 +1015,7 @@ impl Store for PgStore {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .iter()
         .map(|r| {
             Ok(ObservedAccept {
@@ -887,7 +1033,7 @@ impl Store for PgStore {
         .bind(observed_before)
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         Ok(ObservedAccepts {
             accepts,
             pending: rest.try_get("pending").map_err(decode)?,
@@ -928,7 +1074,7 @@ impl Store for PgStore {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .iter()
         .map(|r| {
             Ok(TraceAccept {
@@ -957,7 +1103,7 @@ impl Store for PgStore {
         .bind(h)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(write_err)?;
         if inserted.rows_affected() == 1 {
             return Ok(IdemClaim::New);
         }
@@ -969,7 +1115,7 @@ impl Store for PgStore {
         .bind(k)
         .fetch_optional(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         // Released between the two statements: the other request failed.
         let Some(row) = row else {
             return Ok(IdemClaim::InProgress);
@@ -996,7 +1142,7 @@ impl Store for PgStore {
         .bind(st as i16)
         .execute(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(write_err)?;
         match done.rows_affected() {
             1 => Ok(()),
             _ => Err(StoreError::Internal(
@@ -1011,7 +1157,7 @@ impl Store for PgStore {
             .bind(k)
             .execute(&self.pool)
             .await
-            .map_err(unavailable)?;
+            .map_err(write_err)?;
         Ok(())
     }
 }
@@ -1032,11 +1178,10 @@ pub struct PgFactStore {
 
 impl PgFactStore {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .acquire_timeout(std::time::Duration::from_secs(3))
-            .connect_lazy(url)
-            .map_err(unavailable)?;
+        let max_conns =
+            max_connections_from_env(DEFAULT_MAX_CONNECTIONS).map_err(StoreError::Internal)?;
+        let opts = parse_connect_options(url).map_err(unavailable)?;
+        let pool = pg_pool_options(max_conns, Duration::from_secs(3)).connect_lazy_with(opts);
         Ok(Self { pool })
     }
 
@@ -1194,7 +1339,7 @@ impl FactStore for PgFactStore {
         sqlx::query("SELECT count(*) AS n FROM oss_verdict.span_facts")
             .fetch_one(&self.pool)
             .await
-            .map_err(unavailable)?
+            .map_err(read_err)?
             .try_get("n")
             .map_err(decode)
     }
@@ -1207,7 +1352,7 @@ impl FactStore for PgFactStore {
         )
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .try_get("n")
         .map_err(decode)
     }
@@ -1219,7 +1364,7 @@ impl FactStore for PgFactStore {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         rows.into_iter()
             .map(|r| {
                 Ok(SpanConflict {
@@ -1241,7 +1386,7 @@ impl FactStore for PgFactStore {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         rows.into_iter()
             .map(|r| {
                 Ok(EventConflict {
@@ -1313,7 +1458,7 @@ impl FactStore for PgFactStore {
         .bind(thread_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         // One model call per key. Its usage is the earliest attempt that
         // reported any: a failed first attempt usually reports none.
         let calls = sqlx::query(
@@ -1337,7 +1482,7 @@ impl FactStore for PgFactStore {
         .bind(thread_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         let models: Vec<String> = sqlx::query_scalar(
             "SELECT model FROM oss_verdict.span_facts
              WHERE thread_id = $1 AND is_model_call AND model IS NOT NULL
@@ -1346,7 +1491,7 @@ impl FactStore for PgFactStore {
         .bind(thread_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         let checks = sqlx::query(
             "SELECT contract_id, check_id, verdict, confidence, start_unix_nano
              FROM oss_verdict.span_facts
@@ -1356,7 +1501,7 @@ impl FactStore for PgFactStore {
         .bind(thread_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .into_iter()
         .map(|r| {
             Ok(TraceCheck {
@@ -1376,7 +1521,7 @@ impl FactStore for PgFactStore {
         .bind(thread_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         {
             events.insert(
                 r.try_get::<String, _>("event_name").map_err(decode)?,
@@ -1391,7 +1536,7 @@ impl FactStore for PgFactStore {
         .bind(oss_verdict_schema::attrs::event::CORRECTION)
         .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?;
+        .map_err(read_err)?;
         Ok(ThreadSummary {
             thread_id: thread_id.to_owned(),
             spans: totals.try_get("spans").map_err(decode)?,
@@ -1427,7 +1572,7 @@ impl FactStore for PgFactStore {
         .bind(since)
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
+        .map_err(read_err)?
         .iter()
         .map(|r| {
             Ok(TraceCorrection {

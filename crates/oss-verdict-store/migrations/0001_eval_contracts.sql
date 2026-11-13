@@ -1,5 +1,12 @@
 -- oss-verdict own tables live in their own schema, never System's.
-CREATE SCHEMA IF NOT EXISTS oss_verdict;
+-- Create the schema only when missing so a least-privilege role whose
+-- oss_verdict schema was pre-created needs no CREATE privilege on the database.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'oss_verdict') THEN
+        CREATE SCHEMA oss_verdict;
+    END IF;
+END $$;
 
 CREATE TABLE oss_verdict.eval_contracts (
     id            BIGSERIAL PRIMARY KEY,
