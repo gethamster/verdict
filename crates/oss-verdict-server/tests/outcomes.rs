@@ -652,3 +652,65 @@ async fn a_thread_set_on_the_resource_links_corrections() {
         1
     );
 }
+
+/// `GET /v1/metrics/attempts` counts an organization's attempts by label,
+/// and refuses a query it cannot answer; `POST /v1/attempts` takes what the
+/// work was and took, and refuses an amount that is not a number of 0 or more.
+#[tokio::test]
+async fn attempts_are_counted_by_label() {
+    let s: Arc<dyn Store> = Arc::new(MemStore::new());
+    let v = verdict(&*s, "org", "sha256:a", "env", "accept").await;
+    let app = oss_verdict_server::app(s.clone());
+    let attempt = |id: &str, extra: Value| {
+        let mut body = json!({
+            "id": id, "thread_id": "t", "contract_id": v.verdict.contract_id,
+            "tenant_id": "org", "project_id": "p",
+            "principal_issuer": "i", "principal_subject": "s",
+            "model_version": "m",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Request::post("/v1/attempts")
+            .header("content-type", "application/json")
+            .header("idempotency-key", id)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (code, got) = call(
+        &app,
+        attempt(
+            "a1",
+            json!({"kind": "fix", "cost_usd": 0.5, "duration_secs": 3}),
+        ),
+    )
+    .await;
+    assert_eq!(code, 202, "{got}");
+    let (_, got) = get(&app, "/v1/attempts/org/a1").await;
+    assert_eq!(
+        (&got["kind"], &got["cost_usd"], &got["duration_secs"]),
+        (&json!("fix"), &json!(0.5), &json!(3.0))
+    );
+    let (code, got) = call(&app, attempt("a2", json!({"cost_usd": -1}))).await;
+    assert_eq!(code, 400, "{got}");
+
+    let (code, got) = get(&app, "/v1/metrics/attempts?tenant=org&by=model").await;
+    assert_eq!(code, 200, "{got}");
+    assert_eq!(
+        got,
+        json!({"by": "model", "since_days": 30, "groups": [
+            {"key": "m", "attempts": 1, "accepted": 0, "rejected": 0, "boomerangs": 0,
+             "cost_usd": 0.5, "duration_secs": 3.0}]}),
+        "an attempt recorded without a run has no verdict"
+    );
+    for bad in [
+        "/v1/metrics/attempts?by=model",
+        "/v1/metrics/attempts?tenant=org",
+        "/v1/metrics/attempts?tenant=org&by=colour",
+        "/v1/metrics/attempts?tenant=org&by=kind&since_days=0",
+        "/v1/metrics/attempts?tenant=org&by=kind&since_days=3651",
+    ] {
+        let (code, got) = get(&app, bad).await;
+        assert_eq!(code, 400, "{bad}: {got}");
+    }
+}

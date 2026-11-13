@@ -210,6 +210,8 @@ enum Command {
             help_heading = "Advanced"
         )]
         harness: Option<String>,
+        #[command(flatten)]
+        work: Box<WorkArgs>,
         /// Run every check again for files that already have a verdict in
         /// this environment, and record the result as a new revision of it,
         /// with REASON (say why, such as a flaky test or a missing tool).
@@ -370,13 +372,27 @@ enum Command {
     /// Of the latest accepted work whose first accept is at least the window
     /// old, the share with a boomerang. One piece of work is one set of files
     /// accepted under one contract, in however many environments.
+    ///
+    /// With --by, instead one row for each model, harness or kind recorded on
+    /// the attempts started in the last --since-days days: how many attempts,
+    /// how many were accepted and rejected, how many accepted ones came back,
+    /// and what they cost and took in all.
     Rate {
+        /// Count attempts by this label instead, one row per value; attempts
+        /// without one are counted as (none)
+        #[arg(long, value_name = "LABEL")]
+        by: Option<RateBy>,
+        /// With --by, count the attempts started in the last DAYS days
+        /// (--last and --window-days do not apply)
+        #[arg(long, value_name = "DAYS", default_value_t = 30, requires = "by",
+              value_parser = clap::value_parser!(u32).range(1..=3650))]
+        since_days: u32,
         /// How many pieces of fully observed work to count
-        #[arg(long, value_name = "N", default_value_t = 50,
+        #[arg(long, value_name = "N", default_value_t = 50, conflicts_with = "by",
               value_parser = clap::value_parser!(u32).range(1..=1000))]
         last: u32,
         /// How long accepted work is watched, in days
-        #[arg(long, value_name = "DAYS", default_value_t = 7,
+        #[arg(long, value_name = "DAYS", default_value_t = 7, conflicts_with = "by",
               value_parser = clap::value_parser!(u32).range(0..=3650))]
         window_days: u32,
         /// Print the result as JSON
@@ -391,6 +407,27 @@ enum Command {
     /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
     /// .claude/skills/oss-verdict/SKILL.md`.
     Skill,
+}
+
+/// The attempt label `rate --by` counts by.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RateBy {
+    /// The model, from `run --model`
+    Model,
+    /// The harness, from `run --harness`
+    Harness,
+    /// The kind of work, from `run --kind`
+    Kind,
+}
+
+impl RateBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Harness => "harness",
+            Self::Kind => "kind",
+        }
+    }
 }
 
 /// How to print what `extends` found.
@@ -415,6 +452,43 @@ enum TraceFormat {
 enum Label {
     Boomerang,
     Clean,
+}
+
+/// What the work a run judges was and took, recorded on its attempt.
+#[derive(clap::Args)]
+struct WorkArgs {
+    /// The kind of work being judged, recorded on this run's attempt: a
+    /// label of your choosing, such as `fix` or `feature`.
+    /// Default: $OSS_VERDICT_KIND
+    #[arg(
+        long,
+        value_name = "TEXT",
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    kind: Option<String>,
+    /// What the work being judged cost, in US dollars, recorded on this
+    /// run's attempt: a number of 0 or more, such as 0.25.
+    /// Default: $OSS_VERDICT_COST_USD
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        allow_hyphen_values = true,
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    cost_usd: Option<String>,
+    /// How long the work being judged took, in seconds, recorded on this
+    /// run's attempt: a number of 0 or more.
+    /// Default: $OSS_VERDICT_DURATION_SECS
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        allow_hyphen_values = true,
+        hide_short_help = true,
+        help_heading = "Advanced"
+    )]
+    duration_secs: Option<String>,
 }
 
 /// Whose records, and where, for commands that judge no files.
@@ -703,6 +777,7 @@ async fn run(command: Command) -> Result<i32> {
             trace_thread,
             model,
             harness,
+            work,
             redo,
             base,
             no_reuse,
@@ -712,6 +787,20 @@ async fn run(command: Command) -> Result<i32> {
             let redo = flow::redo_reason(redo)?;
             let model = flow::label("--model", "OSS_VERDICT_MODEL", model)?;
             let harness = flow::label("--harness", "OSS_VERDICT_HARNESS", harness)?;
+            let WorkArgs {
+                kind,
+                cost_usd,
+                duration_secs,
+            } = *work;
+            let work = oss_verdict_store::AttemptWork {
+                kind: flow::label("--kind", "OSS_VERDICT_KIND", kind)?,
+                cost_usd: flow::amount("--cost-usd", "OSS_VERDICT_COST_USD", cost_usd)?,
+                duration_secs: flow::amount(
+                    "--duration-secs",
+                    "OSS_VERDICT_DURATION_SECS",
+                    duration_secs,
+                )?,
+            };
             let jobs = flow::jobs_given(jobs)?;
             let fail_fast = flow::fail_fast_or_default(fail_fast)?;
             let brief = flow::brief_or_default(brief)?;
@@ -742,6 +831,7 @@ async fn run(command: Command) -> Result<i32> {
                 trace_thread: trace_thread_of(trace_thread)?,
                 model,
                 harness,
+                work,
                 redo,
                 reuse: !no_reuse && !keeps_nothing,
             };
@@ -1007,10 +1097,43 @@ async fn run(command: Command) -> Result<i32> {
             }
         }
         Command::Rate {
+            by: Some(by),
+            since_days,
+            json,
+            records,
+            ..
+        } => {
+            let api = Place::choose(records.place.store, records.place.server)?
+                .connect()
+                .await?;
+            let path = format!(
+                "/v1/metrics/attempts?tenant={}&by={}&since_days={since_days}",
+                oss_verdict_cli::api::segment(&records.tenant),
+                by.as_str()
+            );
+            let got = api.get(&path, "counting the attempts").await;
+            close(&api).await;
+            let r = got?.ok_or_else(|| {
+                Error::Usage(
+                    "the service cannot count attempts by label yet: `rate --by` needs a \
+                     service of this version"
+                        .into(),
+                )
+            })?;
+            let text = if json {
+                format!("{r:#}\n")
+            } else {
+                render::attempts_by(&oss_verdict_cli::api::parse(&r, "counting the attempts")?)
+            };
+            emit(text.as_bytes(), "the attempt counts")?;
+            Ok(0)
+        }
+        Command::Rate {
             last,
             window_days,
             json,
             records,
+            ..
         } => {
             let api = Place::choose(records.place.store, records.place.server)?
                 .connect()

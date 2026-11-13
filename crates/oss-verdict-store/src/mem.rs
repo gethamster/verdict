@@ -1,10 +1,11 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
 use crate::{
-    next_revision, ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, ObservedAccepts,
-    OutcomeLabel, OutcomeSource, Store, StoreError, StoredArtifact, StoredAttempt, StoredContract,
-    StoredEvidence, StoredOutcome, StoredRun, StoredVerdict, TraceAccept,
+    next_revision, AttemptTally, AttemptWork, ContractKey, DecisionFilter, EvidenceFilter,
+    IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict,
+    ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Store, StoreError,
+    StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome, StoredRun,
+    StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -27,6 +28,8 @@ pub struct MemStore {
     evidence: Mutex<Vec<StoredEvidence>>,
     verdicts: Mutex<Vec<StoredVerdict>>,
     outcomes: Mutex<Vec<StoredOutcome>>,
+    /// For each verdict a run issued, `(tenant_id, attempt id, verdict id)`.
+    run_verdicts: Mutex<Vec<(String, String, i64)>>,
     idem: Mutex<IdemMap>,
 }
 
@@ -233,18 +236,59 @@ impl Store for MemStore {
             .cloned())
     }
 
-    async fn insert_attempt(&self, a: NewAttempt) -> Result<StoredAttempt, StoreError> {
+    async fn insert_attempt_with(
+        &self,
+        a: NewAttempt,
+        work: AttemptWork,
+    ) -> Result<StoredAttempt, StoreError> {
         self.up()?;
         let contracts = self.contracts.lock().expect("lock");
         let mut all = self.attempts.lock().expect("lock");
         check_attempt(&contracts, &all, &a)?;
+        work.validate().map_err(|m| StoreError::Refused(m.into()))?;
         let s = StoredAttempt {
             attempt: a,
+            work,
             started_at: chrono::Utc::now(),
         };
         all.push(s.clone());
         Ok(s)
     }
+    async fn attempt_tallies(
+        &self,
+        tenant_id: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AttemptTally>, StoreError> {
+        self.up()?;
+        let attempts = self.attempts.lock().expect("lock");
+        let verdicts = self.verdicts.lock().expect("lock");
+        let outcomes = self.outcomes.lock().expect("lock");
+        let run_verdicts = self.run_verdicts.lock().expect("lock");
+        Ok(attempts
+            .iter()
+            .filter(|s| s.attempt.tenant_id == tenant_id && s.started_at >= since)
+            .map(|s| {
+                let verdict = run_verdicts
+                    .iter()
+                    .find(|(t, a, _)| *t == s.attempt.tenant_id && *a == s.attempt.id)
+                    .and_then(|(_, _, id)| verdicts.iter().find(|v| v.id == *id));
+                AttemptTally {
+                    model: s.attempt.model_version.clone(),
+                    harness: s.attempt.toolset_version.clone(),
+                    work: s.work.clone(),
+                    decision: verdict.map(|v| v.verdict.decision.clone()),
+                    boomerang: verdict.is_some_and(|v| {
+                        outcomes.iter().any(|o| {
+                            o.outcome.verdict_id == v.id
+                                && o.outcome.tenant_id == tenant_id
+                                && o.outcome.label == OutcomeLabel::Boomerang
+                        })
+                    }),
+                }
+            })
+            .collect())
+    }
+
     async fn get_attempt(
         &self,
         tenant_id: &str,
@@ -370,10 +414,14 @@ impl Store for MemStore {
         check_verdict(&contracts, &verdict)?;
         let revision = next_revision(newest_revision(&verdicts, &verdict), run.redo.as_ref())?;
         check_attempt(&contracts, &attempts, &run.attempt)?;
+        run.work
+            .validate()
+            .map_err(|m| StoreError::Refused(m.into()))?;
         let now = chrono::Utc::now();
         let (had_attempts, had_artifacts) = (attempts.len(), artifacts.len());
         let attempt = StoredAttempt {
             attempt: run.attempt,
+            work: run.work,
             started_at: now,
         };
         attempts.push(attempt.clone());
@@ -417,6 +465,11 @@ impl Store for MemStore {
             redo_reason,
         };
         verdicts.push(verdict.clone());
+        self.run_verdicts.lock().expect("lock").push((
+            attempt.attempt.tenant_id.clone(),
+            attempt.attempt.id.clone(),
+            verdict.id,
+        ));
         Ok(StoredRun {
             attempt,
             evidence: stored,

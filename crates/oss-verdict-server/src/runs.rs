@@ -22,7 +22,7 @@ use crate::verdicts::{contract_to_judge, new_verdict, weigh, IssueVerdictRequest
 use crate::{error::ApiError, request_id::RequestId, AppState};
 use axum::{extract::State, Extension, Json};
 use oss_verdict_store::{
-    ContractKey, NewArtifact, NewAttempt, NewEvidence, NewRun, Redo, StoredRun,
+    AttemptWork, ContractKey, NewArtifact, NewAttempt, NewEvidence, NewRun, Redo, StoredRun,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,15 @@ pub struct RunAttempt {
     pub active_shims: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<serde_json::Value>,
+    /// The kind of work, such as `fix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What the attempt cost, in US dollars: a finite number, 0 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// How long the work took, in seconds: a finite number, 0 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
 }
 
 /// One piece of evidence's own fields; the rest come from the top of the
@@ -139,6 +148,12 @@ pub async fn record(
     let (contract_id, obligations) =
         contract_to_judge(&st, &key, &req.environment_id, &rid.0).await?;
 
+    let work = AttemptWork {
+        kind: req.attempt.kind,
+        cost_usd: req.attempt.cost_usd,
+        duration_secs: req.attempt.duration_secs,
+    };
+    work.validate().map_err(|m| bad(format!("attempt.{m}")))?;
     let attempt = NewAttempt {
         id: req.attempt.id,
         thread_id: req.attempt.thread_id.unwrap_or_else(|| req.thread.clone()),
@@ -224,6 +239,7 @@ pub async fn record(
         .store
         .record_run(NewRun {
             attempt,
+            work,
             artifact,
             evidence,
             verdict,

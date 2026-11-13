@@ -5,10 +5,10 @@
 use oss_verdict_store::pg::MIGRATOR;
 use oss_verdict_store::sqlite::SQLITE_MIGRATOR;
 use oss_verdict_store::{
-    ContractKey, DecisionFilter, EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt,
-    NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict, ObservedAccept, OpenError,
-    OutcomeLabel, OutcomeSource, PgStore, Redo, SqliteStore, Store, StoreError, StoreUrl,
-    StoredVerdict, VerdictObligationRow,
+    group_attempts, AttemptGroup, AttemptLabel, AttemptWork, ContractKey, DecisionFilter,
+    EvidenceFilter, IdemClaim, MemStore, NewArtifact, NewAttempt, NewContract, NewEvidence,
+    NewOutcome, NewRun, NewVerdict, ObservedAccept, OpenError, OutcomeLabel, OutcomeSource,
+    PgStore, Redo, SqliteStore, Store, StoreError, StoreUrl, StoredVerdict, VerdictObligationRow,
 };
 use std::sync::Arc;
 
@@ -377,6 +377,7 @@ fn run(org: &str, contract_id: i64, attempt_id: &str, env: &str) -> NewRun {
         verdict: v,
         weighed: vec![vec![0], vec![1]],
         redo: None,
+        work: AttemptWork::default(),
     }
 }
 
@@ -1260,6 +1261,155 @@ async fn idempotency(s: &S) {
     );
 }
 
+/// What an attempt's work was and took is stored on it, a run's attempt is
+/// counted with the verdict the run issued, and the counts group by label.
+async fn attempt_work(s: &S) {
+    let org = "w-org";
+    let c = s.insert_contract(contract(org, 1)).await.unwrap();
+    let fix = |cost: Option<f64>, secs: Option<f64>| AttemptWork {
+        kind: Some("fix".into()),
+        cost_usd: cost,
+        duration_secs: secs,
+    };
+    let lone = s
+        .insert_attempt_with(attempt(org, "w-lone", c.id), fix(Some(0.5), None))
+        .await
+        .unwrap();
+    assert_eq!(lone.work, fix(Some(0.5), None));
+    assert_eq!(
+        s.get_attempt(org, "w-lone").await.unwrap(),
+        Some(lone),
+        "the work reads back exactly as stored"
+    );
+    let plain = s
+        .insert_attempt(attempt(org, "w-plain", c.id))
+        .await
+        .unwrap();
+    assert_eq!(plain.work, AttemptWork::default());
+    for (id, bad) in [
+        ("w-neg", fix(Some(-0.01), None)),
+        ("w-nan", fix(Some(f64::NAN), None)),
+        ("w-inf", fix(None, Some(f64::INFINITY))),
+    ] {
+        assert!(
+            s.insert_attempt_with(attempt(org, id, c.id), bad)
+                .await
+                .is_err(),
+            "{id} is refused"
+        );
+        assert_eq!(s.get_attempt(org, id).await.unwrap(), None, "{id}");
+    }
+
+    // A rejected run by model a, then an accepted run by model b that came
+    // back: each run's attempt keeps its work and counts with its verdict.
+    let model = |m: &str, mut r: NewRun, w: AttemptWork| {
+        r.attempt.model_version = Some(m.into());
+        r.work = w;
+        r
+    };
+    let rejected = s
+        .record_run(model(
+            "a",
+            rejecting(run(org, c.id, "w-a", "env-a")),
+            fix(Some(0.01), None),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.attempt.work, fix(Some(0.01), None));
+    assert_eq!(
+        s.get_attempt(org, "w-a").await.unwrap().unwrap().work,
+        fix(Some(0.01), None),
+        "a rejected run's attempt keeps its work"
+    );
+    let accepted = s
+        .record_run(model(
+            "b",
+            run(org, c.id, "w-b", "env-b"),
+            fix(Some(0.2), Some(12.0)),
+        ))
+        .await
+        .unwrap();
+    s.insert_outcome(NewOutcome {
+        tenant_id: org.into(),
+        verdict_id: accepted.verdict.id,
+        label: OutcomeLabel::Boomerang,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
+    // A clean outcome is not a boomerang.
+    let clean = s
+        .record_run(model(
+            "b",
+            run(org, c.id, "w-c", "env-c"),
+            AttemptWork::default(),
+        ))
+        .await
+        .unwrap();
+    s.insert_outcome(NewOutcome {
+        tenant_id: org.into(),
+        verdict_id: clean.verdict.id,
+        label: OutcomeLabel::Clean,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    })
+    .await
+    .unwrap();
+
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let tallies = s.attempt_tallies(org, since).await.unwrap();
+    assert_eq!(tallies.len(), 5, "every attempt of the organization");
+    let group = |key: &str, n: [i64; 4], cost: f64, secs: f64| AttemptGroup {
+        key: key.into(),
+        attempts: n[0],
+        accepted: n[1],
+        rejected: n[2],
+        boomerangs: n[3],
+        cost_usd: cost,
+        duration_secs: secs,
+    };
+    assert_eq!(
+        group_attempts(&tallies, AttemptLabel::Model),
+        [
+            group("a", [1, 0, 1, 0], 0.01, 0.0),
+            group("b", [2, 2, 0, 1], 0.2, 12.0),
+            group("(none)", [2, 0, 0, 0], 0.5, 0.0),
+        ]
+    );
+    assert_eq!(
+        group_attempts(&tallies, AttemptLabel::Kind),
+        [
+            group("fix", [3, 1, 1, 1], 0.71, 12.0),
+            group("(none)", [2, 1, 0, 0], 0.0, 0.0),
+        ]
+    );
+    assert_eq!(
+        group_attempts(&tallies, AttemptLabel::Harness),
+        [group("(none)", [5, 2, 1, 1], 0.71, 12.0)]
+    );
+    let later = chrono::Utc::now() + chrono::Duration::days(1);
+    assert!(
+        s.attempt_tallies(org, later).await.unwrap().is_empty(),
+        "attempts started before `since` are left out"
+    );
+    assert!(
+        s.attempt_tallies("w-nobody", since)
+            .await
+            .unwrap()
+            .is_empty(),
+        "another organization's attempts are left out"
+    );
+}
+
 async fn suite(s: S) {
     s.ping().await.unwrap();
     contracts(&s).await;
@@ -1270,6 +1420,7 @@ async fn suite(s: S) {
     redos(&s).await;
     decisions(&s).await;
     outcomes(&s).await;
+    attempt_work(&s).await;
     idempotency(&s).await;
 }
 
@@ -1506,7 +1657,10 @@ async fn a_sqlite_store_from_before_revisions_upgrades() {
     .unwrap();
 
     s.migrate().await.unwrap();
-    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    assert_eq!(
+        s.migration_version().await.unwrap(),
+        SQLITE_MIGRATOR.iter().map(|m| m.version).max()
+    );
     let broken = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(s.pool())
         .await
@@ -1575,6 +1729,64 @@ async fn a_sqlite_store_from_before_revisions_upgrades() {
             .to_string();
         assert!(err.contains("insert-only"), "{statement}: {err}");
     }
+}
+
+/// A SQLite store from before attempts recorded their work upgrades: its
+/// attempts read back with none, and are counted with none.
+#[tokio::test]
+async fn a_sqlite_store_from_before_attempt_work_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let older = dir.path().join("migrations");
+    std::fs::create_dir(&older).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name.as_str() < "0013" {
+            std::fs::copy(&path, older.join(&name)).unwrap();
+        }
+    }
+    let s = SqliteStore::open(&dir.path().join("work.db"))
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(older.as_path())
+        .await
+        .unwrap()
+        .run(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    let c = s.insert_contract(contract("wu-org", 1)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO attempts
+             (id, thread_id, contract_id, tenant_id, project_id, principal_issuer,
+              principal_subject, model_version, started_at)
+         VALUES ('old', 't', ?, 'wu-org', 'p', 'i', 's', 'm', ?)",
+    )
+    .bind(c.id)
+    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+    .execute(s.pool())
+    .await
+    .unwrap();
+
+    s.migrate().await.unwrap();
+    let old = s.get_attempt("wu-org", "old").await.unwrap().unwrap();
+    assert_eq!(old.attempt.model_version.as_deref(), Some("m"));
+    assert_eq!(old.work, AttemptWork::default());
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let tallies = s.attempt_tallies("wu-org", since).await.unwrap();
+    assert_eq!(
+        group_attempts(&tallies, AttemptLabel::Kind),
+        [AttemptGroup {
+            key: "(none)".into(),
+            attempts: 1,
+            accepted: 0,
+            rejected: 0,
+            boomerangs: 0,
+            cost_usd: 0.0,
+            duration_secs: 0.0,
+        }]
+    );
 }
 
 /// In SQLite, as in Postgres, records are insert-only below the store too.

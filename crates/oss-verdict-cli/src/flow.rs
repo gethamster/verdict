@@ -80,7 +80,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
 use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunEvidence};
-use oss_verdict_store::{Redo, StoredContract, StoredEvidence, StoredRun, StoredVerdict};
+use oss_verdict_store::{
+    AttemptWork, Redo, StoredContract, StoredEvidence, StoredRun, StoredVerdict,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,7 +208,7 @@ pub fn tracked_list(file: Option<PathBuf>) -> Result<Option<TrackedList>> {
     TrackedList::read(&file).map(Some)
 }
 
-/// The most bytes a `--model` or `--harness` label may hold.
+/// The most bytes a `--model`, `--harness` or `--kind` label may hold.
 const LABEL_MAX: usize = 200;
 
 /// The label given for the work a run judges, when one is: `given` (from
@@ -235,6 +237,25 @@ pub fn label(flag: &str, var: &str, given: Option<String>) -> Result<Option<Stri
         "{from} takes a label of 1 to {LABEL_MAX} bytes with no control characters, and this \
          one {problem}. No check ran and nothing was recorded."
     )))
+}
+
+/// The amount given for the work a run judges, when one is: `given` (from
+/// `flag`, `--cost-usd` or `--duration-secs`) if given, else `$var` unless it
+/// is unset or empty. It must be a finite number, 0 or more, such as `0.25`.
+pub fn amount(flag: &str, var: &str, given: Option<String>) -> Result<Option<f64>> {
+    let (from, value) = match (given, std::env::var_os(var)) {
+        (Some(v), _) => (flag.to_owned(), v),
+        (None, Some(v)) if v.is_empty() => return Ok(None),
+        (None, Some(v)) => (format!("${var}"), v.to_string_lossy().into_owned()),
+        (None, None) => return Ok(None),
+    };
+    match value.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+        _ => Err(Error::Usage(format!(
+            "{from} takes a number of 0 or more, such as 0.25, and {value:?} is not one. No \
+             check ran and nothing was recorded."
+        ))),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +305,10 @@ pub struct Options {
     /// The harness, the agent tooling, that did the work (from `--harness`),
     /// recorded on the run's attempt as `toolset_version`.
     pub harness: Option<String>,
+    /// The kind of work (from `--kind`, see [`label`]), what it cost (from
+    /// `--cost-usd`) and how long it took (from `--duration-secs`, see
+    /// [`amount`]), recorded on the run's attempt.
+    pub work: AttemptWork,
     /// Redo the verdict these files already have in `env`, for this reason
     /// (from `--redo`, see [`redo_reason`]): run every check again and
     /// record the result as the next revision. `None` judges files that
@@ -335,11 +360,12 @@ pub struct Report {
     pub notes: Vec<String>,
 }
 
-/// What an attempt says did its work.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What an attempt says did its work, and what the work was and took.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Labels {
     pub model: Option<String>,
     pub harness: Option<String>,
+    pub work: AttemptWork,
 }
 
 #[derive(Debug, Clone)]
@@ -634,16 +660,26 @@ async fn judge(
         }
         // An attempt is never changed, so the verdict keeps the labels of
         // the run that made it.
-        let given = match (&opts.model, &opts.harness) {
-            (Some(_), Some(_)) => Some("the model and the harness given were"),
-            (Some(_), None) => Some("the model given was"),
-            (None, Some(_)) => Some("the harness given was"),
-            (None, None) => None,
-        };
-        if let Some(given) = given {
+        let w = &opts.work;
+        let given: Vec<&str> = [
+            ("the model", opts.model.is_some()),
+            ("the harness", opts.harness.is_some()),
+            ("the kind", w.kind.is_some()),
+            ("the cost", w.cost_usd.is_some()),
+            ("the duration", w.duration_secs.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, is)| is.then_some(name))
+        .collect();
+        if let Some((last, rest)) = given.split_last() {
+            let (names, verb) = if rest.is_empty() {
+                (last.to_string(), "was")
+            } else {
+                (format!("{} and {last}", rest.join(", ")), "were")
+            };
             r.notes.push(format!(
-                "{given} not recorded: the verdict was made by an earlier run, and keeps the \
-                 model and harness of that run"
+                "{names} given {verb} not recorded: the verdict was made by an earlier run, and \
+                 keeps what that run recorded"
             ));
         }
         settle(&mut r, &BTreeSet::new());
@@ -817,6 +853,9 @@ async fn judge(
             shim_policy_version: None,
             active_shims: Vec::new(),
             budget: None,
+            kind: opts.work.kind.clone(),
+            cost_usd: opts.work.cost_usd,
+            duration_secs: opts.work.duration_secs,
         },
         artifact_kind: "manifest".into(),
         artifact_ref: None,
@@ -1557,9 +1596,10 @@ pub async fn show_artifact(
     Ok(Some(r))
 }
 
-/// The model and the harness of the attempt behind the verdict in `r`: the
-/// one attempt all the evidence it weighed is from. `None` when the evidence
-/// is from several attempts or none, or the attempt names neither.
+/// The model, the harness and the work of the attempt behind the verdict in
+/// `r`: the one attempt all the evidence it weighed is from. `None` when the
+/// evidence is from several attempts or none, or the attempt records none of
+/// them.
 async fn labels(api: &Api, p: &Project, r: &Report) -> Result<Option<Labels>> {
     let mut attempts = r.evidence.iter().map(|e| e.evidence.attempt_id.as_str());
     let Some(id) = attempts.next().filter(|id| attempts.all(|a| a == *id)) else {
@@ -1573,8 +1613,15 @@ async fn labels(api: &Api, p: &Project, r: &Report) -> Result<Option<Labels>> {
     let labels = Labels {
         model: text("model_version"),
         harness: text("toolset_version"),
+        work: AttemptWork {
+            kind: text("kind"),
+            cost_usd: attempt["cost_usd"].as_f64(),
+            duration_secs: attempt["duration_secs"].as_f64(),
+        },
     };
-    Ok((labels.model.is_some() || labels.harness.is_some()).then_some(labels))
+    let any =
+        labels.model.is_some() || labels.harness.is_some() || labels.work != AttemptWork::default();
+    Ok(any.then_some(labels))
 }
 
 /// A new attempt id for every run: an attempt is one bounded effort.

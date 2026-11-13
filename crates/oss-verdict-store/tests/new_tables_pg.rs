@@ -285,6 +285,7 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
         sqlx::query_scalar::<_, serde_json::Value>(
             // Less the columns later migrations added.
             "SELECT to_jsonb(v) - 'environment_id' - 'revision' - 'revises' - 'redo_reason'
+                 - 'attempt_id'
              FROM oss_verdict.verdicts v ORDER BY id",
         )
         .fetch_all(&pool)
@@ -295,7 +296,7 @@ async fn migration_10_keeps_existing_verdicts(pool: sqlx::PgPool) {
     assert_eq!(before.len(), 2);
 
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    assert_eq!(s.migration_version().await.unwrap(), Some(13));
     assert_eq!(
         rows(pool.clone()).await,
         before,
@@ -429,7 +430,8 @@ async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
     .unwrap();
     let rows = |pool: sqlx::PgPool| async move {
         sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT to_jsonb(v) - 'revision' - 'revises' - 'redo_reason'
+            // Less the columns later migrations added.
+            "SELECT to_jsonb(v) - 'revision' - 'revises' - 'redo_reason' - 'attempt_id'
              FROM oss_verdict.verdicts v ORDER BY id",
         )
         .fetch_all(&pool)
@@ -440,7 +442,7 @@ async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
     assert_eq!(before.len(), 2);
 
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(s.migration_version().await.unwrap(), Some(12));
+    assert_eq!(s.migration_version().await.unwrap(), Some(13));
     assert_eq!(
         rows(pool.clone()).await,
         before,
@@ -490,6 +492,7 @@ async fn migration_12_keeps_existing_verdicts(pool: sqlx::PgPool) {
         },
         weighed: vec![vec![0]],
         redo,
+        work: Default::default(),
     };
     assert!(s
         .record_run(run("plain", None))

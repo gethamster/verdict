@@ -1,3 +1,4 @@
+index|attempts_started_idx|attempts|CREATE INDEX attempts_started_idx ON attempts (tenant_id, started_at)
 index|evidence_lookup_idx|evidence|CREATE INDEX evidence_lookup_idx ON evidence (contract_id, obligation_id, artifact_digest)
 index|outcomes_verdict_idx|outcomes|CREATE INDEX outcomes_verdict_idx ON outcomes (tenant_id, verdict_id)
 index|sqlite_autoindex__sqlx_migrations_1|_sqlx_migrations|
@@ -12,6 +13,7 @@ index|sqlite_autoindex_outcomes_1|outcomes|
 index|sqlite_autoindex_verdicts_1|verdicts|
 index|sqlite_autoindex_verdicts_2|verdicts|
 index|verdict_obligations_verdict_idx|verdict_obligations|CREATE INDEX verdict_obligations_verdict_idx ON verdict_obligations (verdict_id)
+index|verdicts_attempt_idx|verdicts|CREATE INDEX verdicts_attempt_idx ON verdicts (tenant_id, attempt_id)
 table|_sqlx_migrations|_sqlx_migrations|CREATE TABLE _sqlx_migrations (
     version BIGINT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -48,7 +50,9 @@ table|attempts|attempts|CREATE TABLE attempts (
     environment_id        TEXT,
     input_artifact_digest TEXT,
     budget                TEXT CHECK (budget IS NULL OR json_valid(budget)),
-    started_at            TEXT    NOT NULL,
+    started_at            TEXT    NOT NULL, kind TEXT, cost_usd REAL
+    CHECK (cost_usd IS NULL OR (cost_usd >= 0 AND cost_usd < 9e999)), duration_secs REAL
+    CHECK (duration_secs IS NULL OR (duration_secs >= 0 AND duration_secs < 9e999)),
     PRIMARY KEY (tenant_id, id),
     CONSTRAINT attempts_contract_key UNIQUE (tenant_id, id, contract_id),
     FOREIGN KEY (tenant_id, contract_id) REFERENCES eval_contracts (tenant_id, id)
@@ -168,7 +172,7 @@ table|verdicts|verdicts|CREATE TABLE verdicts (
     issued_at         TEXT    NOT NULL,
     revision          INTEGER NOT NULL DEFAULT 1,
     revises           INTEGER,
-    redo_reason       TEXT,
+    redo_reason       TEXT, attempt_id TEXT,
     CONSTRAINT verdicts_identity UNIQUE
         (contract_id, contract_version, artifact_digest, evaluator_version, environment_id,
          revision),
