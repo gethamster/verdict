@@ -47,12 +47,16 @@
 # (`jobs`, `output_tail`, the verdict's revision). The stop scenarios show
 # that a run stopped from the markers that never appear, not from how long
 # it took.
+#
+# Version 3 makes sqlite-schema.txt again after migration 0013: it adds the
+# attempt's kind, cost and duration, the verdict's attempt, and an index for
+# each. Nothing else changes.
 # The scenarios use their own scratch folders; the timed runs hold the
 # timing lock and the container scenario the docker lock, so they may run at
 # once.
 project = "oss-verdict"
 thread = "progress"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -239,7 +243,7 @@ limitations = "A later change to what stdout prints would need the golden files 
 
 [[obligation]]
 id = "same-record"
-claim = "The stored records don't change. On the parallel-checks same-record contract (accept, with two optional checks failing; it does not say parallel = true, so every run records `jobs` 1), the in-toto statement of a run that shows progress, with the default jobs and with --jobs 1, equals the -q run's once ids, timestamps, durations, the attempt, the runner id and the commit are dropped and evidence ids are replaced by the obligation and check they name (compare-records.py); so do the records two SQLite stores keep, one written by a --jobs 1 run with progress shown and one by a -q run, read back with `show --format in-toto`. No value in the printed statements, the stored verdict as JSON or any row of either store mentions CPUs, memory or parallelism, or holds this machine's memory in bytes, and both stores' schema is the one in sqlite-schema.txt beside the scripts: the schema before progress was shown (commit 21d2e84) plus only the verdict revision columns a later change added."
+claim = "The stored records don't change. On the parallel-checks same-record contract (accept, with two optional checks failing; it does not say parallel = true, so every run records `jobs` 1), the in-toto statement of a run that shows progress, with the default jobs and with --jobs 1, equals the -q run's once ids, timestamps, durations, the attempt, the runner id and the commit are dropped and evidence ids are replaced by the obligation and check they name (compare-records.py); so do the records two SQLite stores keep, one written by a --jobs 1 run with progress shown and one by a -q run, read back with `show --format in-toto`. No value in the printed statements, the stored verdict as JSON or any row of either store mentions CPUs, memory or parallelism, or holds this machine's memory in bytes, and both stores' schema is the one in sqlite-schema.txt beside the scripts: the schema before progress was shown (commit 21d2e84) plus only what later changes added: the verdict revision columns, and the attempt's kind, cost and duration, the verdict's attempt and an index for each."
 falsifier = "The records differ in anything but the dropped fields, an observation has another field, a record mentions the machine size, or the schema differs."
 check = "same-record"
 kind = "preservation"
