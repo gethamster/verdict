@@ -1,5 +1,13 @@
 # AGENTS.md: oss-verdict
 
+## OSS source and delivery
+
+Foundry is the canonical source and push destination for this Hamster OSS repository.
+Use its accepted-main and Source review workflow. Do not push branches or tags to
+GitHub, open GitHub pull requests, or repair or synchronize GitHub mirrors unless
+the user explicitly requests that GitHub action. A GitHub `origin` URL or an
+outdated mirror does not authorize GitHub writes.
+
 oss-verdict freezes what "done" means for a piece of agent work as a contract, runs the checks that prove it, and records a verdict for the exact files. Its server can also follow OpenTelemetry traces (GenAI conventions, plus optional `verdict.*` attributes) from ClickHouse and summarize them per thread. It keeps its own records in a store you choose: a local SQLite file by default, or Postgres. Start with [README.md](README.md) and [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Stack conventions
