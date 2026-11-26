@@ -174,3 +174,21 @@ A run can replace the verdict its files already have in an environment. It is ho
 ### Upgrading
 
 Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps working with a newer service, because the routes it uses stay; it reads the newest revision of a verdict that was redone, and cannot redo one itself. A store written by an earlier version upgrades in place when the service (or the CLI, for a local file) first opens it: its verdicts become revision 1. A newer `oss-verdict run` needs a service that has `POST /v1/runs`: it reads `features` from `GET /health` first, and against an older service it stops with exit 3 before any check runs, records nothing and says to upgrade the service.
+
+### Change verdict evidence
+
+A controller with `verdict:issue` may bind an already stored verdict to a change
+revision using `POST /v1/change-verdicts` (with an `Idempotency-Key`). The body
+names `tenant`, `project`, `thread`, `repository`, `head`, `verdict_id`, and
+`environment_id`. The environment must match the stored verdict; the credential
+must allow it. The caller is responsible for binding the exact revision it judged.
+The verdict and its evidence are already durable before the binding is made.
+A separate controller can hold this credential instead of the agent sandbox.
+
+`GET /v1/change-verdicts/{tenant}/{project}/{thread}/{repository}/{head}` needs
+`read` for that tenant. It returns an array, empty until a binding exists. Each
+entry contains the stored verdict, its frozen contract and only evidence cited
+by that verdict's obligation rows. Earlier revisions remain stored. The same
+record is available by exact verdict identity at
+`GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}/report`.
+These records report observations; consumers decide how to use them.

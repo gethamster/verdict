@@ -287,6 +287,85 @@ pub async fn get(
     }
 }
 
+/// The stored verdict, its frozen contract and exactly the evidence it cites.
+/// This read contains no delivery or merge decision; consumers decide how to present it.
+#[derive(Debug, Serialize)]
+pub struct VerdictReport {
+    pub verdict: StoredVerdict,
+    pub contract: oss_verdict_store::StoredContract,
+    pub evidence: Vec<oss_verdict_store::StoredEvidence>,
+}
+
+pub async fn report(
+    State(st): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    Path((tenant, project, thread, version, artifact_digest, environment_id)): Path<(
+        String,
+        String,
+        String,
+        u32,
+        String,
+        String,
+    )>,
+) -> Result<Json<VerdictReport>, ApiError> {
+    let key = ContractKey {
+        tenant: tenant.clone(),
+        project,
+        thread,
+        version,
+    };
+    let verdict = st
+        .store
+        .get_verdict(&key, &artifact_digest, &environment_id, EVALUATOR_VERSION)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?
+        .ok_or_else(|| ApiError::not_found("verdict not found", &rid.0))?;
+    Ok(Json(assemble_report(&st, &rid.0, &tenant, verdict).await?))
+}
+
+pub(crate) async fn assemble_report(
+    st: &AppState,
+    rid: &str,
+    tenant: &str,
+    verdict: StoredVerdict,
+) -> Result<VerdictReport, ApiError> {
+    let contract = st
+        .store
+        .get_contract_by_id(&tenant, verdict.verdict.contract_id)
+        .await
+        .map_err(|e| ApiError::from_store(e, rid))?
+        .ok_or_else(|| ApiError::corrupt("verdict contract", "missing contract", rid))?;
+    let all = st
+        .store
+        .query_evidence(&EvidenceFilter {
+            tenant_id: tenant.to_owned(),
+            contract_id: verdict.verdict.contract_id,
+            obligation_id: None,
+            artifact_digest: Some(verdict.verdict.artifact_digest.clone()),
+        })
+        .await
+        .map_err(|e| ApiError::from_store(e, rid))?;
+    let ids: std::collections::BTreeSet<i64> = verdict
+        .verdict
+        .obligations
+        .iter()
+        .flat_map(|row| row.evidence_ids.iter().copied())
+        .collect();
+    let evidence: Vec<_> = all.into_iter().filter(|e| ids.contains(&e.id)).collect();
+    if evidence.len() != ids.len() {
+        return Err(ApiError::corrupt(
+            "verdict evidence",
+            "cited evidence is missing",
+            rid,
+        ));
+    }
+    Ok(VerdictReport {
+        verdict,
+        contract,
+        evidence,
+    })
+}
+
 /// Query for `GET /v1/verdicts`. Taken as plain strings so every problem,
 /// including an unknown parameter, is reported as this service's own 400.
 #[derive(Debug, Deserialize)]

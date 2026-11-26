@@ -560,6 +560,17 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn bind_change_verdict(&self, b: &crate::ChangeVerdict) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO change_verdicts (tenant_id,project_id,thread_id,repository_id,head_sha,verdict_id) VALUES (?,?,?,?,?,?) ON CONFLICT (tenant_id,project_id,thread_id,repository_id,head_sha,verdict_id) DO NOTHING")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha).bind(b.verdict_id)
+          .execute(&self.pool).await.map_err(write_err)?;
+        Ok(())
+    }
+    async fn change_verdicts(&self, b: &crate::ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        sqlx::query_scalar("SELECT verdict_id FROM change_verdicts WHERE tenant_id=? AND project_id=? AND thread_id=? AND repository_id=? AND head_sha=? ORDER BY id")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha)
+          .fetch_all(&self.pool).await.map_err(unavailable)
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)

@@ -357,6 +357,17 @@ pub struct StoredEvidence {
     pub collected_at: DateTime<Utc>,
 }
 
+/// Exact change revision a controller associates with an existing verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeVerdict {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub repository_id: String,
+    pub head_sha: String,
+    pub verdict_id: i64,
+}
+
 /// Lookup filter for `verdicts_for_decision`. Pages go newest first: pass the
 /// smallest id of one page as `before` to get the next.
 #[derive(Debug, Clone, PartialEq)]
@@ -813,6 +824,10 @@ pub trait Store: Send + Sync + 'static {
         tenant_id: &str,
         id: i64,
     ) -> Result<Option<StoredVerdict>, StoreError>;
+    /// Bind a stored verdict to a change revision. The same binding is idempotent.
+    async fn bind_change_verdict(&self, binding: &ChangeVerdict) -> Result<(), StoreError>;
+    /// Verdict IDs for this exact change revision, in insertion order.
+    async fn change_verdicts(&self, binding: &ChangeVerdict) -> Result<Vec<i64>, StoreError>;
     /// Record an outcome. Insert-only. Only an accepted verdict takes one: a
     /// verdict outside the organization or one that did not accept is a
     /// `Conflict`, and so is a trace event already recorded anywhere.

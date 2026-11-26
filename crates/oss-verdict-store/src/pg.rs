@@ -488,6 +488,17 @@ impl PgStore {
 
 #[async_trait]
 impl Store for PgStore {
+    async fn bind_change_verdict(&self, b: &crate::ChangeVerdict) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO oss_verdict.change_verdicts (tenant_id,project_id,thread_id,repository_id,head_sha,verdict_id) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (tenant_id,project_id,thread_id,repository_id,head_sha,verdict_id) DO NOTHING")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha).bind(b.verdict_id)
+          .execute(&self.pool).await.map_err(write_err)?;
+        Ok(())
+    }
+    async fn change_verdicts(&self, b: &crate::ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        sqlx::query_scalar("SELECT verdict_id FROM oss_verdict.change_verdicts WHERE tenant_id=$1 AND project_id=$2 AND thread_id=$3 AND repository_id=$4 AND head_sha=$5 ORDER BY id")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha)
+          .fetch_all(&self.pool).await.map_err(read_err)
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)

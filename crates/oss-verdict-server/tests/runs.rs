@@ -242,6 +242,55 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
         "{}",
         r.raw
     );
+    // A report is made from the verdict and only its cited records, never the stray failure.
+    let report = api.get(&format!("{}/report", verdict_in("env")), ci).await;
+    assert_eq!(report.status, 200, "{}", report.raw);
+    assert_eq!(report.body["verdict"]["decision"], "accept");
+    assert_eq!(
+        report.body["contract"]["obligations"][0]["claim"],
+        "it holds"
+    );
+    let ids: Vec<_> = report.body["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![e1, e2]);
+    assert_eq!(
+        api.get(&format!("{}/report", verdict_in("missing")), ci)
+            .await
+            .status,
+        404
+    );
+
+    let verdict_id = r.body["verdict"]["id"].as_i64().unwrap();
+    let change_path = format!("/v1/change-verdicts/{org}/studio-project/thread/repository/head");
+    assert_eq!(api.get(&change_path, ci).await.body, json!([]));
+    let binding = json!({"tenant":org,"project":"studio-project","thread":"thread","repository":"repository","head":"head","verdict_id":verdict_id,"environment_id":"env"});
+    assert_eq!(
+        api.post("/v1/change-verdicts", ci, &binding).await.status,
+        202
+    );
+    let read = api.get(&change_path, ci).await;
+    assert_eq!(read.status, 200, "{}", read.raw);
+    assert_eq!(read.body[0]["verdict"]["id"], verdict_id);
+    assert_eq!(read.body[0]["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        api.get(&change_path.replace("/head", "/other"), ci)
+            .await
+            .body,
+        json!([])
+    );
+    let mut wrong_environment = binding.clone();
+    wrong_environment["environment_id"] = json!("other");
+    assert_eq!(
+        api.post("/v1/change-verdicts", ci, &wrong_environment)
+            .await
+            .status,
+        400
+    );
+
     // What all three records share comes from the top of the request, and
     // the principal from the token, never the body.
     let (attempt, verdict) = (&r.body["attempt"], &r.body["verdict"]);

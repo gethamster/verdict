@@ -1,11 +1,11 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
 use crate::{
-    next_revision, AttemptTally, AttemptWork, ContractKey, DecisionFilter, EvidenceFilter,
-    IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict,
-    ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Store, StoreError,
-    StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome, StoredRun,
-    StoredVerdict, TraceAccept,
+    next_revision, AttemptTally, AttemptWork, ChangeVerdict, ContractKey, DecisionFilter,
+    EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome,
+    NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Store,
+    StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome,
+    StoredRun, StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -28,6 +28,7 @@ pub struct MemStore {
     evidence: Mutex<Vec<StoredEvidence>>,
     verdicts: Mutex<Vec<StoredVerdict>>,
     outcomes: Mutex<Vec<StoredOutcome>>,
+    change_verdicts: Mutex<Vec<ChangeVerdict>>,
     /// For each verdict a run issued, `(tenant_id, attempt id, verdict id)`.
     run_verdicts: Mutex<Vec<(String, String, i64)>>,
     idem: Mutex<IdemMap>,
@@ -191,6 +192,40 @@ fn counts(verdicts: &[StoredVerdict], v: &StoredVerdict) -> bool {
 
 #[async_trait]
 impl Store for MemStore {
+    async fn bind_change_verdict(&self, binding: &ChangeVerdict) -> Result<(), StoreError> {
+        self.up()?;
+        if !self
+            .verdicts
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|v| v.id == binding.verdict_id && v.verdict.tenant_id == binding.tenant_id)
+        {
+            return Err(conflict("unknown verdict"));
+        }
+        let mut rows = self.change_verdicts.lock().expect("lock");
+        if !rows.contains(binding) {
+            rows.push(binding.clone());
+        }
+        Ok(())
+    }
+    async fn change_verdicts(&self, binding: &ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        self.up()?;
+        Ok(self
+            .change_verdicts
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|v| {
+                v.tenant_id == binding.tenant_id
+                    && v.project_id == binding.project_id
+                    && v.thread_id == binding.thread_id
+                    && v.repository_id == binding.repository_id
+                    && v.head_sha == binding.head_sha
+            })
+            .map(|v| v.verdict_id)
+            .collect())
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         self.up()
     }
