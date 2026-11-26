@@ -66,7 +66,7 @@ async fn server_opens_any_store() {
     .unwrap();
     assert_eq!(health["store"], "up");
     assert_eq!(
-        health["migration_version"], 13,
+        health["migration_version"], 14,
         "migrations were applied on start"
     );
 

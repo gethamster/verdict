@@ -188,7 +188,7 @@ A separate controller can hold this credential instead of the agent sandbox.
 `GET /v1/change-verdicts/{tenant}/{project}/{thread}/{repository}/{head}` needs
 `read` for that tenant. It returns an array, empty until a binding exists. Each
 entry contains the stored verdict, its frozen contract and only evidence cited
-by that verdict's obligation rows. Earlier revisions remain stored. The same
+by that verdict's obligation rows. Earlier bindings remain stored; when multiple revisions of the same verdict are bound, the highest bound revision is returned. The same
 record is available by exact verdict identity at
 `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}/report`.
 These records report observations; consumers decide how to use them.

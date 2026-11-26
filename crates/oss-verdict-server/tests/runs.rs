@@ -537,6 +537,11 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
     );
     assert_eq!(first["decision"], "accept");
     let v1 = first["id"].as_i64().unwrap();
+    let mut binding = json!({"tenant":org,"project":"sp","thread":"thread","repository":"repo","head":"head","verdict_id":v1,"environment_id":"env"});
+    assert_eq!(
+        api.post("/v1/change-verdicts", ci, &binding).await.status,
+        202
+    );
 
     // Redoing is its own permission: without it nothing is stored, and the
     // refusal names it. `"redo": null` is no redo.
@@ -604,6 +609,20 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
         "{second}"
     );
     assert_eq!(second["decision"], "reject");
+    binding["verdict_id"] = second["id"].clone();
+    assert_eq!(
+        api.post("/v1/change-verdicts", ci, &binding).await.status,
+        202
+    );
+    let change = api
+        .get(
+            &format!("/v1/change-verdicts/{org}/sp/thread/repo/head"),
+            ci,
+        )
+        .await;
+    assert_eq!(change.body.as_array().unwrap().len(), 1);
+    assert_eq!(change.body[0]["verdict"]["id"], second["id"]);
+    assert_eq!(change.body[0]["verdict"]["decision"], "reject");
     assert_eq!(principal(&second), ("oss-verdict", "operator"));
     assert_eq!(
         cited(&second),

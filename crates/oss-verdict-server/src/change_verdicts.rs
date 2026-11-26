@@ -89,7 +89,7 @@ pub async fn get(
         .change_verdicts(&binding)
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
-    let mut reports = Vec::new();
+    let mut verdicts: Vec<oss_verdict_store::StoredVerdict> = Vec::new();
     for id in ids {
         let v = st
             .store
@@ -97,7 +97,22 @@ pub async fn get(
             .await
             .map_err(|e| ApiError::from_store(e, &rid.0))?
             .ok_or_else(|| ApiError::corrupt("change verdict", "missing verdict", &rid.0))?;
-        reports.push(assemble_report(&st, &rid.0, &tenant, v).await?);
+        if let Some(existing) = verdicts.iter_mut().find(|old| {
+            old.verdict.contract_id == v.verdict.contract_id
+                && old.verdict.artifact_digest == v.verdict.artifact_digest
+                && old.verdict.environment_id == v.verdict.environment_id
+                && old.verdict.evaluator_version == v.verdict.evaluator_version
+        }) {
+            if v.revision > existing.revision {
+                *existing = v;
+            }
+        } else {
+            verdicts.push(v);
+        }
+    }
+    let mut reports = Vec::new();
+    for verdict in verdicts {
+        reports.push(assemble_report(&st, &rid.0, &tenant, verdict).await?);
     }
     Ok(Json(reports))
 }
