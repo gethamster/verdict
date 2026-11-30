@@ -113,7 +113,6 @@ impl Operation {
             "/v1/attempts" => &[Self::AttemptWrite],
             "/v1/evidence" => &[Self::EvidenceWrite],
             "/v1/verdicts" => &[Self::VerdictIssue],
-            "/v1/change-verdicts" => &[Self::VerdictIssue],
             "/v1/runs" => &[Self::AttemptWrite, Self::EvidenceWrite, Self::VerdictIssue],
             "/v1/outcomes" => &[Self::OutcomeWrite],
             _ => return None,

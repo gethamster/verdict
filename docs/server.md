@@ -177,18 +177,21 @@ Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps wo
 
 ### Change verdict evidence
 
-A controller with `verdict:issue` may bind an already stored verdict to a change
-revision using `POST /v1/change-verdicts` (with an `Idempotency-Key`). The body
-names `tenant`, `project`, `thread`, `repository`, `head`, `verdict_id`, and
-`environment_id`. The environment must match the stored verdict; the credential
-must allow it. The caller is responsible for binding the exact revision it judged.
-The verdict and its evidence are already durable before the binding is made.
-A separate controller can hold this credential instead of the agent sandbox.
+A delivery controller may supply `change` on `POST /v1/runs`, an object naming
+`project`, `thread`, `repository` and the exact `head`. The usual run permissions
+apply: the controller needs `attempt:write`, `evidence:write` and `verdict:issue`.
+When `change` is present, `attempt.generation_settings` must be an object or null;
+the service stores the identity in its reserved `_oss_verdict_change` key without
+removing the caller's settings. The attempt, verdict and evidence are stored in
+one transaction. A separate controller can hold the writer credential instead of
+the agent sandbox. The controller must supply the exact revision it judged.
 
 `GET /v1/change-verdicts/{tenant}/{project}/{thread}/{repository}/{head}` needs
-`read` for that tenant. It returns an array, empty until a binding exists. Each
-entry contains the stored verdict, its frozen contract and only evidence cited
-by that verdict's obligation rows. Earlier bindings remain stored; when multiple revisions of the same verdict are bound, the highest bound revision is returned. The same
-record is available by exact verdict identity at
+`read` for that tenant. It returns an array, empty until a matching run exists.
+Each entry contains the stored verdict, its frozen contract (including its
+digest) and only evidence cited by that verdict's obligation rows. Earlier
+verdict revisions remain stored; when multiple revisions of the same verdict
+are recorded for the change, the highest revision is returned. The same records
+are available by exact verdict identity at
 `GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}/report`.
 These records report observations; consumers decide how to use them.

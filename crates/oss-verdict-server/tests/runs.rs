@@ -205,6 +205,7 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
     let r = api.post("/v1/contracts", ci, &contract(org)).await;
     assert_eq!(r.status, 202, "{}", r.raw);
     let cid = r.body["contract"]["id"].as_i64().unwrap();
+    let contract_digest = r.body["contract"]["digest"].clone();
 
     // What an aborted run leaves behind, through the separate routes: a fail
     // for `a`, for the same files in the same environment.
@@ -228,8 +229,26 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
 
     // One request records the run. Its verdict weighs its own two passes
     // and never the fail stored before it.
-    let r = api.post("/v1/runs", ci, &run(org, "at-1", "env")).await;
+    let change_path = format!("/v1/change-verdicts/{org}/studio-project/thread/repository/head");
+    assert_eq!(api.get(&change_path, ci).await.body, json!([]));
+    let mut invalid = run(org, "invalid", "env");
+    invalid["change"] =
+        json!({"project":"studio-project","thread":"thread","repository":"repository","head":" "});
+    assert_eq!(api.post("/v1/runs", ci, &invalid).await.status, 400);
+    invalid["change"]["head"] = json!("head");
+    invalid["attempt"]["generation_settings"] = json!(false);
+    assert_eq!(api.post("/v1/runs", ci, &invalid).await.status, 400);
+    invalid["attempt"]["generation_settings"] = json!({"_oss_verdict_change":{}});
+    assert_eq!(api.post("/v1/runs", ci, &invalid).await.status, 400);
+    invalid["change"] = Value::Null;
+    assert_eq!(api.post("/v1/runs", ci, &invalid).await.status, 400);
+    assert_eq!(api.get(&change_path, ci).await.body, json!([]));
+    let mut delivered = run(org, "at-1", "env");
+    delivered["change"] = json!({"project":"studio-project","thread":"thread","repository":"repository","head":"head"});
+    delivered["attempt"]["generation_settings"] = json!({"temperature":0.2});
+    let r = api.post("/v1/runs", ci, &delivered).await;
     assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.body["attempt"]["generation_settings"]["temperature"], 0.2);
     let (e1, e2) = (
         r.body["evidence"][0]["id"].as_i64().unwrap(),
         r.body["evidence"][1]["id"].as_i64().unwrap(),
@@ -265,30 +284,16 @@ async fn scenario(store: Arc<dyn Store>, org: &str) {
     );
 
     let verdict_id = r.body["verdict"]["id"].as_i64().unwrap();
-    let change_path = format!("/v1/change-verdicts/{org}/studio-project/thread/repository/head");
-    assert_eq!(api.get(&change_path, ci).await.body, json!([]));
-    let binding = json!({"tenant":org,"project":"studio-project","thread":"thread","repository":"repository","head":"head","verdict_id":verdict_id,"environment_id":"env"});
-    assert_eq!(
-        api.post("/v1/change-verdicts", ci, &binding).await.status,
-        202
-    );
     let read = api.get(&change_path, ci).await;
     assert_eq!(read.status, 200, "{}", read.raw);
     assert_eq!(read.body[0]["verdict"]["id"], verdict_id);
+    assert_eq!(read.body[0]["contract"]["digest"], contract_digest);
     assert_eq!(read.body[0]["evidence"].as_array().unwrap().len(), 2);
     assert_eq!(
         api.get(&change_path.replace("/head", "/other"), ci)
             .await
             .body,
         json!([])
-    );
-    let mut wrong_environment = binding.clone();
-    wrong_environment["environment_id"] = json!("other");
-    assert_eq!(
-        api.post("/v1/change-verdicts", ci, &wrong_environment)
-            .await
-            .status,
-        400
     );
 
     // What all three records share comes from the top of the request, and
@@ -527,7 +532,10 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
     };
 
     // The first verdict is revision 1, and says so.
-    let r = api.post("/v1/runs", ci, &run(org, "at-1", "env")).await;
+    let mut first_run = run(org, "at-1", "env");
+    first_run["change"] =
+        json!({"project":"sp","thread":"thread","repository":"repo","head":"head"});
+    let r = api.post("/v1/runs", ci, &first_run).await;
     assert_eq!(r.status, 202, "{}", r.raw);
     let first = r.body["verdict"].clone();
     assert_eq!(
@@ -537,12 +545,6 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
     );
     assert_eq!(first["decision"], "accept");
     let v1 = first["id"].as_i64().unwrap();
-    let mut binding = json!({"tenant":org,"project":"sp","thread":"thread","repository":"repo","head":"head","verdict_id":v1,"environment_id":"env"});
-    assert_eq!(
-        api.post("/v1/change-verdicts", ci, &binding).await.status,
-        202
-    );
-
     // Redoing is its own permission: without it nothing is stored, and the
     // refusal names it. `"redo": null` is no redo.
     let r = api
@@ -594,6 +596,7 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
     // and is the verdict that counts from then on, though it rejects.
     let mut failing = run(org, "at-2", "env");
     failing["evidence"][0] = piece("a", "ca", "fail");
+    failing["change"] = json!({"project":"sp","thread":"thread","repository":"repo","head":"head"});
     let r = api
         .post(
             "/v1/runs",
@@ -609,11 +612,6 @@ async fn redo_scenario(store: Arc<dyn Store>, org: &str) {
         "{second}"
     );
     assert_eq!(second["decision"], "reject");
-    binding["verdict_id"] = second["id"].clone();
-    assert_eq!(
-        api.post("/v1/change-verdicts", ci, &binding).await.status,
-        202
-    );
     let change = api
         .get(
             &format!("/v1/change-verdicts/{org}/sp/thread/repo/head"),

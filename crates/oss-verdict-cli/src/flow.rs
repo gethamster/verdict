@@ -79,7 +79,7 @@ use crate::{
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
 use oss_verdict_schema::verdict::{Decision, ObligationState};
-use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunEvidence};
+use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunChange, RunEvidence};
 use oss_verdict_store::{
     AttemptWork, Redo, StoredContract, StoredEvidence, StoredRun, StoredVerdict,
 };
@@ -258,10 +258,38 @@ pub fn amount(flag: &str, var: &str, given: Option<String>) -> Result<Option<f64
     }
 }
 
+/// Read an optional change identity supplied by the trusted delivery controller.
+pub fn change_from_env() -> Result<Option<RunChange>> {
+    let raw = match std::env::var("OSS_VERDICT_CHANGE") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => {
+            return Err(Error::Usage(
+                "OSS_VERDICT_CHANGE must be UTF-8 JSON. No check ran and nothing was recorded."
+                    .into(),
+            ))
+        }
+    };
+    let change: RunChange = serde_json::from_str(&raw).map_err(|_| Error::Usage("OSS_VERDICT_CHANGE must be a JSON object with project, thread, repository and head strings. No check ran and nothing was recorded.".into()))?;
+    if [
+        &change.project,
+        &change.thread,
+        &change.repository,
+        &change.head,
+    ]
+    .iter()
+    .any(|v| v.trim().is_empty())
+    {
+        return Err(Error::Usage("OSS_VERDICT_CHANGE must name a project, thread, repository and head. No check ran and nothing was recorded.".into()));
+    }
+    Ok(Some(change))
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The environment id this run's evidence is collected in.
     pub env: String,
+    pub change: Option<RunChange>,
     pub source: Source,
     /// The folder that keeps file hashes between runs
     /// ([`crate::cache::default_dir`]), or none to read every file and keep
@@ -857,6 +885,7 @@ async fn judge(
             cost_usd: opts.work.cost_usd,
             duration_secs: opts.work.duration_secs,
         },
+        change: opts.change.clone(),
         artifact_kind: "manifest".into(),
         artifact_ref: None,
         evidence,
