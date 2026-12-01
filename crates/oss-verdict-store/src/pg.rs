@@ -488,6 +488,11 @@ impl PgStore {
 
 #[async_trait]
 impl Store for PgStore {
+    async fn change_verdicts(&self, b: &crate::ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        sqlx::query_scalar("SELECT v.id FROM oss_verdict.verdicts v JOIN oss_verdict.attempts a ON a.tenant_id=v.tenant_id AND a.id=v.attempt_id WHERE v.tenant_id=$1 AND a.generation_settings->'_oss_verdict_change'->>'project'=$2 AND a.generation_settings->'_oss_verdict_change'->>'thread'=$3 AND a.generation_settings->'_oss_verdict_change'->>'repository'=$4 AND a.generation_settings->'_oss_verdict_change'->>'head'=$5 ORDER BY v.id")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha)
+          .fetch_all(&self.pool).await.map_err(read_err)
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)

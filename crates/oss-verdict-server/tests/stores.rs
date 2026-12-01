@@ -121,6 +121,66 @@ async fn server_opens_any_store() {
     }
 }
 
+/// The change lookup returns the recorded contract and cited evidence after a restart.
+#[tokio::test]
+async fn change_evidence_survives_a_server_restart() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("verdicts.db").display());
+    let (server, base) = serve(&url).await;
+    let http = reqwest::Client::new();
+    let obligation = json!({"id":"o1", "claim":"the file works", "kind":"outcome", "mandatory":true, "applicability":"always", "scope":"all", "evidence_requirement":{"producer":"check", "required_coverage":"all"}, "acceptance_rule":"passes", "falsifier":"the check fails", "limitations":"none", "origin":"explicit_user_requirement"});
+    let contract = json!({"tenant":"t","project":"p","thread":"x","version":1,"checks":[],"obligations":[obligation],"decision_refs":[],"content_hashes":{},"author_model":"m"});
+    let response = http
+        .post(format!("{base}/v1/contracts"))
+        .header("idempotency-key", "freeze")
+        .header("content-type", "application/json")
+        .body(contract.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let frozen: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let digest = frozen["contract"]["digest"].clone();
+    let change = json!({"project":"sp","thread":"th","repository":"repo","head":"abc"});
+    let run = json!({"tenant":"t","project":"p","thread":"x","version":1,"artifact_digest":"sha256:art","environment_id":"env","principal_issuer":"test","principal_subject":"test","runner_id":"runner", "attempt":{"id":"attempt"},"change":change,"evidence":[{"obligation_id":"o1","procedure_id":"check","observation":{"result":"fail","exit_code":1,"output_tail":"failure details"},"collection_status":"complete","artifact_match":true}]});
+    let response = http
+        .post(format!("{base}/v1/runs"))
+        .header("idempotency-key", "run")
+        .header("content-type", "application/json")
+        .body(run.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    drop(server);
+    let (_server, base) = serve(&url).await;
+    let response = http
+        .get(format!("{base}/v1/change-verdicts/t/sp/th/repo/abc"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reports: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(reports[0]["contract"]["digest"], digest);
+    assert_eq!(reports[0]["verdict"]["decision"], "reject");
+    assert_eq!(
+        reports[0]["verdict"]["obligations"][0]["state"],
+        "contradicted"
+    );
+    assert_eq!(
+        reports[0]["evidence"][0]["observation"]["output_tail"],
+        "failure details"
+    );
+    let response = http
+        .get(format!("{base}/v1/change-verdicts/t/sp/th/repo/other"))
+        .send()
+        .await
+        .unwrap();
+    let absent: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(absent, json!([]));
+}
+
 /// Paths and queries that carry a NUL character, `%00`.
 const NUL_PATHS: [&str; 5] = [
     "/v1/verdicts?tenant=o%00rg&decision_ref=D-1",

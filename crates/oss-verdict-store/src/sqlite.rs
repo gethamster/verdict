@@ -560,6 +560,11 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn change_verdicts(&self, b: &crate::ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        sqlx::query_scalar("SELECT v.id FROM verdicts v JOIN attempts a ON a.tenant_id=v.tenant_id AND a.id=v.attempt_id WHERE v.tenant_id=? AND json_extract(a.generation_settings, '$._oss_verdict_change.project')=? AND json_extract(a.generation_settings, '$._oss_verdict_change.thread')=? AND json_extract(a.generation_settings, '$._oss_verdict_change.repository')=? AND json_extract(a.generation_settings, '$._oss_verdict_change.head')=? ORDER BY v.id")
+          .bind(&b.tenant_id).bind(&b.project_id).bind(&b.thread_id).bind(&b.repository_id).bind(&b.head_sha)
+          .fetch_all(&self.pool).await.map_err(unavailable)
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)

@@ -2,6 +2,7 @@
 
 pub mod attempts;
 pub mod auth;
+pub mod change_verdicts;
 pub mod contracts;
 pub mod error;
 pub mod evidence;
@@ -71,6 +72,7 @@ fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Route
             idempotency::layer,
         ));
     let mut api = Router::new()
+        .route("/v1/change-verdicts/{tenant}/{project}/{thread}/{repository}/{head}", get(change_verdicts::get))
         .route(
             "/v1/contracts/{tenant}/{project}/{thread}/{version}",
             get(contracts::get),
@@ -88,6 +90,10 @@ fn router(state: AppState, credentials: Option<Arc<auth::Credentials>>) -> Route
         .route(
             "/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}",
             get(verdicts::get),
+        )
+        .route(
+            "/v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}/report",
+            get(verdicts::report),
         )
         .merge(writes);
     if credentials.is_some() {

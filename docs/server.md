@@ -174,3 +174,24 @@ A run can replace the verdict its files already have in an environment. It is ho
 ### Upgrading
 
 Upgrade the service before the CLIs that use it. An older `oss-verdict` keeps working with a newer service, because the routes it uses stay; it reads the newest revision of a verdict that was redone, and cannot redo one itself. A store written by an earlier version upgrades in place when the service (or the CLI, for a local file) first opens it: its verdicts become revision 1. A newer `oss-verdict run` needs a service that has `POST /v1/runs`: it reads `features` from `GET /health` first, and against an older service it stops with exit 3 before any check runs, records nothing and says to upgrade the service.
+
+### Change verdict evidence
+
+A delivery controller may supply `change` on `POST /v1/runs`, an object naming
+`project`, `thread`, `repository` and the exact `head`. The usual run permissions
+apply: the controller needs `attempt:write`, `evidence:write` and `verdict:issue`.
+When `change` is present, `attempt.generation_settings` must be an object or null;
+the service stores the identity in its reserved `_oss_verdict_change` key without
+removing the caller's settings. The attempt, verdict and evidence are stored in
+one transaction. A separate controller can hold the writer credential instead of
+the agent sandbox. The controller must supply the exact revision it judged.
+
+`GET /v1/change-verdicts/{tenant}/{project}/{thread}/{repository}/{head}` needs
+`read` for that tenant. It returns an array, empty until a matching run exists.
+Each entry contains the stored verdict, its frozen contract (including its
+digest) and only evidence cited by that verdict's obligation rows. Earlier
+verdict revisions remain stored; when multiple revisions of the same verdict
+are recorded for the change, the highest revision is returned. The same records
+are available by exact verdict identity at
+`GET /v1/verdicts/{tenant}/{project}/{thread}/{version}/{artifact_digest}/{environment_id}/report`.
+These records report observations; consumers decide how to use them.

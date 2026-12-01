@@ -51,6 +51,7 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let api = Api::memory();
     let opts = Options {
         env: flow::env_or_default(None)?,
+        change: None,
         source: Source::Manifest,
         cache: None,
         tracked: None,

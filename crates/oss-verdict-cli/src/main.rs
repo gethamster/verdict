@@ -818,6 +818,7 @@ async fn run(command: Command) -> Result<i32> {
             let keeps_nothing = at.place()?.keeps_nothing();
             let opts = Options {
                 env,
+                change: flow::change_from_env()?,
                 source: Source::Auto,
                 cache: hashes.folder(&at)?,
                 tracked,

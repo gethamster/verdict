@@ -1,11 +1,11 @@
 //! In-memory store for tests. Can be switched "down" to simulate outages.
 
 use crate::{
-    next_revision, AttemptTally, AttemptWork, ContractKey, DecisionFilter, EvidenceFilter,
-    IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome, NewRun, NewVerdict,
-    ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Store, StoreError,
-    StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome, StoredRun,
-    StoredVerdict, TraceAccept,
+    next_revision, AttemptTally, AttemptWork, ChangeVerdict, ContractKey, DecisionFilter,
+    EvidenceFilter, IdemClaim, NewArtifact, NewAttempt, NewContract, NewEvidence, NewOutcome,
+    NewRun, NewVerdict, ObservedAccept, ObservedAccepts, OutcomeLabel, OutcomeSource, Store,
+    StoreError, StoredArtifact, StoredAttempt, StoredContract, StoredEvidence, StoredOutcome,
+    StoredRun, StoredVerdict, TraceAccept,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -191,6 +191,32 @@ fn counts(verdicts: &[StoredVerdict], v: &StoredVerdict) -> bool {
 
 #[async_trait]
 impl Store for MemStore {
+    async fn change_verdicts(&self, binding: &ChangeVerdict) -> Result<Vec<i64>, StoreError> {
+        self.up()?;
+        let attempts = self.attempts.lock().expect("lock");
+        let links = self.run_verdicts.lock().expect("lock");
+        Ok(links
+            .iter()
+            .filter_map(|(tenant, attempt_id, verdict_id)| {
+                if tenant != &binding.tenant_id {
+                    return None;
+                }
+                let attempt = attempts
+                    .iter()
+                    .find(|a| a.attempt.tenant_id == *tenant && a.attempt.id == *attempt_id)?;
+                let change = attempt
+                    .attempt
+                    .generation_settings
+                    .as_ref()?
+                    .get("_oss_verdict_change")?;
+                (change["project"] == binding.project_id
+                    && change["thread"] == binding.thread_id
+                    && change["repository"] == binding.repository_id
+                    && change["head"] == binding.head_sha)
+                    .then_some(*verdict_id)
+            })
+            .collect())
+    }
     async fn ping(&self) -> Result<(), StoreError> {
         self.up()
     }

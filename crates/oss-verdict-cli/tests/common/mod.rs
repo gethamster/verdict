@@ -140,6 +140,7 @@ pub fn project(dir: &Path, version: u32, claim: &str, run: &str) -> Project {
 pub fn opts(env: &str, source: Source) -> Options {
     Options {
         env: env.into(),
+        change: None,
         source,
         cache: None,
         tracked: None,

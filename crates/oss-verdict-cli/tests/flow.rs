@@ -64,6 +64,38 @@ async fn json_is_the_record_and_markdown_shows_it() {
 }
 
 #[tokio::test]
+async fn delivery_run_records_change_evidence() {
+    let dir = temp("change-evidence");
+    let p = project(&dir, 1, "It works.", "printf 'failure details\\n'; exit 1");
+    let api = Api::memory();
+    let mut options = opts("env-a", Source::Manifest);
+    options.change = Some(oss_verdict_server::runs::RunChange {
+        project: "studio-project".into(),
+        thread: "thread".into(),
+        repository: "repo".into(),
+        head: "head".into(),
+    });
+    let run = flow::run(&api, &p, &options).await.unwrap();
+    assert_eq!(run.decision, Decision::Reject);
+    let reports = get(
+        &api,
+        "/v1/change-verdicts/local/studio-project/thread/repo/head",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reports[0]["contract"]["digest"],
+        run.contract.contract.digest
+    );
+    assert_eq!(reports[0]["verdict"]["decision"], "reject");
+    assert_eq!(reports[0]["evidence"][0]["observation"]["exit_code"], 1);
+    assert!(reports[0]["evidence"][0]["observation"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("failure details"));
+}
+
+#[tokio::test]
 async fn rerun_reuses_the_verdict() {
     let dir = temp("rerun");
     let p = project(&dir, 1, "It works.", "true");

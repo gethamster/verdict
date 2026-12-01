@@ -83,6 +83,51 @@ fn closed_port() -> String {
 }
 
 #[tokio::test]
+async fn controller_change_is_recorded_by_the_binary() {
+    let dir = project_dir("controller-change", "exit 1");
+    let store_dir = temp("controller-store");
+    let store = format!("sqlite://{}", store_dir.join("verdict.db").display());
+    let mut freeze = bin();
+    freeze
+        .args(["freeze", "--store", &store])
+        .arg(&*dir)
+        .env_remove("OSS_VERDICT_CHANGE");
+    let frozen = ran(freeze).await;
+    assert_eq!(frozen.code, 0, "{}{}", frozen.stdout, frozen.stderr);
+    let mut command = bin();
+    command
+        .args(["run", "--store", &store, "--quiet"])
+        .arg(&*dir)
+        .env(
+            "OSS_VERDICT_CHANGE",
+            r#"{"project":"sp","thread":"thread","repository":"repo","head":"head"}"#,
+        );
+    let result = ran(command).await;
+    assert_eq!(result.code, 1, "{}{}", result.stdout, result.stderr);
+    let saved = oss_verdict_store::StoreUrl::parse(&store)
+        .unwrap()
+        .open(false)
+        .await
+        .unwrap();
+    let key = oss_verdict_store::ChangeVerdict {
+        tenant_id: "local".into(),
+        project_id: "sp".into(),
+        thread_id: "thread".into(),
+        repository_id: "repo".into(),
+        head_sha: "head".into(),
+    };
+    let ids = saved.change_verdicts(&key).await.unwrap();
+    assert_eq!(ids.len(), 1);
+    let verdict = saved
+        .get_verdict_by_id("local", ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verdict.decision, "reject");
+    assert_eq!(verdict.verdict.obligations[0].state, "contradicted");
+}
+
+#[tokio::test]
 async fn exit_codes_are_total() {
     if std::env::var_os("OV_PANIC_CHILD").is_some() {
         oss_verdict_cli::exit_on_panic();

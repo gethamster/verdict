@@ -47,6 +47,9 @@ pub struct RecordRunRequest {
     pub principal_issuer: String,
     pub principal_subject: String,
     pub attempt: RunAttempt,
+    /// Exact Source change revision being judged, when this is a delivery run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<RunChange>,
     /// Descriptor for the artifact, used to register it on first reference.
     #[serde(default = "default_artifact_kind")]
     pub artifact_kind: String,
@@ -63,6 +66,16 @@ pub struct RecordRunRequest {
     /// run is for files not judged yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redo: Option<Redo>,
+}
+
+/// The Source identity supplied by the trusted run controller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunChange {
+    pub project: String,
+    pub thread: String,
+    pub repository: String,
+    pub head: String,
 }
 
 /// The attempt's own fields; the rest come from the top of the request.
@@ -126,7 +139,7 @@ pub async fn record(
     Extension(rid): Extension<RequestId>,
     body: Result<Json<RecordRunRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<StoredRun>, ApiError> {
-    let req = ApiError::body(body, &rid.0)?;
+    let mut req = ApiError::body(body, &rid.0)?;
     let bad = |m: String| ApiError::bad_request(m, &rid.0);
     if let Some(redo) = &req.redo {
         if redo.revises <= 0 {
@@ -154,6 +167,47 @@ pub async fn record(
         duration_secs: req.attempt.duration_secs,
     };
     work.validate().map_err(|m| bad(format!("attempt.{m}")))?;
+    // The attempt and verdict are stored atomically. The reserved metadata key
+    // binds this run to its exact change while retaining model settings.
+    const CHANGE_KEY: &str = "_oss_verdict_change";
+    if req
+        .attempt
+        .generation_settings
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|v| v.contains_key(CHANGE_KEY))
+    {
+        return Err(bad(
+            "attempt.generation_settings contains a reserved key".into()
+        ));
+    }
+    if let Some(change) = &req.change {
+        if [
+            &change.project,
+            &change.thread,
+            &change.repository,
+            &change.head,
+        ]
+        .iter()
+        .any(|v| v.trim().is_empty())
+        {
+            return Err(bad("change identity must be complete".into()));
+        }
+        let mut settings = match req.attempt.generation_settings.take() {
+            None => serde_json::Map::new(),
+            Some(serde_json::Value::Object(settings)) => settings,
+            Some(_) => {
+                return Err(bad(
+                    "attempt.generation_settings must be an object when change is given".into(),
+                ))
+            }
+        };
+        settings.insert(
+            CHANGE_KEY.into(),
+            serde_json::to_value(change).expect("change serializes"),
+        );
+        req.attempt.generation_settings = Some(serde_json::Value::Object(settings));
+    }
     let attempt = NewAttempt {
         id: req.attempt.id,
         thread_id: req.attempt.thread_id.unwrap_or_else(|| req.thread.clone()),

@@ -159,3 +159,5 @@ When several documents apply, such as a scope document and its decision document
 ```sh
 mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md
 ```
+
+A trusted delivery controller may set `OSS_VERDICT_CHANGE` to JSON with `project`, `thread`, `repository` and `head` string fields to associate a newly recorded run with that exact change revision. An existing verdict does not create a new association when merely shown.
