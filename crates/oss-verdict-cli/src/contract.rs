@@ -267,7 +267,16 @@ fn input_problem(path: &str) -> Option<&'static str> {
 impl ContractFile {
     /// Parse and validate.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
-        let r: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+        let r: Raw = toml::from_str(text).map_err(|e: toml::de::Error| {
+            let message = e.to_string();
+            if message.contains("unknown field `obligation`") {
+                format!(
+                    "{message}\nIn an [[obligation]], write `falsifier` instead of `obligation`."
+                )
+            } else {
+                message
+            }
+        })?;
         let c = Self {
             project: r.project,
             thread: r.thread,

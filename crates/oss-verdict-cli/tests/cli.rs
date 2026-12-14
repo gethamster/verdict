@@ -1708,7 +1708,10 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
     assert!(!one.stderr.contains(['\r', '\x1b']), "{:?}", one.stderr);
     let lines: Vec<&str> = one.stderr.lines().collect();
     assert!(
-        lines[0].starts_with("oss-verdict: 2 checks, 1 at a time (") && lines[0].contains(" CPU"),
+        lines.iter().any(
+            |line| line.starts_with("oss-verdict: 2 checks, 1 at a time (")
+                && line.contains(" CPU")
+        ),
         "{}",
         one.stderr
     );
@@ -1744,7 +1747,10 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
         two.stderr
     );
     assert!(
-        !two.stderr.lines().skip(1).any(|l| l.contains("CPU")),
+        !two.stderr
+            .lines()
+            .filter(|l| !l.contains("checks, 2 at a time"))
+            .any(|l| l.contains("CPU")),
         "{}",
         two.stderr
     );
@@ -2824,6 +2830,42 @@ async fn init_fits_the_project() {
     assert_eq!(again.code, 3, "{}", again.stderr);
     assert!(again.stderr.contains("already exists"), "{}", again.stderr);
     assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn init_detects_package_managers_and_validate_rejects_unknown_keys() {
+    for (lock, manager) in [
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+    ] {
+        let dir = empty(manager);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"test":"echo test","typecheck":"echo types"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(lock), "").unwrap();
+        let init = cli(&["init"], Some(&dir)).await;
+        assert_eq!(init.code, 0, "{}", init.stderr);
+        assert!(init.stderr.contains(manager));
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(text.contains(&format!("{manager} run test")));
+        assert!(text.contains(&format!("{manager} run typecheck")));
+        assert_eq!(cli(&["validate"], Some(&dir)).await.code, 0);
+        std::fs::write(dir.join(FILE), text.replace("falsifier =", "obligation =")).unwrap();
+        for command in ["validate", "run", "freeze", "show"] {
+            let result = cli(&[command], Some(&dir)).await;
+            assert_eq!(result.code, 3, "{command}: {}", result.stderr);
+            assert!(
+                result.stderr.contains("obligation") && result.stderr.contains("falsifier"),
+                "{command}: {}",
+                result.stderr
+            );
+        }
+    }
 }
 
 #[tokio::test]

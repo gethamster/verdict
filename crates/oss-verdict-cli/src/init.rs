@@ -147,8 +147,60 @@ pub fn write(dir: &Path) -> Result<String> {
     let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
     std::fs::create_dir_all(path.parent().expect("FILE has a parent")).map_err(io)?;
     std::fs::write(&path, template(kind, &project_name(dir))).map_err(io)?;
+    let mut command = kind.check().0.to_owned();
+    let mut manager = None;
+    let mut typecheck = None;
+    if kind == Kind::Node {
+        let pm = [
+            ("bun.lockb", "bun"),
+            ("bun.lock", "bun"),
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("package-lock.json", "npm"),
+        ]
+        .into_iter()
+        .find(|(lock, _)| dir.join(lock).is_file())
+        .map_or("npm", |(_, pm)| pm);
+        let package: serde_json::Value = std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let scripts = package.get("scripts");
+        command = if scripts
+            .and_then(|s| s.get("test"))
+            .and_then(|s| s.as_str())
+            .is_some()
+        {
+            format!("{pm} run test")
+        } else if pm == "bun" {
+            "bun test".into()
+        } else {
+            format!("{pm} test")
+        };
+        if scripts
+            .and_then(|s| s.get("typecheck"))
+            .and_then(|s| s.as_str())
+            .is_some()
+        {
+            typecheck = Some(format!("{pm} run typecheck"));
+        }
+        manager = Some(pm);
+        let mut text = template(kind, &project_name(dir)).replace("npm test", &command);
+        if let Some(check) = &typecheck {
+            text.push_str(&format!("\n[[check]]\nid = \"typecheck\"\nrun = \"{check}\"\n\n[[obligation]]\nid = \"typecheck-passes\"\nclaim = \"The typecheck passes.\"\nfalsifier = \"the typecheck fails\"\ncheck = \"typecheck\"\n"));
+        }
+        std::fs::write(&path, text).map_err(io)?;
+    }
+    let ignore = path.parent().unwrap().join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(
+            &ignore,
+            "# Local stores, if configured inside this directory\n/*.db\n/*.db-*\n",
+        )
+        .map_err(io)?;
+    }
     let shown = shown(&path);
-    Ok(match kind {
+    let message = match kind {
         Kind::Other => format!(
             "wrote {shown}. Set its check to your test command (it fails until you do), \
              then run `oss-verdict freeze` before the work."
@@ -156,15 +208,21 @@ pub fn write(dir: &Path) -> Result<String> {
         _ => format!(
             "wrote {shown} for {}: its check runs `{}`{}. Review it, then run \
              `oss-verdict freeze` before the work.",
-            kind.describe(),
-            kind.check().0,
+            manager.map_or_else(
+                || kind.describe().to_owned(),
+                |pm| format!("a {pm} project")
+            ),
+            command,
             if kind.has_tests().is_some() {
                 ", and a second check requires at least one test"
             } else {
                 ""
             }
         ),
-    })
+    };
+    Ok(format!(
+        "{message} Commit the contract file and .gitignore. Frozen state is kept in your user data directory; do not commit a local store."
+    ))
 }
 
 /// The project's folder name, if it is usable as a contract key.
