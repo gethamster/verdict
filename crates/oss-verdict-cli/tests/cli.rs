@@ -1747,7 +1747,10 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
         two.stderr
     );
     assert!(
-        !two.stderr.lines().skip(1).any(|l| l.contains("CPU")),
+        !two.stderr
+            .lines()
+            .filter(|l| !l.contains("checks, 2 at a time"))
+            .any(|l| l.contains("CPU")),
         "{}",
         two.stderr
     );
