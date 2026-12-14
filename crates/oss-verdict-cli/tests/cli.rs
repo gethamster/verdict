@@ -2827,6 +2827,42 @@ async fn init_fits_the_project() {
 }
 
 #[tokio::test]
+async fn init_detects_package_managers_and_validate_rejects_unknown_keys() {
+    for (lock, manager) in [
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+    ] {
+        let dir = empty(manager);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"test":"echo test","typecheck":"echo types"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(lock), "").unwrap();
+        let init = cli(&["init"], Some(&dir)).await;
+        assert_eq!(init.code, 0, "{}", init.stderr);
+        assert!(init.stderr.contains(manager));
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(text.contains(&format!("{manager} run test")));
+        assert!(text.contains(&format!("{manager} run typecheck")));
+        assert_eq!(cli(&["validate"], Some(&dir)).await.code, 0);
+        std::fs::write(dir.join(FILE), text.replace("falsifier =", "obligation =")).unwrap();
+        for command in ["validate", "run", "freeze", "show"] {
+            let result = cli(&[command], Some(&dir)).await;
+            assert_eq!(result.code, 3, "{command}: {}", result.stderr);
+            assert!(
+                result.stderr.contains("obligation") && result.stderr.contains("falsifier"),
+                "{command}: {}",
+                result.stderr
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn completions_for_every_shell() {
     for (shell, marker) in [
         ("bash", "complete -F"),

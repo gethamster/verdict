@@ -161,3 +161,5 @@ mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-ve
 ```
 
 A trusted delivery controller may set `OSS_VERDICT_CHANGE` to JSON with `project`, `thread`, `repository` and `head` string fields to associate a newly recorded run with that exact change revision. An existing verdict does not create a new association when merely shown.
+
+Use `oss-verdict validate` to check a contract without freezing it or running checks. `init` detects the package manager from lockfiles and uses declared test and typecheck scripts; review them to ensure they actually run tests. Commit the contract and generated `.gitignore`; do not commit a local frozen-state store.

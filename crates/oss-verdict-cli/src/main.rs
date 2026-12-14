@@ -66,6 +66,11 @@ enum Command {
         #[arg(value_name = "DIR", default_value = ".")]
         dir: PathBuf,
     },
+    /// Validate contracts without running checks or freezing them
+    Validate {
+        #[command(flatten)]
+        at: At,
+    },
     /// Freeze the contract, before the work
     ///
     /// A frozen contract never changes. To change it, bump `version` in the
@@ -743,6 +748,13 @@ async fn run(command: Command) -> Result<i32> {
             eprintln!("oss-verdict: {}", init::write(&dir)?);
             Ok(0)
         }
+        Command::Validate { at } => {
+            let projects = at.projects()?;
+            for p in projects {
+                println!("{}: valid", p.label());
+            }
+            Ok(0)
+        }
         Command::Freeze { at } => {
             let projects = at.projects()?;
             let api = at.connect(&projects[0]).await?;
@@ -1230,7 +1242,7 @@ fn issued_or_not(
             "no verdict issued by {caller} for these files in {env} yet."
         )),
         (None, None) => Err(format!(
-            "no verdict for these files in {env} yet. Run `oss-verdict run`, or pass --env to \
+            "no verdict for these files in {env} yet: nothing has run for them. This is not an error. Run `oss-verdict run`, or pass --env to \
              show another environment's verdict."
         )),
     }

@@ -623,6 +623,9 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     can_run(api, p, opts).await?;
     let ready = frozen(api, p, opts.freeze).await?;
     let artifact = files(p, opts).await?;
+    if opts.echo && !artifact.ignored().is_empty() {
+        eprintln!("oss-verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
+    }
     judge(api, p, opts, ready, artifact).await
 }
 
@@ -750,6 +753,9 @@ async fn judge(
     // Evidence and limitations keep the contract's order; only the starts
     // are reordered, and only for checks that may run at once.
     let mut starting = to_run.clone();
+    if parallel && to_run.len() > 1 && opts.echo {
+        eprintln!("oss-verdict: parallel checks may decide differently when run alone if they share state.");
+    }
     if parallel {
         longest_first(&mut starting, &last_durations(api, &contract).await?);
     }
@@ -1360,6 +1366,9 @@ pub async fn run_all(
         ready.push(frozen(api, p, opts.freeze).await?);
     }
     let artifact = files(first, opts).await?;
+    if opts.echo && !artifact.ignored().is_empty() {
+        eprintln!("oss-verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
+    }
     let mut codes = Vec::with_capacity(projects.len());
     let mut stopped = false;
     for (p, ready) in projects.iter().zip(ready) {
