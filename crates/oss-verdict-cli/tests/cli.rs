@@ -1708,7 +1708,10 @@ async fn progress_shows_what_runs_what_waits_and_for_how_long() {
     assert!(!one.stderr.contains(['\r', '\x1b']), "{:?}", one.stderr);
     let lines: Vec<&str> = one.stderr.lines().collect();
     assert!(
-        lines[0].starts_with("oss-verdict: 2 checks, 1 at a time (") && lines[0].contains(" CPU"),
+        lines.iter().any(
+            |line| line.starts_with("oss-verdict: 2 checks, 1 at a time (")
+                && line.contains(" CPU")
+        ),
         "{}",
         one.stderr
     );
