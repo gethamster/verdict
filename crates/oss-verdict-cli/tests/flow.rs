@@ -1861,3 +1861,243 @@ async fn bad_kind_or_origin_is_a_usage_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn unavailable_evidence_keeps_other_checks_and_does_not_hide_failure() {
+    for (other, expected) in [
+        ("true", Decision::GatherEvidence),
+        ("exit 1", Decision::Reject),
+    ] {
+        let dir = temp("unavailable-evidence");
+        let text = checks_text(&[("missing", "exit 42"), ("other", other)]).replace(
+            "run = \"exit 42\"",
+            "run = \"exit 42\"\nunavailable_exit = 42",
+        );
+        std::fs::write(dir.join(FILE), text).unwrap();
+        let p = Project::load(&dir, "local").unwrap();
+        let api = Api::memory();
+        let report = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+            .await
+            .unwrap();
+        assert_eq!(report.decision, expected);
+        assert_eq!(report.exit_code(), if other == "true" { 2 } else { 1 });
+        let evidence = get(
+            &api,
+            &format!("/v1/evidence?tenant=local&contract={}", report.contract.id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence.as_array().unwrap().len(), 2);
+        assert!(evidence
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["observation"]["result"] == "skip"));
+    }
+}
+
+#[tokio::test]
+async fn measurements_are_fresh_bounded_and_exported() {
+    let dir = temp("measurements");
+    let external = tempfile::tempdir().unwrap();
+    let data = external.path().join("data");
+    std::fs::write(&data, r#"{"baseline_ms":100,"candidate_ms":80,"threshold_ratio":0.9,"samples":20,"provenance":"synthetic"}"#).unwrap();
+    let script = dir.join("measure.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "cat '{}' > \"$VERDICT_MEASUREMENT_PATH\"\nexit 0\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let text = checks_text(&[("latency", "sh measure.sh")]).replace(
+        "run = \"sh measure.sh\"",
+        "run = \"sh measure.sh\"\nmeasurement = true\ninputs = [\"measure.sh\"]",
+    );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let api = Api::memory();
+    let options = opts("env-a", Source::Manifest);
+    let first = flow::run(&api, &p, &options).await.unwrap();
+    assert_eq!(first.decision, Decision::Accept);
+    let statement = intoto::statement(&first);
+    let evidence = statement["predicate"]["evidence"].as_array().unwrap();
+    assert_eq!(
+        evidence[0]["observation"]["measurement"]["candidate_ms"],
+        80.0
+    );
+    // The output is outside the project digest. A second run must not reuse it.
+    std::fs::write(&data, "not measurement data").unwrap();
+    let second = flow::run(&api, &p, &options).await.unwrap();
+    assert_eq!(second.decision, Decision::GatherEvidence);
+}
+
+#[tokio::test]
+async fn failing_measurement_is_retained_and_invalid_data_cannot_hide_failure() {
+    for (data, present) in [
+        (
+            r#"{"baseline_ms":100,"candidate_ms":110,"threshold_ratio":0.9,"samples":20,"provenance":"synthetic"}"#,
+            true,
+        ),
+        (
+            r#"{"baseline_ms":100,"candidate_ms":110,"threshold_ratio":0.9,"samples":20,"provenance":"synthetic","secret":"secret"}"#,
+            false,
+        ),
+    ] {
+        let dir = temp("failed-measurement");
+        let script = format!(
+            "printf '%s' '{}' > \"$VERDICT_MEASUREMENT_PATH\"\nexit 1\n",
+            data
+        );
+        std::fs::write(dir.join("measure.sh"), script).unwrap();
+        let text = checks_text(&[("latency", "sh measure.sh")]).replace(
+            "run = \"sh measure.sh\"",
+            "run = \"sh measure.sh\"\nmeasurement = true",
+        );
+        std::fs::write(dir.join(FILE), text).unwrap();
+        let p = Project::load(&dir, "local").unwrap();
+        let api = Api::memory();
+        let r = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+            .await
+            .unwrap();
+        assert_eq!(r.decision, Decision::Reject);
+        let evidence = intoto::statement(&r)["predicate"]["evidence"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            evidence[0]["observation"].get("measurement").is_some(),
+            present
+        );
+        assert!(!evidence[0]["observation"].to_string().contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn unstable_controls_withhold_judgment_without_stopping_unrelated_checks() {
+    let dir = temp("controls");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/measurements/check.sh"
+        ),
+        dir.join("check.sh"),
+    )
+    .unwrap();
+    let baseline = dir.join("baseline");
+    let candidate = dir.join("candidate");
+    let write = |b: &str, c: &str| {
+        std::fs::write(&baseline, b).unwrap();
+        std::fs::write(&candidate, c).unwrap();
+    };
+    // Paths are explicit in each command so checks do not rely on process-global environment.
+    let cmd = format!(
+        "BASELINE_CONTROL={} CANDIDATE_CONTROL={} sh check.sh",
+        sh_path(&baseline),
+        sh_path(&candidate)
+    );
+    let base = format!("{cmd} baseline");
+    let text = checks_text(&[("baseline", &base), ("comparison", &cmd), ("other", "true")])
+        .replace(
+            &format!("run = \"{base}\""),
+            &format!("run = \"{base}\"\nunavailable_exit = 42"),
+        )
+        .replace(
+            &format!("run = \"{cmd}\""),
+            &format!("run = \"{cmd}\"\nunavailable_exit = 42"),
+        );
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    for (b, c, expected) in [
+        ("a\nb\nc\n", "a\na\na\n", Decision::GatherEvidence),
+        ("a\na\na\n", "a\nb\nc\n", Decision::GatherEvidence),
+        ("a\na\na\n", "b\nb\nb\n", Decision::Reject),
+        ("a\na\na\n", "a\na\na\n", Decision::Accept),
+    ] {
+        write(b, c);
+        let api = Api::memory();
+        let r = flow::run(&api, &p, &opts("env-a", Source::Manifest))
+            .await
+            .unwrap();
+        assert_eq!(r.decision, expected);
+        assert!(r
+            .judged
+            .iter()
+            .any(|j| j.state == ObligationState::Supported));
+        if expected == Decision::GatherEvidence {
+            assert_eq!(
+                r.judged
+                    .iter()
+                    .filter(|j| j.state == ObligationState::Unknown)
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn unavailable_exit_rejects_reserved_or_invalid_mappings() {
+    use oss_verdict_cli::contract::ContractFile;
+    for code in [0, 126, 127, 128, 137, 255] {
+        let input = checks_text(&[("x", "true")]).replace(
+            "run = \"true\"",
+            &format!("run = \"true\"\nunavailable_exit = {code}"),
+        );
+        assert!(ContractFile::parse(&input).is_err(), "accepted {code}");
+    }
+}
+
+#[tokio::test]
+async fn example_checker_enforces_its_latency_threshold() {
+    for (candidate, expected) in [(80, Decision::Accept), (110, Decision::Reject)] {
+        let dir = temp("latency-example");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/measurements/latency.sh"
+            ),
+            dir.join("latency.sh"),
+        )
+        .unwrap();
+        let command = format!("CANDIDATE_MS={candidate} sh latency.sh");
+        let input = checks_text(&[("latency", &command)]).replace(
+            &format!("run = \"{command}\""),
+            &format!("run = \"{command}\"\nmeasurement = true"),
+        );
+        std::fs::write(dir.join(FILE), input).unwrap();
+        let p = Project::load(&dir, "local").unwrap();
+        let r = flow::run(&Api::memory(), &p, &opts("env-a", Source::Manifest))
+            .await
+            .unwrap();
+        assert_eq!(r.decision, expected);
+        assert_eq!(
+            intoto::statement(&r)["predicate"]["evidence"][0]["observation"]["measurement"]
+                ["samples"],
+            20
+        );
+    }
+}
+
+#[tokio::test]
+async fn unavailable_evidence_is_retried_on_unchanged_files() {
+    let dir = temp("unavailable-retry");
+    let external = tempfile::tempdir().unwrap();
+    let marker = external.path().join("ready");
+    let command = format!("test -f '{}' || exit 42", sh_path(&marker));
+    let input = checks_text(&[("control", &command)]).replace(
+        &format!("run = \"{command}\""),
+        &format!("run = \"{command}\"\nunavailable_exit = 42\ninputs = [\"control\"]"),
+    );
+    std::fs::write(dir.join(FILE), input).unwrap();
+    let p = Project::load(&dir, "local").unwrap();
+    let api = Api::memory();
+    let options = opts("env-a", Source::Manifest);
+    let first = flow::run(&api, &p, &options).await.unwrap();
+    assert_eq!(first.decision, Decision::GatherEvidence);
+    std::fs::write(marker, "ready").unwrap();
+    let second = flow::run(&api, &p, &options).await.unwrap();
+    assert_eq!(first.artifact.digest(), second.artifact.digest());
+    assert_eq!(second.decision, Decision::Accept);
+}

@@ -53,6 +53,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// The runner semantics recorded as each piece of evidence's
 /// `procedure_version`. Bump it when the classification above changes.
 pub const PROCEDURE_VERSION: &str = "sh-check/1";
+/// Semantics for checks opting in to unavailable evidence or measurements.
+pub const EVIDENCE_PROCEDURE_VERSION: &str = "sh-check/2";
 
 /// How long output may stay open after sh exits and its group is killed.
 const OUTPUT_GRACE: Duration = Duration::from_secs(5);
@@ -86,6 +88,12 @@ pub enum Show {
 pub enum Outcome {
     Pass {
         duration_ms: u64,
+        measurement: Option<Value>,
+    },
+    Unavailable {
+        exit_code: i32,
+        duration_ms: u64,
+        reason: &'static str,
     },
     Fail {
         /// `None` when sh itself was killed by a signal.
@@ -96,6 +104,7 @@ pub enum Outcome {
         /// The last lines it printed (see [`TAIL_LINES`]); `None` when it
         /// printed nothing.
         output_tail: Option<String>,
+        measurement: Option<Value>,
     },
 }
 
@@ -116,18 +125,37 @@ impl Outcome {
 
     fn observed(&self) -> Value {
         match self {
-            Self::Pass { duration_ms } => json!({
-                "result": Observation::Pass, "exit_code": 0, "duration_ms": duration_ms,
+            Self::Pass {
+                duration_ms,
+                measurement,
+            } => {
+                let mut v = json!({"result": Observation::Pass, "exit_code": 0, "duration_ms": duration_ms});
+                if let Some(m) = measurement {
+                    v["measurement"] = m.clone();
+                }
+                v
+            }
+            Self::Unavailable {
+                exit_code,
+                duration_ms,
+                reason,
+            } => json!({
+                "result": Observation::Skip, "exit_code": exit_code, "duration_ms": duration_ms,
+                "note": reason, "reason_code": "evidence_unavailable"
             }),
             Self::Fail {
                 exit_code,
                 duration_ms,
                 note,
                 output_tail,
+                measurement,
             } => {
                 let mut v = json!({
                     "result": Observation::Fail, "exit_code": exit_code, "duration_ms": duration_ms,
                 });
+                if let Some(m) = measurement {
+                    v["measurement"] = m.clone();
+                }
                 if let Some(n) = note {
                     v["note"] = n.as_str().into();
                 }
@@ -251,7 +279,22 @@ async fn run_keeping(
 ) -> Result<Outcome, CouldNotRun> {
     let start = Instant::now();
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
+    let measurement_dir = if check.measurement {
+        Some(tempfile::tempdir().map_err(|e| CouldNotRun {
+            reason: format!("could not create measurement directory: {e}"),
+        })?)
+    } else {
+        None
+    };
+    let measurement_path = measurement_dir
+        .as_ref()
+        .map(|d| d.path().join("measurement.json"));
     let mut cmd = tokio::process::Command::new(sh);
+    if let Some(path) = &measurement_path {
+        cmd.env("VERDICT_MEASUREMENT_PATH", path);
+    } else {
+        cmd.env_remove("VERDICT_MEASUREMENT_PATH");
+    }
     cmd.arg("-c");
     #[cfg(unix)]
     cmd.arg(&check.run);
@@ -361,13 +404,45 @@ async fn run_keeping(
         Err(e) => return could_not_run(format!("reading its output failed: {e}")),
     };
     let dropped = tools.dropped();
-    classify(
+    if let Some(code) = check.unavailable_exit {
+        if matches!(ended(status), Ended::Code(c) if c == i32::from(code)) {
+            return Ok(Outcome::Unavailable {
+                exit_code: i32::from(code),
+                duration_ms: start.elapsed().as_millis() as u64,
+                reason: "The check could not obtain required evidence.",
+            });
+        }
+    }
+    let mut outcome = classify(
         sh,
         status,
         found,
         start.elapsed().as_millis() as u64,
         dropped.as_deref(),
-    )
+    )?;
+    if let Some(path) = measurement_path {
+        let measurement = read_measurement(&path);
+        match (&mut outcome, measurement) {
+            (
+                Outcome::Pass {
+                    measurement: slot, ..
+                }
+                | Outcome::Fail {
+                    measurement: slot, ..
+                },
+                Some(value),
+            ) => *slot = Some(value),
+            (Outcome::Pass { duration_ms, .. }, None) => {
+                return Ok(Outcome::Unavailable {
+                    exit_code: 0,
+                    duration_ms: *duration_ms,
+                    reason: "The required measurement was missing or invalid.",
+                })
+            }
+            _ => {}
+        }
+    }
+    Ok(outcome)
 }
 
 /// `arg` in double quotes, with a backslash before each `"` and `\`: inside
@@ -385,6 +460,81 @@ fn quoted(arg: &str) -> String {
     out
 }
 
+/// Read only a small, regular file with a fixed schema; never capture check output.
+fn read_measurement(path: &Path) -> Option<Value> {
+    use std::io::Read;
+    if std::fs::symlink_metadata(path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open a reparse point itself, never its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return None;
+        }
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let m: Measurement = serde_json::from_slice(&bytes).ok()?;
+    if !m.baseline_ms.is_finite()
+        || m.baseline_ms <= 0.0
+        || m.baseline_ms > 1e12
+        || !m.candidate_ms.is_finite()
+        || m.candidate_ms < 0.0
+        || m.candidate_ms > 1e12
+        || !m.threshold_ratio.is_finite()
+        || m.threshold_ratio <= 0.0
+        || m.threshold_ratio > 1e6
+        || m.samples == 0
+        || m.samples > 1_000_000
+    {
+        return None;
+    }
+    serde_json::to_value(m).ok()
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Measurement {
+    baseline_ms: f64,
+    candidate_ms: f64,
+    threshold_ratio: f64,
+    samples: u32,
+    provenance: MeasurementProvenance,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MeasurementProvenance {
+    Synthetic,
+    Benchmark,
+}
+
 /// What sh's `status` means. `dropped` says which PATH entries the check
 /// did not get (see [`Tools::dropped`]), for a command that was not found.
 fn classify(
@@ -400,11 +550,15 @@ fn classify(
             duration_ms,
             note,
             output_tail: None,
+            measurement: None,
         })
     };
     let could_not_run = |reason: String| Err(CouldNotRun { reason });
     match ended(status) {
-        Ended::Code(0) if found => Ok(Outcome::Pass { duration_ms }),
+        Ended::Code(0) if found => Ok(Outcome::Pass {
+            duration_ms,
+            measurement: None,
+        }),
         Ended::Code(0) => fail(Some(0), Some("expected output missing".into())),
         Ended::Code(c @ (126 | 127)) => could_not_run(format!(
             "command not found or not executable{} (exit {c}){}",
@@ -862,6 +1016,8 @@ mod tests {
             id: "c".into(),
             run: run.into(),
             expect: expect.map(str::to_owned),
+            unavailable_exit: None,
+            measurement: false,
             timeout_secs: NonZeroU64::new(timeout_secs).unwrap(),
             files: Vec::new(),
             inputs: Vec::new(),
@@ -889,6 +1045,7 @@ mod tests {
         match o {
             Ok(Outcome::Pass { .. }) => "pass",
             Ok(Outcome::Fail { .. }) => "fail",
+            Ok(Outcome::Unavailable { .. }) => "unavailable",
             Err(_) => "could not run",
         }
     }

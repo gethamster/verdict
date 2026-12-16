@@ -450,3 +450,9 @@ Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a con
 - The default store is in `%LOCALAPPDATA%\oss-verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.
 
 `init` detects Bun, pnpm, Yarn and npm from lockfiles and uses the test script when present. It also adds a typecheck only when a `typecheck` script exists. Review scripts: an arbitrary test script can succeed without running tests. Commit the contract and generated `.gitignore`; the default frozen state is stored in the user data directory, outside the project.
+
+### Unavailable evidence and measurements
+
+A check may opt into `unavailable_exit = 42` (any exit from 1 through 125). That exit records an unknown observation, while other checks continue. Reserved shell and signal exits cannot be selected. Without this field exit classification is unchanged. A mandatory failure still rejects.
+
+A check may declare `measurement = true`. It receives a fresh `VERDICT_MEASUREMENT_PATH` for a JSON file with exactly `baseline_ms`, `candidate_ms`, `threshold_ratio`, `samples`, and `provenance` (`synthetic` or `benchmark`). The values are numeric except provenance. The check itself must compare them and return failure when its threshold is missed. Missing, malformed, oversized, or non-regular data cannot turn a passing check into a pass; a genuine failure remains a failure. The file is bounded to 4096 bytes and is not stdout. Measurements are stored with passing and failing observations and included in the in-toto statement. Measurement checks always run again, including when their inputs are unchanged; a previously judged artifact with measurement or unavailable checks is revised to refresh evidence. On an authenticated server, this requires `verdict:redo`.

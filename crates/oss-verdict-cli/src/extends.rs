@@ -208,10 +208,18 @@ fn check(was: &Check, is: &Check, reasons: &mut Vec<Reason>, tightened: &mut Vec
         id,
         run,
         expect,
+        unavailable_exit,
+        measurement,
         timeout_secs: _,
         files,
         inputs,
     } = was;
+    if *measurement != is.measurement {
+        reasons.push(Reason::check(id, "`measurement` changed"));
+    }
+    if *unavailable_exit != is.unavailable_exit {
+        reasons.push(Reason::check(id, "`unavailable_exit` changed"));
+    }
     if *run != is.run {
         reasons.push(Reason::check(id, "`run` changed"));
     }

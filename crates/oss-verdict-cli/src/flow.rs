@@ -657,8 +657,22 @@ async fn judge(
     artifact: Artifact,
 ) -> Result<Report> {
     let judged = get_verdict(api, p, artifact.digest(), &opts.env).await?;
+    let needs_fresh_evidence = frozen_checks(&contract)?
+        .0
+        .iter()
+        .any(|c| c.measurement || c.unavailable_exit.is_some());
+    if opts.redo.is_none() && judged.is_some() && needs_fresh_evidence {
+        preflight(api, p, "refresh evidence", &REDO_NEEDS, Some(&opts.env)).await?;
+    }
     // A redo replaces the verdict that counts now: the newest revision.
     let redo = match (&opts.redo, &judged) {
+        (None, Some(record)) if needs_fresh_evidence => Some(Redo {
+            revises: record["id"].as_i64().ok_or_else(|| Error::Protocol {
+                what: "reading the verdict",
+                detail: "the verdict has no id".into(),
+            })?,
+            reason: "refresh evidence".into(),
+        }),
         (None, _) => None,
         (Some(reason), Some(record)) => Some(Redo {
             revises: record["id"].as_i64().ok_or_else(|| Error::Protocol {
@@ -855,7 +869,16 @@ async fn judge(
             Some(RunEvidence {
                 obligation_id: o.id.clone(),
                 procedure_id: Some(producer.clone()),
-                procedure_version: Some(PROCEDURE_VERSION.into()),
+                procedure_version: Some(
+                    if named.iter().any(|c| {
+                        c.id == *producer && (c.measurement || c.unavailable_exit.is_some())
+                    }) {
+                        check::EVIDENCE_PROCEDURE_VERSION
+                    } else {
+                        PROCEDURE_VERSION
+                    }
+                    .into(),
+                ),
                 producer_identity: Some(RUNNER.into()),
                 check_run_id: None,
                 observation,
@@ -1039,7 +1062,7 @@ fn inputs_of(
 ) -> Result<BTreeMap<String, artifact::Inputs>> {
     checks
         .iter()
-        .filter(|c| !c.inputs.is_empty())
+        .filter(|c| !c.inputs.is_empty() && !c.measurement && c.unavailable_exit.is_none())
         .map(|c| Ok((c.id.clone(), artifact.inputs(&p.dir, &c.inputs)?)))
         .collect()
 }
@@ -1855,6 +1878,8 @@ mod tests {
                 id: (*id).into(),
                 run: "true".into(),
                 expect: None,
+                unavailable_exit: None,
+                measurement: false,
                 timeout_secs: 1.try_into().unwrap(),
                 files: Vec::new(),
                 inputs: Vec::new(),
