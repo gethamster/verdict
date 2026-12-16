@@ -767,9 +767,6 @@ async fn judge(
     // Evidence and limitations keep the contract's order; only the starts
     // are reordered, and only for checks that may run at once.
     let mut starting = to_run.clone();
-    if parallel && to_run.len() > 1 && opts.echo {
-        eprintln!("oss-verdict: parallel checks may decide differently when run alone if they share state.");
-    }
     if parallel {
         longest_first(&mut starting, &last_durations(api, &contract).await?);
     }

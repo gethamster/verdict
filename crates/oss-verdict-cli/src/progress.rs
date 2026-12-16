@@ -112,6 +112,13 @@ impl<'a> Progress<'a> {
             if let Some(note) = serial_note(checks, limit) {
                 p.line(note).await;
             }
+            if checks > 1 && matches!(limit, Limit::Default | Limit::Given) {
+                p.line(
+                    "parallel checks may decide differently when run alone if they share state."
+                        .into(),
+                )
+                .await;
+            }
         }
         p
     }

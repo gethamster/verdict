@@ -331,7 +331,7 @@ pub(crate) async fn assemble_report(
 ) -> Result<VerdictReport, ApiError> {
     let contract = st
         .store
-        .get_contract_by_id(&tenant, verdict.verdict.contract_id)
+        .get_contract_by_id(tenant, verdict.verdict.contract_id)
         .await
         .map_err(|e| ApiError::from_store(e, rid))?
         .ok_or_else(|| ApiError::corrupt("verdict contract", "missing contract", rid))?;

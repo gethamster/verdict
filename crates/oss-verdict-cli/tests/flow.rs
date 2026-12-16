@@ -1947,7 +1947,7 @@ async fn failing_measurement_is_retained_and_invalid_data_cannot_hide_failure() 
     ] {
         let dir = temp("failed-measurement");
         let script = format!(
-            "printf '%s' '{}' > \"$VERDICT_MEASUREMENT_PATH\"\nexit 1\n",
+            "echo secret; echo secret >&2; printf '%s' '{}' > \"$VERDICT_MEASUREMENT_PATH\"\nexit 1\n",
             data
         );
         std::fs::write(dir.join("measure.sh"), script).unwrap();

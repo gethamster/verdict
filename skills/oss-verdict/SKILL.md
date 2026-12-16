@@ -164,4 +164,4 @@ A trusted delivery controller may set `OSS_VERDICT_CHANGE` to JSON with `project
 
 Use `oss-verdict validate` to check a contract without freezing it or running checks. `init` detects the package manager from lockfiles and uses declared test and typecheck scripts; review them to ensure they actually run tests. Commit the contract and generated `.gitignore`; do not commit a local frozen-state store.
 
-A check can declare `unavailable_exit = 42` (1–125) for missing evidence, and `measurement = true` to require a fresh bounded JSON measurement at `VERDICT_MEASUREMENT_PATH`. See the CLI documentation for the schema; the check must enforce its own comparison.
+A check can declare `unavailable_exit = 42` (1–125) for missing evidence, and `measurement = true` to require a fresh bounded JSON measurement at `VERDICT_MEASUREMENT_PATH`. The check must enforce its own comparison. Only structured measurements are retained from its output, even on failure. See the CLI documentation for the schema.

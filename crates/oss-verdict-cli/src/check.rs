@@ -34,7 +34,8 @@
 //!
 //! Output is scanned for `expect` as it arrives, and only its last lines are
 //! kept ([`TAIL_LINES`], within [`TAIL_BYTES`]): a check that fails has them
-//! in its observation, as `output_tail`. When output is shown, it goes to
+//! in its observation as `output_tail`, except for measurement checks, which
+//! only record the structured data. When output is shown, it goes to
 //! stderr a whole line at a time, each line tagged with the check's id, so
 //! the lines of checks running together never mix.
 
@@ -246,8 +247,7 @@ fn is_own_var(name: &std::ffi::OsStr) -> bool {
 /// Run `check` in `dir` with `sh` (from [`sh`]), with the PATH `tools` gives
 /// checks (see [`Tools::check_path`]) and without oss-verdict's own
 /// variables ([`OWN_VARS`]). Its output goes to stderr as `show` says, each
-/// line tagged with the check's id. A fail carries the last lines of its
-/// output.
+/// line tagged with the check's id. Only ordinary failures retain an output tail.
 pub async fn run(
     tools: &Tools,
     sh: &Path,
@@ -258,8 +258,10 @@ pub async fn run(
     let tail = Mutex::new(Tail::default());
     let mut ran = run_keeping(tools, sh, check, dir, show == Show::All, &tail).await;
     let tail = tail.into_inner().unwrap_or_else(|e| e.into_inner());
-    if let Ok(Outcome::Fail { output_tail, .. }) = &mut ran {
-        *output_tail = tail.text();
+    if !check.measurement {
+        if let Ok(Outcome::Fail { output_tail, .. }) = &mut ran {
+            *output_tail = tail.text();
+        }
     }
     if show == Show::Failed && !matches!(ran, Ok(Outcome::Pass { .. })) {
         self::show(tail.shown(&check.id)).await;
@@ -463,11 +465,7 @@ fn quoted(arg: &str) -> String {
 /// Read only a small, regular file with a fixed schema; never capture check output.
 fn read_measurement(path: &Path) -> Option<Value> {
     use std::io::Read;
-    if std::fs::symlink_metadata(path)
-        .ok()?
-        .file_type()
-        .is_symlink()
-    {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let mut options = std::fs::OpenOptions::new();
