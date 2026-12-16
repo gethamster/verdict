@@ -1974,6 +1974,7 @@ async fn failing_measurement_is_retained_and_invalid_data_cannot_hide_failure() 
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unstable_controls_withhold_judgment_without_stopping_unrelated_checks() {
     let dir = temp("controls");
@@ -1985,11 +1986,24 @@ async fn unstable_controls_withhold_judgment_without_stopping_unrelated_checks()
         dir.join("check.sh"),
     )
     .unwrap();
-    let baseline = dir.join("baseline");
-    let candidate = dir.join("candidate");
+    use std::os::unix::fs::PermissionsExt;
+    let controls = tempfile::tempdir().unwrap();
+    let baseline = controls.path().join("baseline");
+    let candidate = controls.path().join("candidate");
+    let make_control = |name: &std::path::Path| {
+        let data = name.with_extension("data");
+        let count = name.with_extension("count");
+        let body = format!("#!/bin/sh\nn=$(cat '{}')\nn=$((n+1))\nprintf '%s' \"$n\" > '{}'\nline=$(( (n-1)%3+1 ))\nsed -n \"${{line}}p\" '{}'\n", count.display(), count.display(), data.display());
+        std::fs::write(name, body).unwrap();
+        std::fs::set_permissions(name, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    make_control(&baseline);
+    make_control(&candidate);
     let write = |b: &str, c: &str| {
-        std::fs::write(&baseline, b).unwrap();
-        std::fs::write(&candidate, c).unwrap();
+        std::fs::write(baseline.with_extension("data"), b).unwrap();
+        std::fs::write(candidate.with_extension("data"), c).unwrap();
+        std::fs::write(baseline.with_extension("count"), "0").unwrap();
+        std::fs::write(candidate.with_extension("count"), "0").unwrap();
     };
     // Paths are explicit in each command so checks do not rely on process-global environment.
     let cmd = format!(
@@ -2021,6 +2035,14 @@ async fn unstable_controls_withhold_judgment_without_stopping_unrelated_checks()
             .await
             .unwrap();
         assert_eq!(r.decision, expected);
+        assert_eq!(
+            std::fs::read_to_string(baseline.with_extension("count")).unwrap(),
+            "6"
+        );
+        assert_eq!(
+            std::fs::read_to_string(candidate.with_extension("count")).unwrap(),
+            "6"
+        );
         assert!(r
             .judged
             .iter()
