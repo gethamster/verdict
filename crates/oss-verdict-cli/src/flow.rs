@@ -1635,9 +1635,20 @@ pub async fn show_artifact(
     artifact: Artifact,
     env: &str,
 ) -> Result<Option<Report>> {
-    let Some((contract, contract_raw)) = get_contract(api, p).await? else {
+    let Some(frozen) = get_contract(api, p).await? else {
         return Ok(None);
     };
+    show_frozen(api, p, artifact, env, frozen).await
+}
+
+/// As in `show_artifact`, with the contract already read by `status`.
+pub(crate) async fn show_frozen(
+    api: &Api,
+    p: &Project,
+    artifact: Artifact,
+    env: &str,
+    (contract, contract_raw): (StoredContract, Value),
+) -> Result<Option<Report>> {
     let Some(record) = get_verdict(api, p, artifact.digest(), env).await? else {
         return Ok(None);
     };
@@ -1698,7 +1709,10 @@ fn fresh_attempt_id(digest: &str, env: &str) -> String {
     format!("att-{}", &hex::encode(h)[..24])
 }
 
-async fn get_contract(api: &Api, p: &Project) -> Result<Option<(StoredContract, Value)>> {
+pub(crate) async fn get_contract(
+    api: &Api,
+    p: &Project,
+) -> Result<Option<(StoredContract, Value)>> {
     let what = "reading the contract";
     let path = format!("/v1/contracts{}", p.key_path());
     match api.get(&path, what).await? {

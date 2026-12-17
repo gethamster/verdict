@@ -1,0 +1,212 @@
+//! Exercise both readers through the binary. Only the local reader touches the API.
+
+mod common;
+
+use common::*;
+use oss_verdict_cli::contract::FILE;
+use serde_json::{json, Value};
+use std::path::Path;
+
+async fn cli(dir: &Path, args: &[&str], code: i32) -> String {
+    let mut cmd = bin();
+    cmd.current_dir(dir).args(args);
+    let r = ran(cmd).await;
+    assert_eq!(r.code, code, "{args:?}: {}{}", r.stdout, r.stderr);
+    r.stdout
+}
+
+fn parsed(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
+}
+
+#[tokio::test]
+async fn only_the_current_files_in_the_right_environment_are_judged() {
+    let d = temp("status");
+    let url = serve(mem_app()).await;
+    let status = ["status", "--server", &url, "--format", "json"];
+    let get = |code| cli(&d, &status, code);
+    assert_eq!(parsed(&get(2).await)["verdict"], "no_contract");
+    let text = checks_text(&[
+        ("ok", "true"),
+        ("pending", "exit 42"),
+        ("bad", "echo private-tail && exit 1"),
+    ])
+    .replace(
+        "run = \"exit 42\"",
+        "run = \"exit 42\"\nunavailable_exit = 42",
+    )
+    .replace(
+        "check = \"bad\"",
+        "check = \"bad\"\ndecision_ref = \"ADR-3\"",
+    );
+    std::fs::write(d.join(FILE), &text).unwrap();
+    assert_eq!(parsed(&get(2).await)["verdict"], "no_contract");
+    cli(&d, &["freeze", "--server", &url], 0).await;
+    let idle = parsed(&get(2).await);
+    assert_eq!(idle["verdict"], "not_run");
+    assert_eq!(idle["counts"]["not_run"], 3);
+    assert!(idle["run"].is_null());
+    let run = parsed(&cli(&d, &["run", "--server", &url, "--format", "json"], 1).await);
+    let s = get(1).await;
+    assert!(!s.contains("private-tail"));
+    let s = parsed(&s);
+    assert_eq!(s["verdict"], "failed");
+    assert_eq!(s["run"]["artifact_digest"], run["artifact_digest"]);
+    assert_eq!(s["next"], "repair_or_reject");
+    assert_eq!(
+        s["counts"],
+        json!({"passed":1,"failed":1,"needs_evidence":1,"not_run":0,"running":0,"fixing":0})
+    );
+    let rows = &s["obligations"];
+    assert_eq!(rows[0]["id"], "bad");
+    assert_eq!(rows[0]["source"]["id"], "ADR-3");
+    assert!(rows[0]["value"]
+        .as_str()
+        .unwrap()
+        .contains("bad fail (exit 1)"));
+    assert_eq!(rows[1]["result"], "gather_evidence");
+    assert_eq!(rows[2]["result"], "accept");
+    assert!(s["mode"].is_null() && s["merge"].is_null() && s["actions"] == json!([]));
+    let full = cli(&d, &["status", "--server", &url, "--format", "full"], 1).await;
+    assert!(full.contains("Comes from a decision: ADR-3"));
+    assert!(!full.contains("Chief"));
+    assert_eq!(
+        run,
+        parsed(&cli(&d, &["show", "--server", &url, "--format", "json"], 1).await)
+    );
+    assert!(cli(&d, &["status", "--server", &url, "--env", "other"], 2)
+        .await
+        .contains("Not run"));
+    std::fs::write(d.join("changed"), "new files").unwrap();
+    assert_eq!(parsed(&get(2).await)["verdict"], "not_run");
+    std::fs::write(d.join(FILE), text.replace("ADR-3", "ADR-4")).unwrap();
+    assert_eq!(parsed(&get(2).await)["verdict"], "out_of_date");
+    std::fs::write(d.join(FILE), "invalid contract").unwrap();
+    assert_eq!(parsed(&get(3).await)["verdict"], "error");
+}
+
+#[tokio::test]
+async fn missing_evidence_and_an_unavailable_service_are_different_results() {
+    let d = temp("missing");
+    let server = serve(mem_app()).await;
+    let check = checks_text(&[("external", "exit 42")]).replace(
+        "run = \"exit 42\"",
+        "run = \"exit 42\"\nunavailable_exit = 42",
+    );
+    std::fs::write(d.join(FILE), check).unwrap();
+    cli(&d, &["freeze", "--server", &server], 0).await;
+    cli(&d, &["run", "--server", &server], 2).await;
+    let get = async |url: &str, code| {
+        parsed(&cli(&d, &["status", "--server", url, "--format", "json"], code).await)
+    };
+    let s = get(&server, 2).await;
+    assert_eq!(s["verdict"], "needs_evidence");
+    assert_eq!(s["summary"], "1 of 1 obligation needs evidence.");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let s = get(&closed, 4).await;
+    assert_eq!(s["verdict"], "unavailable");
+    assert!(s["run"].is_null());
+}
+
+#[tokio::test]
+async fn a_failed_optional_check_does_not_overrule_the_verdict() {
+    let d = temp("optional");
+    let store = temp("store");
+    let db = format!("sqlite://{}", store.join("db").display());
+    let text = checks_text(&[("required", "true"), ("extra", "false")]) + "mandatory = false\n";
+    std::fs::write(d.join(FILE), text).unwrap();
+    cli(&d, &["freeze", "--store", &db], 0).await;
+    cli(&d, &["run", "--store", &db], 0).await;
+    let text = cli(&d, &["status", "--store", &db], 0).await;
+    assert!(text.contains("Passed\nAll mandatory obligations passed."));
+    assert!(text.contains("FAILED (1)") && text.contains("(optional)"));
+    let s = cli(&d, &["status", "--store", &db, "--format", "json"], 0).await;
+    std::fs::write(d.join("saved.json"), s).unwrap();
+    assert_eq!(text, cli(&d, &["status", "--input", "saved.json"], 0).await);
+}
+
+fn exported() -> Value {
+    json!({
+        "scope":"release", "verdict":"failed", "summary":"1 of 2 obligations failed.",
+        "next":"chief_sent_back",
+        "counts":{"passed":1,"fixing":1,"failed":0,"needs_evidence":0,"running":0,"not_run":0},
+        "running":null, "contract":{"written_by":"chief","locked":true},
+        "obligations":[
+            {"id":"budget","name":"Cache","status":"fixing","result":"reject","value":"16 GB",
+            "claim":"Cache stays below 15 GB","source":{"kind":"decision","id":"policy","title":"Cache cap","revision":"abc123","url":"/policy"},"evidence_url":"/checks/cache"},
+            {"id":"test","name":"Tests","status":"passed","result":"accept","value":"1 passed",
+            "claim":null,"source":null,"evidence_url":null}
+        ],
+        "screenshots":[{"id":"s","caption":"Cache","side":"after","status":"passed","url":"/screens/s"}],
+        "run":{"commit":"1234567890abcdef1234567890abcdef12345678","current_commit":"1234567890abcdef1234567890abcdef12345678","ran_at":"2025-02-01T12:00:00+01:00","out_of_date":false},
+        "mode":{"setting":"report_only","settings_url":"/settings"},
+        "merge":{"allowed":true,"fixes_running":1,"on_merge":null},
+        "actions":["request_evidence:test","revise_contract"]
+    })
+}
+
+#[tokio::test]
+async fn saved_status_and_mcp_results_render_the_same_fields_in_the_same_order() {
+    let d = temp("export");
+    let data = exported();
+    let save = |v: Value| std::fs::write(d.join("status.json"), v.to_string()).unwrap();
+    let read = async |format: &str, code| {
+        cli(
+            &d,
+            &["status", "--input", "status.json", "--format", format],
+            code,
+        )
+        .await
+    };
+    save(json!({"result":{"structuredContent":{"title":"Review cache","verdict":data}}}));
+    assert_eq!(read("text", 1).await, "Review cache\nIn progress\nChief sent 1 failed obligation back to the thread.\n\nFIXING (1)\n  Cache    16 GB\nPASSED (1)\n\nVerdict is set to report-only.\n");
+    let full = read("full", 1).await;
+    assert!(full.starts_with("Release evidence\nVerdict Failed\n"));
+    assert!(full.contains("Comes from a decision: Cache cap"));
+    assert!(full.contains("SCREENSHOTS (1) Passed\n  After: Cache"));
+    assert!(full.contains("Checked 1234567 at 12:00 PM +01:00"));
+    assert!(full.contains("verdict request test  (proposed)"));
+    assert!(!full.contains("If you merge now"));
+    for input in [
+        data.clone(),
+        json!({"structuredContent":{"sourceChange":{"verdict":data}}}),
+        json!({"sourceChanges":[{"verdict":data}]}),
+    ] {
+        save(input);
+        let output = read("json", 1).await;
+        assert_eq!(parsed(&output), data);
+        assert!(output.starts_with("{\n  \"scope\": \"release\",\n  \"verdict\": \"failed\","));
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_inconsistent_and_stale_input_cannot_pass() {
+    let d = temp("input");
+    let read = |v: Value, code| {
+        std::fs::write(d.join("input.json"), v.to_string()).unwrap();
+        cli(&d, &["status", "--input", "input.json"], code)
+    };
+    let mut v = exported();
+    read(json!({"sourceChanges":[{"verdict":v},{"verdict":v}]}), 3).await;
+    read(json!({"isError":true,"structuredContent":{"verdict":v}}), 3).await;
+    v["verdict"] = json!("passed");
+    v["next"] = Value::Null;
+    read(v.clone(), 3).await;
+    v["obligations"][0]["mandatory"] = json!(false);
+    v["run"] = Value::Null;
+    read(v.clone(), 3).await;
+    v["run"] = exported()["run"].clone();
+    v["run"]["current_commit"] = json!("def");
+    read(v.clone(), 3).await;
+    v["run"]["current_commit"] = v["run"]["commit"].clone();
+    v["run"]["out_of_date"] = json!(true);
+    read(v.clone(), 3).await;
+    v["verdict"] = json!("out_of_date");
+    v["summary"] = json!("Older check\u{001b}[2J\nother line");
+    let s = read(v.clone(), 2).await;
+    assert!(!s.contains('\u{001b}') && !s.contains("\nother line"));
+    v["counts"]["passed"] = json!(99);
+    read(v, 3).await;
+}

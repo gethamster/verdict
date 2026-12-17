@@ -120,6 +120,8 @@ inputs = ["src/api", "Cargo.lock"]
 
 While those files are unchanged, `run` reuses the check's last pass instead of running it, and the verdict names the checks it did not run. `oss-verdict show --checks` says what a run would do with each check now, and `run --no-reuse` runs them all. Inputs are your promise: oss-verdict does not watch what a check reads ([inputs and reuse](docs/cli.md#inputs-and-reuse)).
 
+[`oss-verdict status`](docs/cli.md#status) groups obligations by result. Use `--format full` to see the source and cited evidence for each one.
+
 Three more things a contract or a run can say:
 
 - `parallel = true` at the top of a contract lets its checks run at the same time ([checks](docs/cli.md#checks)).

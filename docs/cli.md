@@ -8,6 +8,7 @@
 | `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document); with `--contract` more than once, each file is frozen as a contract of its own ([several contract files](#several-contract-files)). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
 | `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
+| `oss-verdict status` | [Groups one contract’s obligations by result](#status). Use `--format full` for sources and evidence or `--format json` for the status object. |
 | `oss-verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
@@ -404,6 +405,25 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 - `--tenant` (or `$OSS_VERDICT_TENANT`, default `local`) names the organization. With a service that authenticates, it must be the token's: the `tenant_id` of its credential.
 - The command never reads `$DATABASE_URL`, which usually belongs to your application.
 - Errors name what failed and how to fix it, never a password.
+
+## Status
+
+`oss-verdict status [DIR]` reads one contract and the verdict for the current files and environment. It runs no checks. Use the same `--contract FILE`, `--env`, `--tenant`, `--store` or `--server`, and `--tracked-list` as the run.
+
+```sh
+oss-verdict status
+oss-verdict status --format full
+oss-verdict status --format json
+oss-verdict status --input change.json --format full
+```
+
+The short view lists obligations that need attention and counts passes. `--format full` includes passes, origins and evidence. The order is Fixing, Failed, Needs evidence, Running, Not run, Passed. Within a group the contract order holds. Only an explicit report of work in progress puts a failure under Fixing.
+
+Local status uses the frozen claim, the obligation's `decision_ref` or origin, and only evidence the verdict cites. It marks optional obligations, which never decide the verdict. The run identifies the artifact by its digest and environment. A checked-out commit can have uncommitted changes, so `current_commit` can be present while `commit` is null. A missing or unfrozen contract shows No contract. A change to the contract or a file pinned by it shows Out of date. Other files with no matching verdict show Not run.
+
+`status --format json` prints the grouped status object. Use `show --format json` for the stored verdict record. `status --input FILE` (or `--input -` for stdin) displays a saved status object or one change from an MCP tool result's `structuredContent`. It reads no project or store and follows no links. The detailed view includes any supplied screenshots, merge information and settings. Commands marked `(proposed)` are display text only.
+
+Status exits 0 for Passed, 1 for Failed or Merged with failures, 2 for an undecided state including Out of date, 3 for an error or invalid input, and 4 for Unavailable. With `--input` the exit code describes only the saved data. Use [`show --issued-by` for merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server).
 
 ## Output and exit codes
 

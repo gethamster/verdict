@@ -20,6 +20,7 @@ pub mod memory;
 pub mod place;
 pub mod progress;
 pub mod render;
+pub mod status;
 pub mod tools;
 
 use oss_verdict_schema::verdict::Decision;

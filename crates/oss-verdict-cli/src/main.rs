@@ -4,6 +4,7 @@ use oss_verdict_cli::contract::{self, ContractFile, Project, FILE};
 use oss_verdict_cli::flow::{self, Ended, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
+use oss_verdict_cli::status::{Status, StatusFormat};
 use oss_verdict_cli::{
     cache, check, demo, extends, init, Error, Result, EXIT_ACCEPT, EXIT_ERROR, EXIT_REJECT,
     EXIT_UNDECIDED,
@@ -307,6 +308,38 @@ enum Command {
         /// an accepting verdict. Errors still go to stderr
         #[arg(long, short)]
         quiet: bool,
+    },
+    /// Group obligations by status and show the evidence behind them
+    ///
+    /// Reads one contract and its verdict for these files without running
+    /// any checks. With --input, reads a saved status or MCP result instead.
+    /// The exit code then describes that snapshot alone. Use show for gates.
+    #[command(after_help = EXIT_CODES)]
+    Status {
+        /// The project directory
+        #[arg(value_name = "DIR", default_value = ".")]
+        dir: PathBuf,
+        /// Read a saved status object or MCP result from FILE (- for stdin)
+        #[arg(long, value_name = "FILE", conflicts_with_all = [
+            "dir", "contract", "store", "server", "env", "tracked_list", "no_cache"
+        ])]
+        input: Option<PathBuf>,
+        /// How to print the status
+        #[arg(long, value_enum, default_value_t = StatusFormat::Text)]
+        format: StatusFormat,
+        /// The contract file, if not .oss-verdict/contract.toml in DIR
+        #[arg(long, value_name = "FILE")]
+        contract: Option<PathBuf>,
+        /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
+        /// else the OS and architecture
+        #[arg(long, value_name = "ID")]
+        env: Option<String>,
+        #[command(flatten)]
+        records: Records,
+        #[command(flatten)]
+        hashes: Hashes,
+        #[command(flatten)]
+        tracked: Tracked,
     },
     /// Say whether a new version of a contract only adds to the old one
     ///
@@ -1007,6 +1040,37 @@ async fn run(command: Command) -> Result<i32> {
                 }
             }
         }
+        Command::Status {
+            dir,
+            contract,
+            records,
+            env,
+            hashes,
+            tracked,
+            input,
+            format,
+        } => {
+            let status = if let Some(input) = input {
+                Status::read(&input).await?
+            } else {
+                let at = At {
+                    dir,
+                    tenant: records.tenant,
+                    contract: contract.into_iter().collect(),
+                    store: records.place.store,
+                    server: records.place.server,
+                    all: false,
+                };
+                local_status(&at, env, hashes, tracked)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("oss-verdict: {e}");
+                        Status::error(&e)
+                    })
+            };
+            emit(status.render(format).as_bytes(), "the status")?;
+            Ok(status.exit_code())
+        }
         Command::Extends { old, new, format } => {
             let found = extends::compare(&ContractFile::read(&old)?, &ContractFile::read(&new)?)
                 .map_err(|e| {
@@ -1177,6 +1241,31 @@ async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+async fn local_status(
+    at: &At,
+    env: Option<String>,
+    hashes: Hashes,
+    tracked: Tracked,
+) -> Result<Status> {
+    let env = flow::env_or_default(env)?;
+    let tracked = flow::tracked_list(tracked.tracked_list)?;
+    if at.contract.is_empty()
+        && at.dir.is_dir()
+        && matches!(
+            std::fs::symlink_metadata(at.dir.join(FILE)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(Status::no_contract());
+    }
+    let p = at.project()?;
+    let cache = hashes.folder(at)?;
+    let api = at.connect(&p).await?;
+    let status = Status::local(&api, &p, &env, cache.as_deref(), tracked.as_ref()).await;
+    close(&api).await;
+    status
 }
 
 /// `show --all`: the verdict each of `projects` has for the files, which
