@@ -85,6 +85,12 @@ pub struct Check {
     /// fail a run that tested nothing, choose text such a run would not print.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
+    /// Exit status meaning this check could not obtain its evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_exit: Option<u8>,
+    /// Require a structured measurement from this check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measurement: bool,
     /// Always frozen explicitly, so the default can never change a frozen
     /// contract.
     #[serde(default = "default_timeout")]
@@ -321,6 +327,14 @@ impl ContractFile {
                     "check `{}`: `expect` must not be empty; leave it out instead",
                     c.id
                 ));
+            }
+            if let Some(code) = c.unavailable_exit {
+                if code == 0 || code >= 126 {
+                    return Err(format!(
+                        "check `{}`: unavailable_exit must be between 1 and 125",
+                        c.id
+                    ));
+                }
             }
             let mut files = HashSet::new();
             for f in &c.files {

@@ -112,6 +112,13 @@ impl<'a> Progress<'a> {
             if let Some(note) = serial_note(checks, limit) {
                 p.line(note).await;
             }
+            if checks > 1 && matches!(limit, Limit::Default | Limit::Given) {
+                p.line(
+                    "parallel checks may decide differently when run alone if they share state."
+                        .into(),
+                )
+                .await;
+            }
         }
         p
     }
@@ -149,8 +156,9 @@ impl<'a> Progress<'a> {
     pub async fn ended(&mut self, id: &str, outcome: &Outcome) {
         self.running.retain(|r| *r != id);
         let (result, ms) = match outcome {
-            Outcome::Pass { duration_ms } => ("passed", duration_ms),
+            Outcome::Pass { duration_ms, .. } => ("passed", duration_ms),
             Outcome::Fail { duration_ms, .. } => ("failed", duration_ms),
+            Outcome::Unavailable { duration_ms, .. } => ("unavailable", duration_ms),
         };
         let took = time(Duration::from_millis(*ms));
         self.event(format!("{id} {result} in {took}")).await;

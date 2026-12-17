@@ -86,14 +86,17 @@ enum Command {
     /// Run the frozen checks on these files and get a verdict
     ///
     /// If these files already have a verdict in this environment, it is shown
-    /// and nothing runs. A check that declares `inputs` is not run while the
+    /// and nothing runs, except contracts with unavailable or measurement
+    /// checks, which refresh the verdict (requiring verdict:redo). A check
+    /// that declares `inputs` is not run while the
     /// files they name are the same as when it last passed for this contract
     /// and environment: that pass is recorded again for these files, and the
     /// verdict names the checks that were not run (--no-reuse runs them
     /// all). Checks run one at a time unless the contract says
     /// `parallel = true`, its promise that they share no ports, temporary
-    /// files or other state; then they run at the same time. If a
-    /// check cannot run, the others are stopped and nothing is recorded: fix
+    /// files or other state; then they run at the same time. A declared
+    /// unavailable exit records unknown evidence and other checks continue.
+    /// If a check cannot run, the others are stopped and nothing is recorded: fix
     /// the cause and run again. With --fail-fast, the first fail of a check
     /// behind a mandatory obligation stops the others too, and the run
     /// rejects. Like any verdict, that reject stands for these files,
