@@ -1,0 +1,352 @@
+//! Two views of the same status. The short view collapses passes. The
+//! detailed one includes each source and the supplied evidence links.
+
+use super::{Merge, Origin, Row, Run, State, Status, Verdict};
+use std::fmt::Write;
+
+impl Verdict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+            Self::NeedsEvidence => "Needs evidence",
+            Self::Running => "Running",
+            Self::NotRun => "Not run",
+            Self::OutOfDate => "Out of date",
+            Self::Error => "Error",
+            Self::Unavailable => "Unavailable",
+            Self::NoContract => "No contract",
+            Self::MergedWithFailures => "Merged with failures",
+        }
+    }
+}
+
+impl State {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Fixing => "FIXING",
+            Self::Failed => "FAILED",
+            Self::NeedsEvidence => "NEEDS EVIDENCE",
+            Self::Running => "RUNNING",
+            Self::NotRun => "NOT RUN",
+            Self::Passed => "PASSED",
+        }
+    }
+}
+
+impl Status {
+    pub(super) fn text(&self, full: bool) -> String {
+        let label = self.verdict.label();
+        let title = self
+            .title
+            .as_deref()
+            .or_else(|| self.contract.as_ref()?.label.as_deref())
+            .or_else(|| {
+                self.obligations
+                    .iter()
+                    .filter_map(|o| o.source.as_ref())
+                    .find(|s| s.kind == "ask")?
+                    .title
+                    .as_deref()
+            });
+        let heading = if self.scope == "release" {
+            "Release evidence"
+        } else {
+            "Thread evidence"
+        };
+        let mut lines = vec![];
+        if full {
+            lines.push(heading.to_string());
+            lines.push(format!("Verdict {label}"));
+            lines.push(self.summary.clone());
+            self.context(&mut lines);
+        } else {
+            lines.push(title.unwrap_or(heading).to_owned());
+            lines.push(
+                match self.next.as_deref() {
+                    Some("chief_sent_back") => "In progress",
+                    Some("needs_you") => "Needs you",
+                    _ => label,
+                }
+                .to_string(),
+            );
+            lines.push(self.note(true).unwrap_or_else(|| self.summary.clone()));
+        }
+        let show_results = !matches!(
+            self.verdict,
+            Verdict::Error | Verdict::Unavailable | Verdict::NoContract
+        );
+        if show_results {
+            self.groups(&mut lines, full);
+        }
+        if full {
+            self.screenshots(&mut lines);
+            if let Some(run) = self.run.as_ref().filter(|run| {
+                show_results
+                    && (run.commit.is_some()
+                        || run.artifact_digest.is_some()
+                        || run.ran_at.is_some())
+            }) {
+                lines.push(run.checked(self.verdict == Verdict::Running));
+            }
+        }
+        if let Some(mode) = &self.mode {
+            let mut line = format!("Verdict is set to {}.", mode.setting.replace('_', "-"));
+            if full {
+                if let Some(url) = &mode.settings_url {
+                    line += &format!(" Manage: {url}");
+                }
+            } else {
+                lines.push(String::new());
+            }
+            lines.push(line);
+        }
+        if full && (self.mode.is_some() || !self.actions.is_empty()) {
+            lines.extend([
+                String::new(),
+                "ACTIONS".into(),
+                "  verdict sources <obligation>  (proposed)".into(),
+            ]);
+            for action in &self.actions {
+                let cmd = match action.as_str() {
+                    "try_again" => "refresh".to_owned(),
+                    "revise_contract" => "revise \"<what to change>\"".to_owned(),
+                    other => {
+                        let Some(id) = other.strip_prefix("request_evidence:") else {
+                            continue;
+                        };
+                        if !id
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "-_:./".contains(c))
+                            || !self.obligations.iter().any(|r| r.id == id)
+                        {
+                            continue;
+                        }
+                        format!("request {id}")
+                    }
+                };
+                lines.push(format!("  verdict {cmd}  (proposed)"));
+            }
+        }
+        // Contract data and snapshots may contain newlines or terminal escapes.
+        let lines = lines
+            .into_iter()
+            .map(|s| s.replace(char::is_control, " "))
+            .collect::<Vec<_>>();
+        lines.join("\n").trim_end().to_owned() + "\n"
+    }
+
+    fn note(&self, compact: bool) -> Option<String> {
+        let c = &self.counts;
+        let failed = |n| if n == 1 { "obligation" } else { "obligations" };
+        Some(match self.next.as_deref()? {
+            "chief_sent_back" => {
+                let mut line = format!("Chief sent {} failed {}", c.fixing, failed(c.fixing));
+                if compact {
+                    line += " back to the thread";
+                }
+                match c.needs_evidence {
+                    0 => {}
+                    1 => line += " and 1 that needs evidence",
+                    n => line += &format!(" and {n} that need evidence"),
+                }
+                if !compact {
+                    line += " back to the thread";
+                }
+                line.push('.');
+                if matches!(self.merge, Some(Merge::Pending { allowed: false, .. })) {
+                    line += " Merge waits for the contract to pass.";
+                }
+                line
+            }
+            "needs_you" => format!(
+                "The thread couldn't make {} {} pass. Chief needs your call.",
+                c.failed,
+                failed(c.failed)
+            ),
+            "follow_up_thread" => format!(
+                "Chief opened a follow-up thread for {} {}.",
+                c.failed,
+                failed(c.failed)
+            ),
+            _ => return None,
+        })
+    }
+
+    fn context(&self, lines: &mut Vec<String>) {
+        if let Some(next) = &self.next {
+            let mut line = format!("Next: {next}.");
+            if let Some(note) = self.note(false) {
+                line += &format!(" {note}");
+            }
+            lines.push(line);
+        }
+        match &self.merge {
+            Some(Merge::Pending {
+                allowed: true,
+                fixes_running: n,
+                on_merge: Some(action),
+            }) if *n > 0 && action == "chief_stops_fixes_and_opens_follow_up_thread" => {
+                let noun = if *n == 1 { "fix" } else { "fixes" };
+                lines.push(format!("{n} {noun} still running. If you merge now, Chief stops them and opens a follow-up thread."));
+            }
+            Some(Merge::Done {
+                merged: true,
+                follow_up_thread: Some(thread),
+            }) => {
+                if let Some(url) = &thread.url {
+                    lines.push(format!("Follow-up thread: {url}"));
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = &self.contract {
+            if let Some(label) = &c.label {
+                lines.push(format!("Contract: {label}"));
+            }
+            if let Some(author) = &c.written_by {
+                let author = if author == "chief" {
+                    "Chief"
+                } else {
+                    author.as_str()
+                };
+                let mut line = format!("Contract written by {author}.");
+                if c.locked {
+                    line += " The thread can't edit the contract.";
+                }
+                lines.push(line);
+            } else if c.locked {
+                lines.push("The thread can't edit the contract.".into());
+            }
+        }
+        lines.push(String::new());
+    }
+
+    fn groups(&self, lines: &mut Vec<String>, full: bool) {
+        if !full && !self.obligations.is_empty() {
+            lines.push(String::new());
+        }
+        let width = self
+            .obligations
+            .iter()
+            .filter(|r| r.status != State::Passed)
+            .map(|r| r.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(48);
+        for group in self.obligations.chunk_by(|a, b| a.status == b.status) {
+            let status = group[0].status;
+            lines.push(format!("{} ({})", status.heading(), group.len()));
+            if !full && status == State::Passed {
+                continue;
+            }
+            for row in group {
+                row.write(lines, full, width);
+            }
+            if full {
+                lines.push(String::new());
+            }
+        }
+    }
+
+    fn screenshots(&self, lines: &mut Vec<String>) {
+        if self.screenshots.is_empty() {
+            return;
+        }
+        let status = if self.screenshots.iter().any(|s| s.status == "out_of_date") {
+            " Out of date"
+        } else if self.screenshots.iter().all(|s| s.status == "passed") {
+            " Passed"
+        } else {
+            ""
+        };
+        lines.push(format!("SCREENSHOTS ({}){status}", self.screenshots.len()));
+        for shot in &self.screenshots {
+            let prefix = match shot.side.as_deref() {
+                Some("before") => "Before: ",
+                Some("after") => "After: ",
+                _ => "",
+            };
+            lines.push(format!("  {prefix}{}", shot.caption));
+        }
+        lines.push(String::new());
+    }
+}
+
+impl Row {
+    fn write(&self, lines: &mut Vec<String>, full: bool, width: usize) {
+        let optional = if self.mandatory == Some(false) {
+            " (optional)"
+        } else {
+            ""
+        };
+        if !full {
+            lines.push(match &self.value {
+                Some(value) => format!("  {:width$}    {value}{optional}", self.name),
+                None => format!("  {}{optional}", self.name),
+            });
+            return;
+        }
+        lines.push(format!("  {}{optional}", self.name));
+        if let Some(v) = &self.value {
+            lines.push(format!("    {v}"));
+        }
+        if let Some(origin) = &self.source {
+            lines.push(format!("    {}", origin.description()));
+        }
+        if matches!(self.status, State::Failed | State::NeedsEvidence) {
+            if let Some(url) = &self.evidence_url {
+                lines.push(format!("    Evidence: {url}"));
+            }
+        }
+    }
+}
+
+impl Origin {
+    fn description(&self) -> String {
+        let kind = match self.kind.as_str() {
+            "ask" | "explicit_user_requirement" => "the request",
+            "rule" | "policy_default" => "a rule",
+            "decision" => "a decision",
+            "provisional_interpretation" => "a provisional interpretation",
+            other => other,
+        };
+        match self.title.as_ref().or(self.id.as_ref()) {
+            Some(title) => format!("Comes from {kind}: {title}"),
+            None => format!("Comes from {kind}"),
+        }
+    }
+}
+
+fn short_commit(id: &str) -> &str {
+    if matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        &id[..7]
+    } else {
+        id
+    }
+}
+
+impl Run {
+    fn checked(&self, running: bool) -> String {
+        let mut s = if running { "Checking" } else { "Checked" }.to_owned();
+        if let Some(commit) = &self.commit {
+            let _ = write!(s, " {}", short_commit(commit));
+            if let Some(head) = self.current_commit.as_ref().filter(|h| *h != commit) {
+                let _ = write!(s, " (now {})", short_commit(head));
+            }
+        } else if let Some(digest) = &self.artifact_digest {
+            let _ = write!(s, " {digest}");
+        }
+        if let Some(env) = &self.environment_id {
+            let _ = write!(s, " in {env}");
+        }
+        if let Some(time) = &self.ran_at {
+            if let Ok(date) = chrono::DateTime::parse_from_rfc3339(time) {
+                let _ = write!(s, " at {}", date.format("%-I:%M %p %:z"));
+            } else {
+                let _ = write!(s, " at {time}");
+            }
+        }
+        s
+    }
+}
