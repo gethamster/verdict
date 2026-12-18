@@ -15,9 +15,9 @@ use std::path::PathBuf;
 const TOP: &str = "\
 {about}
 
-Start here:
-  oss-verdict demo      See a check pass and fail
-  oss-verdict init      Create a contract for this project
+First steps
+  oss-verdict demo      See ACCEPT and REJECT
+  oss-verdict init      Make a contract for this project
   oss-verdict freeze    Freeze the contract before you change the files
   oss-verdict run       Run the checks after you change the files
 
@@ -36,7 +36,7 @@ const TRACE_EXIT_CODES: &str = "\
 Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
 that keeps no traces), 4 unavailable (retry).";
 
-/// Check the files against a contract. See which requirements pass.
+/// Compare the files with the contract. See the result for each requirement.
 #[derive(Parser)]
 #[command(
     name = "oss-verdict",
@@ -52,103 +52,76 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// See a check pass and fail in a sample project
+    /// See ACCEPT and REJECT in a sample project
     Demo,
-    /// Write a starter contract that runs this project's tests
+    /// Make a contract for the tests in this project
     ///
-    /// Writes .oss-verdict/contract.toml with a check that runs `cargo test`,
-    /// `go test ./...`, `pytest` or `npm test`, by the project's manifest. For
-    /// Rust and Go, whose test runners pass with no tests, a second check
-    /// requires at least one test. For any other project the check fails until
-    /// you set it. Never overwrites a contract.
+    /// Verdict writes .oss-verdict/contract.toml. It selects a test command for
+    /// Rust, Go, Python or Node.js. Rust and Go projects must have at least one
+    /// test. For other projects, set the command before you freeze the contract.
+    /// Verdict keeps an existing file unchanged.
     Init {
         /// The project directory
         #[arg(value_name = "DIR", default_value = ".")]
         dir: PathBuf,
     },
-    /// Validate contracts without running checks or freezing them
+    /// Validate the structure of each contract
     Validate {
         #[command(flatten)]
         at: At,
     },
     /// Freeze the contract before you change the files
     ///
-    /// A frozen contract never changes. To change it, bump `version` in the
-    /// file and freeze again. The files a check lists (`files`) are frozen
-    /// with it, by their SHA-256. With --all, freezes the standing contract
-    /// and every change contract, and prints a line for each. With more
-    /// than one --contract, freezes each of those files' contracts, and
-    /// prints a line for each.
+    /// Verdict records the contract and the SHA-256 digest of each file in `files`.
+    /// To change a frozen contract, increase its version number. Then freeze the
+    /// new version.
+    ///
+    /// Use --all for the project contract and all change contracts. Use --contract
+    /// once for each file you select.
     Freeze {
         #[command(flatten)]
         at: At,
     },
-    /// Run the frozen checks on these files and get a verdict
+    /// Run the checks for these files
     ///
-    /// If these files already have a verdict in this environment, it is shown
-    /// and nothing runs, except contracts with unavailable or measurement
-    /// checks, which refresh the verdict (requiring verdict:redo). A check
-    /// that declares `inputs` is not run while the
-    /// files they name are the same as when it last passed for this contract
-    /// and environment: that pass is recorded again for these files, and the
-    /// verdict names the checks that were not run. Use --no-reuse to
-    /// disable this shortcut when judging new files.
-    /// Checks run one at a time unless the contract says
-    /// `parallel = true`, its promise that they share no ports, temporary
-    /// files or other state; then they run at the same time. A declared
-    /// unavailable exit records unknown evidence and other checks continue.
-    /// If a check cannot run, the others are stopped and nothing is recorded: fix
-    /// the cause and run again. With --fail-fast, the first fail of a check
-    /// behind a mandatory obligation stops the others too, and the run
-    /// rejects. Like any verdict, that reject stands for these files,
-    /// contract and environment, so the stopped checks never run on them: to
-    /// see every failure, run without --fail-fast first, or change the files.
-    /// With --redo REASON, files that already have a verdict are judged
-    /// again and the result recorded as a new revision of it, which then
-    /// counts; on a service that authenticates this needs `verdict:redo`.
-    /// On Linux, if the kernel killed a process because memory ran out while
-    /// the checks ran at the same time, they all run again, once, one at a
-    /// time. If memory ran out with one check at a time, nothing is recorded
-    /// either: run again with more memory.
+    /// Verdict uses the stored decision for the same contract, files and
+    /// environment. Measurement checks and checks with an unavailable exit code can
+    /// require a new decision. Use --redo to replace an existing decision.
     ///
-    /// With --all, judges the files against the standing contract and then
-    /// every change contract (.oss-verdict/changes/<name>/contract.toml, in
-    /// the order of the names), each with a verdict of its own. Every one
-    /// must be frozen, or no check of any runs. Prints one line per contract,
-    /// `TENANT/PROJECT/THREAD vN` and its decision; the verdicts themselves
-    /// go to stderr unless --quiet. Exits 0 only when every contract accepts
-    /// and 1 when any rejects; otherwise 3 if one could not be judged, else
-    /// 4 if the service was unavailable for one, else 2. With --fail-fast,
-    /// also stops at the first contract that does not accept: the later ones
-    /// are not judged.
+    /// For new files, Verdict can use a previous pass if the declared inputs did
+    /// not change. Use --no-reuse to repeat those checks.
     ///
-    /// With more than one --contract, judges the files against each of
-    /// those files' contracts, in the order given, and prints and exits as
-    /// with --all.
+    /// Checks operate in sequence unless the contract specifies `parallel = true`.
+    /// Parallel checks must have independent resources. If Linux stops a parallel
+    /// check because of insufficient memory, Verdict tries the checks in sequence
+    /// once.
+    ///
+    /// A declared unavailable exit code gives an unknown result. If a check cannot
+    /// start, Verdict stops the other checks. Correct the cause before you retry.
+    ///
+    /// With --all, freeze all contracts first. Verdict shows one decision per
+    /// contract. Detailed results go to standard error unless you use --quiet. Exit
+    /// code 0 requires all contracts to pass.
     #[command(after_help = EXIT_CODES)]
     Run {
         #[command(flatten)]
         at: At,
-        /// With --all: also require every contract the commit REV holds
-        /// (such as the branch the work started from) to be among the ones
-        /// judged, unchanged or with a higher `version`. A contract that was
-        /// deleted, or changed without a higher version, stops the run
-        /// before any check, with exit 3
+        /// With --all, include each contract from REV. Each contract must stay the same
+        /// or have a higher version number. A missing contract stops the operation with
+        /// exit code 3.
         #[arg(long, value_name = "REV", requires = "all")]
         base: Option<String>,
-        /// If this run passes, declare a repair of an earlier acceptance in
-        /// the same project. A link records a claim. To retry only the link,
-        /// use outcome VERDICT boomerang --corrected-by REPAIR.
+        /// For an ACCEPT decision, record a repair of the specified verdict in this
+        /// project. The link does not prove the repair. To retry the link, use outcome
+        /// VERDICT boomerang --corrected-by REPAIR.
         #[arg(long, value_name = "VERDICT", value_parser = verdict_number, conflicts_with = "all")]
         fixes: Option<i64>,
         /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
-        /// Show the progress, but of the checks' output only the last 50
-        /// lines of each check that failed or could not run, once it has
-        /// ended. Nothing a check that passed printed is shown. Default:
-        /// $OSS_VERDICT_BRIEF (1 or true; 0 or false), else off. With
-        /// --quiet, nothing is shown
+        /// Show progress. For each unsuccessful check, show the last 50 lines of
+        /// output. Use $OSS_VERDICT_BRIEF to set the default (1 or true, 0 or false).
+        /// The default is off. The --quiet option takes priority.
         #[arg(
             long,
             value_name = "BOOL",
@@ -157,15 +130,14 @@ enum Command {
             default_missing_value = "true"
         )]
         brief: Option<String>,
-        /// How many checks to run at once, when the contract says
-        /// `parallel = true`. Default: $OSS_VERDICT_JOBS, else the number of
-        /// CPUs, but no more than one per 2 GiB of memory
+        /// Maximum number of parallel checks. Use $OSS_VERDICT_JOBS to set the default.
+        /// Otherwise, Verdict uses the CPU count with a limit of one check per 2 GiB of
+        /// memory.
         #[arg(long, short, value_name = "N")]
         jobs: Option<String>,
-        /// Stop at the first fail of a check behind a mandatory obligation:
-        /// kill the checks still running, start no more, and reject. The
-        /// verdict names the checks that did not run. Default:
-        /// $OSS_VERDICT_FAIL_FAST (1 or true; 0 or false), else off
+        /// Stop after the first mandatory failure. Verdict rejects the files and
+        /// identifies the checks that did not finish. Use $OSS_VERDICT_FAIL_FAST to set
+        /// the default (1 or true, 0 or false). The default is off.
         #[arg(
             long,
             value_name = "BOOL",
@@ -184,8 +156,8 @@ enum Command {
         hashes: Hashes,
         #[command(flatten)]
         tracked: Tracked,
-        /// The environment this run's evidence is collected in. Default:
-        /// $OSS_VERDICT_ENV, else the OS and architecture (e.g. macos-aarch64)
+        /// Environment ID. Verdict uses $OSS_VERDICT_ENV or the operating system and
+        /// architecture.
         #[arg(
             long,
             value_name = "ID",
@@ -193,11 +165,10 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
-        /// The trace thread of the agent doing this work: its spans'
-        /// `verdict.thread.id`, else their `gen_ai.conversation.id`. Record the
-        /// run to the service that reads those traces; a correction marked as
-        /// coming after acceptance in that thread then becomes a boomerang on
-        /// this verdict. Default: $OSS_VERDICT_TRACE_THREAD
+        /// Use verdict.thread.id or gen_ai.conversation.id from the agent traces. Send
+        /// the records to the service that reads these traces. The service can link a
+        /// subsequent correction to this verdict. The default is
+        /// $OSS_VERDICT_TRACE_THREAD.
         #[arg(
             long,
             value_name = "ID",
@@ -207,9 +178,7 @@ enum Command {
             help_heading = "Advanced"
         )]
         trace_thread: Option<String>,
-        /// The model that did the work being judged, recorded on this run's
-        /// attempt: a label of your choosing, such as the model's id.
-        /// Default: $OSS_VERDICT_MODEL
+        /// Model ID for this attempt. The default is $OSS_VERDICT_MODEL.
         #[arg(
             long,
             value_name = "NAME",
@@ -217,9 +186,8 @@ enum Command {
             help_heading = "Advanced"
         )]
         model: Option<String>,
-        /// The harness (the agent or tooling) that did the work being
-        /// judged, recorded on this run's attempt: a label of your choosing.
-        /// Default: $OSS_VERDICT_HARNESS
+        /// Name of the agent or tool for this attempt. The default is
+        /// $OSS_VERDICT_HARNESS.
         #[arg(
             long,
             value_name = "NAME",
@@ -229,13 +197,10 @@ enum Command {
         harness: Option<String>,
         #[command(flatten)]
         work: Box<WorkArgs>,
-        /// Run every check again for files that already have a verdict in
-        /// this environment, and record the result as a new revision of it,
-        /// with REASON (say why, such as a flaky test or a missing tool).
-        /// The newest revision is the one that counts; the earlier ones
-        /// stay recorded. Exits 3, before any check runs, when the files
-        /// have no verdict there or the token's credential does not allow
-        /// `verdict:redo`; and 2 when another run redid the verdict first
+        /// Repeat all checks for the same files. Give the reason for the new verdict.
+        /// Verdict keeps all revisions and uses the latest one. The service requires
+        /// verdict:redo permission. Exit code 3 indicates a missing verdict or
+        /// permission. Exit code 2 indicates a concurrent revision.
         #[arg(
             long,
             value_name = "REASON",
@@ -244,21 +209,16 @@ enum Command {
             conflicts_with = "all"
         )]
         redo: Option<String>,
-        /// Disable reuse of individual checks. An existing verdict for
-        /// these exact files still stands. See --redo for re-evaluation.
+        /// Repeat individual checks on new files. Use --redo for files that already
+        /// have a verdict.
         #[arg(long)]
         no_reuse: bool,
     },
     /// Show the verdict for these files
     ///
-    /// Exits like `run`, and 2 when these files have no verdict yet. With
-    /// --all, prints one line per contract as `run --all` does, the
-    /// verdicts themselves on stderr, and exits as it does; so too with
-    /// more than one --contract, for those files' contracts. With --checks,
-    /// prints instead one line per check, `ID WORD`, saying what `run`
-    /// would do with it now: `judged` (these files already have a verdict,
-    /// so nothing would run), `reuse` (its recorded pass would be reused)
-    /// or `run`; the verdict, if there is one, goes to stderr.
+    /// Exit code 2 indicates that no verdict matches. For multiple contracts,
+    /// standard output has one line per contract. The detailed results go to
+    /// standard error. Use --checks to see which checks would operate.
     #[command(after_help = EXIT_CODES)]
     Show {
         #[command(flatten)]
@@ -273,8 +233,8 @@ enum Command {
         hashes: Hashes,
         #[command(flatten)]
         tracked: Tracked,
-        /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
-        /// else the OS and architecture
+        /// Environment ID. Verdict uses $OSS_VERDICT_ENV or the operating system and
+        /// architecture.
         #[arg(
             long,
             value_name = "ID",
@@ -282,11 +242,9 @@ enum Command {
             help_heading = "Advanced"
         )]
         env: Option<String>,
-        /// Show the verdict for a commit's files instead of the files in
-        /// DIR, reading its contract from that commit. DIR may be a bare
-        /// repository. Your work tree is not touched: REV is checked out
-        /// into a private temporary folder. With --contract, FILE is a path
-        /// inside the commit, relative to DIR
+        /// Read the files and contract from REV in a temporary folder. DIR can be a
+        /// bare repository. With --contract, specify the file path relative to the root
+        /// of that commit.
         #[arg(
             long,
             value_name = "REV",
@@ -294,9 +252,8 @@ enum Command {
             help_heading = "Advanced"
         )]
         commit: Option<String>,
-        /// Show only a verdict that CALLER issued with its credential on a
-        /// service that authenticates; any other is "no verdict" (exit 2). A
-        /// merge gate always passes it. Default: $OSS_VERDICT_ISSUED_BY
+        /// Select a verdict from CALLER on an authenticated service. Other verdicts
+        /// give exit code 2. The default is $OSS_VERDICT_ISSUED_BY.
         #[arg(
             long,
             value_name = "CALLER",
@@ -306,25 +263,20 @@ enum Command {
             help_heading = "Advanced"
         )]
         issued_by: Option<String>,
-        /// Print, instead of the verdict, one line per check that an
-        /// obligation names, in the contract's order: the check's id, a
-        /// space, and what `run` would do with it now: `judged`, `reuse` or
-        /// `run`. The verdict, if there is one, goes to stderr. Nothing is
-        /// recorded. Prints no line when a run would refuse: the contract
-        /// is not frozen, or differs from the frozen one. For one contract
-        /// and the files in DIR
+        /// Show the expected operation for each check in one contract. The values are
+        /// judged, reuse and run. The verdict goes to standard error. Verdict makes no
+        /// changes.
         #[arg(long, conflicts_with_all = ["all", "commit", "quiet"])]
         checks: bool,
-        /// Print nothing: the exit code alone says whether these files have
-        /// an accepting verdict. Errors still go to stderr
+        /// Use only the exit code. Errors go to standard error.
         #[arg(long, short)]
         quiet: bool,
     },
-    /// Group obligations by status and show the evidence behind them
+    /// Show the status of each requirement
     ///
-    /// Reads one contract and its verdict for these files without running
-    /// any checks. With --input, reads a saved status or MCP result instead.
-    /// The exit code then describes that snapshot alone. Use show for gates.
+    /// Read the verdict without a new check. With --input, the exit code applies
+    /// only to the saved result. For a merge decision, use oss-verdict show on the
+    /// current files.
     #[command(after_help = EXIT_CODES)]
     Status {
         /// The project directory
@@ -344,8 +296,8 @@ enum Command {
         /// The contract file, if not .oss-verdict/contract.toml in DIR
         #[arg(long, value_name = "FILE")]
         contract: Option<PathBuf>,
-        /// The environment whose verdict to show. Default: $OSS_VERDICT_ENV,
-        /// else the OS and architecture
+        /// Environment ID. Verdict uses $OSS_VERDICT_ENV or the operating system and
+        /// architecture.
         #[arg(long, value_name = "ID")]
         env: Option<String>,
         #[command(flatten)]
@@ -355,15 +307,12 @@ enum Command {
         #[command(flatten)]
         tracked: Tracked,
     },
-    /// Check if the new contract keeps each requirement
+    /// Compare the requirements in two contract versions
     ///
-    /// OLD and NEW are two versions of one contract, each a TOML contract
-    /// file or a Markdown document that holds one. NEW extends OLD when it
-    /// has a higher `version` and keeps every obligation and check of OLD
-    /// with what it demands unchanged; it may add obligations and checks,
-    /// and tighten the ones it keeps. Prints one line saying what NEW adds,
-    /// or one line per reason it does not extend OLD. Reads only the two
-    /// files: it needs no store and runs no check.
+    /// Use TOML files or Markdown documents for OLD and NEW. NEW must have a higher
+    /// version number. It must keep or increase each requirement. The report
+    /// identifies additions and any decrease in protection. This command reads only
+    /// the two files.
     #[command(after_help = EXTENDS_EXIT_CODES)]
     Extends {
         /// The contract as it was
@@ -386,12 +335,11 @@ enum Command {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Show what the traces say about a thread
+    /// Show trace data for a thread
     ///
-    /// Spans, model calls with their tokens and cost, the checks the spans
-    /// report, and events such as corrections after acceptance. Reads them
-    /// from a service that follows ClickHouse (`--server`), or from the
-    /// Postgres database such a service writes to (`--store postgres://…`).
+    /// The report includes model calls, tokens, cost, checks and corrections. Use
+    /// --server for a service that reads ClickHouse. Use --store for the PostgreSQL
+    /// database that contains the results.
     #[command(after_help = TRACE_EXIT_CODES)]
     Traces {
         /// The thread: its `gen_ai.conversation.id`, or `verdict.thread.id`
@@ -407,12 +355,11 @@ enum Command {
         #[command(flatten)]
         place: Where,
     },
-    /// Record what happened to accepted work afterwards
+    /// Record a result for accepted files
     ///
-    /// `boomerang`: it had to be corrected. `clean`: it was looked at later and
-    /// held. VERDICT is the number in the Verdict row `run` and `show` print
-    /// (`1` for `#1`). Only accepted verdicts have outcomes, and an outcome
-    /// cannot be withdrawn.
+    /// Use boomerang for a correction. Use clean after a person confirms the
+    /// result. Use the verdict number from oss-verdict show. You cannot remove an
+    /// outcome.
     Outcome {
         /// The verdict's number
         #[arg(value_name = "VERDICT", value_parser = verdict_number)]
@@ -432,20 +379,19 @@ enum Command {
         #[command(flatten)]
         records: Records,
     },
-    /// Show how much accepted work has no reported correction
+    /// Show accepted files with and without a correction report
     ///
-    /// Count each file set once per contract across environments. Show time
-    /// since acceptance separately from clean checks. Use --window-days
-    /// to compare work of a minimum age. In JSON, so_far covers the latest
-    /// work and the original rate defaults to seven days.
+    /// Each set of files counts once per contract version. The time since
+    /// acceptance and the time of a clean check are separate. Use --window-days to
+    /// set a minimum age.
     ///
-    /// With --by, instead one row for each model, harness or kind recorded on
-    /// the attempts started in the last --since-days days: how many attempts,
-    /// how many were accepted and rejected, how many accepted ones came back,
-    /// and what they cost and took in all.
+    /// For JSON, so_far includes all ages. The top-level rate uses seven days by
+    /// default. Both rates give the fraction with a correction report.
+    ///
+    /// Use --by to group attempts by model, harness or kind.
     Rate {
-        /// Count attempts by this label instead, one row per value; attempts
-        /// without one are counted as (none)
+        /// Group attempts by this label. The group (none) includes attempts without a
+        /// label.
         #[arg(long, value_name = "LABEL")]
         by: Option<RateBy>,
         /// With --by, count the attempts started in the last DAYS days
@@ -467,12 +413,12 @@ enum Command {
         #[command(flatten)]
         records: Records,
     },
-    /// Compare the results for the same inputs
+    /// Compare results for the same inputs
     ///
-    /// Use two saved JSON captures. With --probe, run a trusted program twice
-    /// per subject instead. It receives the subject as its only argument.
-    /// It must print a JSON array of {"input": ..., "output": {...}}.
-    /// A difference does not select a winner.
+    /// Use two saved JSON files. With --probe, Verdict starts the specified program
+    /// twice for each version. Use only a trusted program. Its only argument is the
+    /// subject path. Its output must be a JSON array of {"input": ..., "output":
+    /// {...}}.
     #[command(after_help = "Exit codes: 0 complete, 2 missing or inconsistent results, 3 error.")]
     Compare {
         before: PathBuf,
@@ -486,9 +432,7 @@ enum Command {
     },
     /// Print the instructions for a coding agent
     ///
-    /// The copy that matches this binary. Put it where your agent reads skills,
-    /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
-    /// .claude/skills/oss-verdict/SKILL.md`.
+    /// Save the output in the skills directory for your agent.
     Skill,
 }
 
@@ -540,9 +484,7 @@ enum Label {
 /// What the work a run judges was and took, recorded on its attempt.
 #[derive(clap::Args)]
 struct WorkArgs {
-    /// The kind of work being judged, recorded on this run's attempt: a
-    /// label of your choosing, such as `fix` or `feature`.
-    /// Default: $OSS_VERDICT_KIND
+    /// Type of work for this attempt. The default is $OSS_VERDICT_KIND.
     #[arg(
         long,
         value_name = "TEXT",
@@ -550,9 +492,8 @@ struct WorkArgs {
         help_heading = "Advanced"
     )]
     kind: Option<String>,
-    /// What the work being judged cost, in US dollars, recorded on this
-    /// run's attempt: a number of 0 or more, such as 0.25.
-    /// Default: $OSS_VERDICT_COST_USD
+    /// Cost in US dollars. Use zero or a positive number. The default is
+    /// $OSS_VERDICT_COST_USD.
     #[arg(
         long,
         value_name = "NUMBER",
@@ -561,9 +502,8 @@ struct WorkArgs {
         help_heading = "Advanced"
     )]
     cost_usd: Option<String>,
-    /// How long the work being judged took, in seconds, recorded on this
-    /// run's attempt: a number of 0 or more.
-    /// Default: $OSS_VERDICT_DURATION_SECS
+    /// Time in seconds. Use zero or a positive number. The default is
+    /// $OSS_VERDICT_DURATION_SECS.
     #[arg(
         long,
         value_name = "NUMBER",
@@ -594,8 +534,8 @@ struct Records {
 /// Where the records are.
 #[derive(clap::Args)]
 struct Where {
-    /// Where records are kept: postgres://…, sqlite://PATH or memory.
-    /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
+    /// Use sqlite://PATH, postgres://… or memory. The default is $OSS_VERDICT_STORE
+    /// or a SQLite file in your data directory.
     #[arg(
         long,
         value_name = "URL",
@@ -603,8 +543,8 @@ struct Where {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store, sent the
-    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
+    /// Use oss-verdict-server. The default is $OSS_VERDICT_SERVER. Set the service
+    /// token in $OSS_VERDICT_TOKEN.
     #[arg(
         long,
         value_name = "URL",
@@ -617,10 +557,8 @@ struct Where {
 /// Whether to use the file hashes kept between runs.
 #[derive(clap::Args)]
 struct Hashes {
-    /// Read every file, and keep no file hashes for later runs. Otherwise a
-    /// file whose size, times and inode are unchanged since an earlier run
-    /// hashed it is not read again; the hashes are kept in your cache
-    /// folder, never with --server
+    /// Read each file without the local hash cache. A remote service always
+    /// disables the cache.
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     no_cache: bool,
 }
@@ -640,13 +578,9 @@ impl Hashes {
 /// Which files git tracks, where git has no index to say so.
 #[derive(clap::Args)]
 struct Tracked {
-    /// For a work tree with no git index, such as an unpacked `git archive`
-    /// with a new `.git`: FILE lists the files the commit tracks, one path
-    /// per line from the top of the judged files, as `git ls-tree -r
-    /// --name-only HEAD` prints them. A file it names is judged even when
-    /// git ignores it, as a file in the index is, so the files get the
-    /// digest a checkout of the commit has. Give `show` the list `run` was
-    /// given. Default: $OSS_VERDICT_TRACKED_LIST
+    /// For files without a Git index, supply the output of git ls-tree -r
+    /// --name-only HEAD. Include one relative path per line. Use the same list for
+    /// run and show. The default is $OSS_VERDICT_TRACKED_LIST.
     #[arg(
         long,
         value_name = "FILE",
@@ -662,8 +596,8 @@ struct At {
     /// The project directory
     #[arg(value_name = "DIR", default_value = ".")]
     dir: PathBuf,
-    /// Where records are kept: sqlite://PATH, postgres://… or memory.
-    /// Default: $OSS_VERDICT_STORE, else a SQLite file in your data folder
+    /// Use sqlite://PATH, postgres://… or memory. The default is $OSS_VERDICT_STORE
+    /// or a SQLite file in your data directory.
     #[arg(
         long,
         value_name = "URL",
@@ -671,8 +605,8 @@ struct At {
         help_heading = "Advanced"
     )]
     store: Option<String>,
-    /// Use a running oss-verdict-server instead of a local store, sent the
-    /// token in $OSS_VERDICT_TOKEN. Default: $OSS_VERDICT_SERVER
+    /// Use oss-verdict-server. The default is $OSS_VERDICT_SERVER. Set the service
+    /// token in $OSS_VERDICT_TOKEN.
     #[arg(
         long,
         value_name = "URL",
@@ -690,11 +624,9 @@ struct At {
         help_heading = "Advanced"
     )]
     tenant: String,
-    /// The contract file, if not .oss-verdict/contract.toml in DIR. A file
-    /// named *.md is a Markdown document holding the contract in its one
-    /// "```toml oss-verdict-contract" block. May be given more than once:
-    /// each FILE is then a contract of its own, taken in the order given
-    /// and reported one line per contract, as with --all
+    /// The default file is .oss-verdict/contract.toml in DIR. A Markdown file must
+    /// contain one oss-verdict-contract TOML block. You can specify --contract more
+    /// than once. Verdict reads the files in the specified sequence.
     #[arg(
         long,
         value_name = "FILE",
@@ -702,8 +634,7 @@ struct At {
         help_heading = "Advanced"
     )]
     contract: Vec<PathBuf>,
-    /// Every contract of the project: .oss-verdict/contract.toml, then each
-    /// .oss-verdict/changes/<name>/contract.toml in the order of the names
+    /// Select the project contract and all change contracts.
     #[arg(long, conflicts_with = "contract")]
     all: bool,
 }

@@ -275,7 +275,9 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
     invoke(&dir, &run("run"), 0).await;
     let r = invoke(&dir, &run("rate"), 0).await;
     assert!(
-        r.contains("Time since acceptance") && r.contains("None reported") && r.contains("Unknown"),
+        r.contains("Time since acceptance")
+            && r.contains("Correction report       None")
+            && r.contains("Unknown"),
         "{r}"
     );
     assert!(!r.contains("Trace linking") && r.lines().count() == 3);
@@ -297,7 +299,10 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
         "{r}"
     );
     let latest = invoke(&dir, &["rate", "--last", "1", "--server", &server], 0).await;
-    assert!(latest.contains("None reported") && latest.contains("All correction reports"));
+    assert!(
+        latest.contains("Correction report       None")
+            && latest.contains("All correction reports")
+    );
     let a = invoke(
         &dir,
         &["rate", "--window-days", "7", "--server", &server],

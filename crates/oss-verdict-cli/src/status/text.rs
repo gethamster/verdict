@@ -169,7 +169,7 @@ impl Status {
                 line
             }
             "needs_you" => format!(
-                "The thread couldn't make {} {} pass. Chief needs your call.",
+                "{} {}. Chief needs your decision.",
                 c.failed,
                 failed(c.failed)
             ),
@@ -224,7 +224,7 @@ impl Status {
                 };
                 let mut line = format!("Contract written by {author}.");
                 if c.locked {
-                    line += " The thread can't edit the contract.";
+                    line += " The thread cannot change the contract.";
                 }
                 lines.push(line);
             } else if c.locked {

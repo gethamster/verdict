@@ -356,7 +356,7 @@ fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> Strin
                 ages(span)
             );
         } else {
-            out.push_str("Correction              None reported\n");
+            out.push_str("Correction report       None\n");
             if let Some(span) = s.clean_after_seconds {
                 let _ = writeln!(
                     out,
@@ -364,7 +364,7 @@ fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> Strin
                     ages(span)
                 );
             } else {
-                out.push_str("Follow-up               Unknown\n");
+                out.push_str("Follow-up result        Unknown\n");
             }
         }
     } else {
@@ -372,13 +372,13 @@ fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> Strin
         let sample = if s.accepted == last { "latest " } else { "" };
         let _ = writeln!(
             out,
-            "No correction reported  {}  ({count} of {sample}{})",
+            "No correction report    {}  ({count} of {sample}{})",
             percent(count, s.accepted),
             s.accepted
         );
         let _ = writeln!(
             out,
-            "Checked clean           {}    Unknown  {}    Corrections  {}",
+            "Clean result            {}    Unknown  {}    Corrected  {}",
             s.checked_clean, s.unknown, s.corrected
         );
         let _ = writeln!(out, "Time since acceptance   {}", ages(age));
@@ -410,7 +410,7 @@ fn windowed_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
         let count = r.observed - r.boomerangs;
         let _ = writeln!(
             out,
-            "No correction reported  {}  ({count} of {})",
+            "No correction report    {}  ({count} of {})",
             percent(count, r.observed),
             r.observed
         );
@@ -422,7 +422,7 @@ fn windowed_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
             };
             let _ = writeln!(
                 out,
-                "{period:<24}Held  {}    Unknown  {}    Corrections  {}",
+                "{period:<24}Held  {}    Unknown  {}    Corrected  {}",
                 f.held, f.unknown, f.corrected
             );
         }
@@ -432,7 +432,7 @@ fn windowed_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
     if r.pending > 0 {
         let _ = writeln!(
             out,
-            "Below the minimum age   {}    Corrections  {}",
+            "Below the minimum age   {}    Corrected  {}",
             r.pending, r.came_back
         );
         if r.observed == 0 && r.window_days > 0 {
@@ -460,7 +460,7 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
         } else {
             ""
         };
-        let _ = writeln!(out, "Correction reports for  {}{more}", shown.join(", "));
+        let _ = writeln!(out, "Verdicts to examine     {}{more}", shown.join(", "));
     }
     if let Some(h) = r.history.as_ref().filter(|h| h.reports > ids.len() as i64) {
         let _ = writeln!(

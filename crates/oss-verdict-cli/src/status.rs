@@ -324,7 +324,7 @@ impl Status {
     pub fn no_contract() -> Self {
         Self::empty(
             Verdict::NoContract,
-            "Run oss-verdict init to create a contract.".into(),
+            "Use oss-verdict init to make a contract.".into(),
         )
     }
 
@@ -349,11 +349,11 @@ impl Status {
         let Some(frozen) = flow::get_contract(api, p).await? else {
             let next = if crate::init::has_placeholder(&p.contract) {
                 format!(
-                    "Set the test command in {}. Then run oss-verdict freeze.",
+                    "Set the test command in {}. Then use oss-verdict freeze.",
                     p.file
                 )
             } else {
-                "Review the contract. Then run oss-verdict freeze.".into()
+                "Examine the contract. Then use oss-verdict freeze.".into()
             };
             let mut status = Self::empty(Verdict::NoContract, next);
             status.contract = Some(Contract {
@@ -366,7 +366,7 @@ impl Status {
         };
         let mut s = Self::empty(
             Verdict::NotRun,
-            format!("No verdict for these files in {env}. Run oss-verdict run."),
+            format!("No verdict for these files in {env}. Use oss-verdict run."),
         );
         let author = &frozen.0.contract.author_model;
         s.contract = Some(Contract {

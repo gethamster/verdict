@@ -211,7 +211,7 @@ pub fn write(dir: &Path) -> Result<String> {
     let message = match kind {
         Kind::Other => format!("Set the test command in {shown}. The check fails until you do."),
         _ => format!(
-            "Created {shown} for {}. The check runs `{command}`.{}",
+            "New file {shown} for {}. The check runs `{command}`.{}",
             manager.map_or_else(
                 || kind.describe().to_owned(),
                 |pm| format!("a {pm} project")
@@ -224,7 +224,7 @@ pub fn write(dir: &Path) -> Result<String> {
         ),
     };
     Ok(format!(
-        "{message}\nReview the contract. Then run oss-verdict freeze."
+        "{message}\nExamine the contract. Then use oss-verdict freeze."
     ))
 }
 
