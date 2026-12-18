@@ -368,7 +368,13 @@ rm /tmp/{archive}
         collector = (
             dag.container()
             .from_(COLLECTOR_IMAGE)
-            .with_file("/etc/otelcol/config.yaml", source.file("deploy/local/otel-collector.yaml"))
+            # A private checkout can have mode 0600. Give the collector
+            # ownership of the copy inside its test container.
+            .with_file(
+                "/etc/otelcol/config.yaml",
+                source.file("deploy/local/otel-collector.yaml"),
+                owner="10001:10001",
+            )
             .with_service_binding("clickhouse", clickhouse)
             .with_exposed_port(4318)
             .as_service(args=["--config=/etc/otelcol/config.yaml"], use_entrypoint=True)
