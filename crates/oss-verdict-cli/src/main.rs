@@ -637,7 +637,19 @@ impl At {
     fn project(&self) -> Result<Project> {
         match self.contract.first() {
             Some(path) => Project::load_from(&self.dir, path, &self.tenant),
-            None => Project::load(&self.dir, &self.tenant),
+            None => {
+                let project = Project::load(&self.dir, &self.tenant)?;
+                match contract::change_files(&self.dir) {
+                    Ok(files) if files.is_empty() => {}
+                    Ok(_) => eprintln!(
+                        "oss-verdict: Only the project contract is selected. Use oss-verdict run --all to include the change contracts."
+                    ),
+                    Err(e) => eprintln!(
+                        "oss-verdict: Only the project contract is selected. Check the change contracts with oss-verdict validate --all. {e}"
+                    ),
+                }
+                Ok(project)
+            }
         }
     }
 

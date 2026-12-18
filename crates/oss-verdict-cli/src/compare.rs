@@ -284,11 +284,7 @@ fn diff(a: &Cases, b: &Cases, subjects: [String; 2]) -> Result<Comparison> {
         .map(|(fields, ids)| {
             let &example_index = ids
                 .iter()
-                .min_by_key(|&&id| {
-                    let input = &differences[id].input;
-                    let n = input.to_string().len();
-                    (input.as_array().map_or(n, Vec::len), n)
-                })
+                .min_by_key(|&&id| input_size(&differences[id].input))
                 .expect("nonempty group");
             Group {
                 fields: fields.into_iter().map(str::to_string).collect(),
@@ -307,6 +303,11 @@ fn diff(a: &Cases, b: &Cases, subjects: [String; 2]) -> Result<Comparison> {
         groups,
         differences,
     })
+}
+
+fn input_size(input: &Value) -> (usize, usize) {
+    let n = input.to_string().len();
+    (input.as_array().map_or(n, Vec::len), n)
 }
 
 // Keep the human summary bounded. JSON strings escape control characters.
@@ -333,14 +334,31 @@ impl Comparison {
             self.changed,
             self.unresolved.len()
         );
-        for group in self.groups.iter().take(5) {
-            let sample = &self.differences[group.example_index];
+        // The JSON groups describe fields. The short report must also
+        // distinguish different outcomes for the same field. Keep at most
+        // five examples, even for high-cardinality output.
+        let mut examples: Vec<(&Difference, usize)> = Vec::new();
+        for diff in &self.differences {
+            if let Some((sample, count)) = examples
+                .iter_mut()
+                .find(|(d, _)| d.before == diff.before && d.after == diff.after)
+            {
+                *count += 1;
+                if input_size(&diff.input) < input_size(&sample.input) {
+                    *sample = diff;
+                }
+            } else if examples.len() < 5 {
+                examples.push((diff, 1));
+            }
+        }
+        for &(sample, count) in &examples {
+            let fields: BTreeSet<_> = sample.before.keys().chain(sample.after.keys()).collect();
             let _ = writeln!(
                 s,
                 "\nChanged fields  {}  ({} {})\nInput   {}\nBefore  {}\nAfter   {}",
-                preview(&group.fields),
-                group.count,
-                noun(group.count),
+                preview(&fields),
+                count,
+                noun(count),
                 preview(&sample.input),
                 preview(&sample.before),
                 preview(&sample.after)
@@ -362,7 +380,7 @@ impl Comparison {
         if self.changed > 0 {
             s.push_str("Compare the changes with the requirements.\n");
         }
-        if self.changed > self.groups.len().min(5) || self.unresolved.len() > 3 {
+        if self.changed > examples.len() || self.unresolved.len() > 3 {
             s.push_str("Use --json to see all results.\n");
         }
         s
