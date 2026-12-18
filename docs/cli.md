@@ -4,7 +4,7 @@
 |---|---|
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
 | `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
-| `oss-verdict validate` | Checks contracts without freezing or running them; accepts `--contract` and `--all`. |
+| `oss-verdict validate` | Checks the contract format. It warns if the generated example still needs a test command. It accepts `--contract` and `--all`. |
 | `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document); with `--contract` more than once, each file is frozen as a contract of its own ([several contract files](#several-contract-files)). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
 | `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
@@ -18,6 +18,12 @@
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 
 `-h` shows the common options; `--help` also shows the advanced ones.
+
+## Output for programs
+
+Use `--json` with `run`, `show`, `status`, `compare`, `extends`, `rate` and `traces`. A report writes one JSON object to standard output. Progress and diagnostics go to standard error. If the command cannot produce a report, standard output can be empty. Check the exit code.
+
+For `run` and `show`, use `--json` with one contract. Omit `--checks` and `--quiet` from `show --json`. The existing `--format json` option is still available for commands with `--format`. Use only one output option.
 
 ## The contract file
 
@@ -250,9 +256,9 @@ oss-verdict rate --last 1
 oss-verdict rate --window-days 30
 ```
 
-`rate` divides the number of accepted file sets with a reported correction by the number of accepted file sets. It includes the latest 50 by default, even if you just accepted them. Each file set counts once per contract version across environments. The report gives the range of ages since acceptance. With `--last 1` you see the age of the latest file set.
+The first line gives the percentage of accepted file sets without a reported correction. This includes file sets with no follow-up. For one file set, the report gives the dates relative to acceptance. The JSON rate uses the fraction **with** a reported correction. It includes the latest 50 by default, even if you just accepted them. Each file set counts once per contract version across environments. The report gives the range of ages since acceptance. With `--last 1` you see the age of the latest file set.
 
-For example, if 2 of 50 came back, 10 had a clean check and 38 had no follow-up, the rate is 4% and coverage is 24%. The 38 unknowns stay unknown as they age. A correction takes precedence over a clean check. The separate history counts all correction reports, including those on replaced verdicts.
+For example, if 2 of 50 came back, 10 had a clean check and 38 had no follow-up, the text shows 96% without a reported correction. The JSON rate is 0.04. Coverage is 24%. The 38 unknowns stay unknown as they age. A correction takes precedence over a clean check. The separate history counts all correction reports, including those on replaced verdicts.
 
 Use `--window-days 30` to select the latest file sets at least 30 days old. The [follow-up report](how-it-works.md#follow-up-at-a-specific-age) evaluates evidence at day 30. The rate for those files includes later corrections too.
 
@@ -524,9 +530,9 @@ oss-verdict status --input change.json --format full
 
 The short view lists obligations that need attention and counts passes. `--format full` includes passes, origins and evidence. The order is Fixing, Failed, Needs evidence, Running, Not run, Passed. Within a group the contract order holds. Only an explicit report of work in progress puts a failure under Fixing.
 
-Local status uses the frozen claim, the obligation's `decision_ref` or origin, and only evidence the verdict cites. It marks optional obligations, which never decide the verdict. The run identifies the artifact by its digest and environment. A checked-out commit can have uncommitted changes, so `current_commit` can be present while `commit` is null. A missing or unfrozen contract shows No contract. A change to the contract or a file pinned by it shows Out of date. Other files with no matching verdict show Not run.
+Local status uses the frozen claim, the obligation's `decision_ref` or origin, and only evidence the verdict cites. It marks optional obligations, which never decide the verdict. The run identifies the artifact by its digest and environment. A checked-out commit can have uncommitted changes, so `current_commit` can be present while `commit` is null. A missing contract shows No contract. A file without a frozen version shows Contract not frozen. Both cases keep the JSON value `no_contract`. A draft has a contract label and `locked` set to `false`. A change to the contract or a file pinned by it shows Out of date. Other files with no matching verdict show Not run.
 
-`status --format json` prints the grouped status object. Use `show --format json` for the stored verdict record. `status --input FILE` (or `--input -` for stdin) displays a saved status object or one change from an MCP tool result's `structuredContent`. It reads no project or store and follows no links. The detailed view includes any supplied screenshots, merge information and settings. Commands marked `(proposed)` are display text only.
+`status --format json` prints the grouped status object. Use `show --format json` for the stored verdict record. `status --input FILE` (or `--input -` for stdin) displays a saved status object or one change from an MCP tool result's `structuredContent`. It reads no project or store and follows no links. The detailed view includes any supplied screenshots, merge information and settings. The proposed actions describe requests from the service. The CLI cannot run those commands.
 
 For a saved change with `headSha`, a pass requires both `run.commit` and `run.current_commit` to match that head. A mismatch or missing commit makes the pass invalid. A standalone status can identify local files by digest alone.
 

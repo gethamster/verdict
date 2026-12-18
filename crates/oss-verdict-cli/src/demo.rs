@@ -5,13 +5,13 @@ use crate::api::Api;
 use crate::artifact::Source;
 use crate::contract::Project;
 use crate::flow::{self, Options};
-use crate::{render, Error, Result};
+use crate::{Error, Result};
 use oss_verdict_schema::verdict::Decision;
 use std::io::Write;
 use std::path::Path;
 
-const HELLO: &str = "#!/bin/sh\necho \"hello, world\"\n";
-const BROKEN: &str = "#!/bin/sh\necho \"hello world\"\n";
+const HELLO: &str = "hello, world";
+const BROKEN: &str = "hello world";
 const CHECK: &str = r#"#!/bin/sh
 out=$(sh ./hello.sh)
 if [ "$out" = "hello, world" ]; then echo "1 passed"; else echo "expected \"hello, world\", got \"$out\""; exit 1; fi
@@ -44,7 +44,11 @@ pub async fn run(out: &mut impl Write) -> Result<()> {
 async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let io = |e: std::io::Error| Error::Local(format!("demo: {e}"));
     std::fs::create_dir_all(dir.join(".oss-verdict")).map_err(io)?;
-    std::fs::write(dir.join("hello.sh"), HELLO).map_err(io)?;
+    std::fs::write(
+        dir.join("hello.sh"),
+        format!("#!/bin/sh\necho \"{HELLO}\"\n"),
+    )
+    .map_err(io)?;
     std::fs::write(dir.join("check.sh"), CHECK).map_err(io)?;
     std::fs::write(dir.join(crate::contract::FILE), CONTRACT).map_err(io)?;
 
@@ -71,23 +75,21 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let p = Project::load(dir, "local")?;
     let mut say = |s: &str| writeln!(out, "{s}").map_err(io);
 
-    say(&format!(
-        "Sample project in {} (deleted afterwards), held in memory.\n",
-        dir.display()
-    ))?;
-    say("1. hello.sh prints \"hello, world\":\n")?;
+    say("The contract requires the text \"hello, world\".\n")?;
     let good = flow::run(&api, &p, &opts).await?;
-    say(&render::markdown(&good))?;
-
-    std::fs::write(dir.join("hello.sh"), BROKEN).map_err(io)?;
-    say("2. Now hello.sh prints \"hello world\", without the comma:\n")?;
+    std::fs::write(
+        dir.join("hello.sh"),
+        format!("#!/bin/sh\necho \"{BROKEN}\"\n"),
+    )
+    .map_err(io)?;
     let bad = flow::run(&api, &p, &opts).await?;
-    say(&render::markdown(&bad))?;
+    for (report, actual) in [(&good, HELLO), (&bad, BROKEN)] {
+        let result = report.decision.as_str().to_uppercase();
+        let state = report.judged[0].state.as_str();
 
-    say(
-        "Same contract, two artifacts, two verdicts. On your own project: `oss-verdict init`, \
-         `oss-verdict freeze` before the work, and `oss-verdict run` after it.",
-    )?;
+        say(&format!("## oss-verdict: {result}\n\n| Check | State | Output |\n|---|---|---|\n| greeting | {state} | \"{actual}\" |\n"))?;
+    }
+    say("The second output has no comma.\nTo start in your project, run oss-verdict init.")?;
     match (good.decision, bad.decision) {
         (Decision::Accept, Decision::Reject) => Ok(()),
         (g, b) => Err(Error::Local(format!(

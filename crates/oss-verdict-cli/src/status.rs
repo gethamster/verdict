@@ -324,7 +324,7 @@ impl Status {
     pub fn no_contract() -> Self {
         Self::empty(
             Verdict::NoContract,
-            "This project has no contract yet.".into(),
+            "Run oss-verdict init to create a contract.".into(),
         )
     }
 
@@ -347,14 +347,26 @@ impl Status {
         tracked: Option<&TrackedList>,
     ) -> Result<Self> {
         let Some(frozen) = flow::get_contract(api, p).await? else {
-            return Ok(Self::empty(
-                Verdict::NoContract,
-                format!("{} has not been frozen.", p.label()),
-            ));
+            let next = if crate::init::has_placeholder(&p.contract) {
+                format!(
+                    "Set the test command in {}. Then run oss-verdict freeze.",
+                    p.file
+                )
+            } else {
+                "Review the contract. Then run oss-verdict freeze.".into()
+            };
+            let mut status = Self::empty(Verdict::NoContract, next);
+            status.contract = Some(Contract {
+                written_by: None,
+                declared_author: None,
+                locked: false,
+                label: Some(p.label()),
+            });
+            return Ok(status);
         };
         let mut s = Self::empty(
             Verdict::NotRun,
-            format!("No verdict for these files in {env} yet."),
+            format!("No verdict for these files in {env}. Run oss-verdict run."),
         );
         let author = &frozen.0.contract.author_model;
         s.contract = Some(Contract {

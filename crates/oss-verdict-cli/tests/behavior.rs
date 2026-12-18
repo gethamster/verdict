@@ -269,18 +269,16 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
     let run = |cmd: &'static str| [cmd, "--server", server.as_str()];
     fs::write(dir.join(FILE), checks_text(&[("ready", "true")])).unwrap();
     let report = invoke(&dir, &run("rate"), 0).await;
-    assert!(report.contains("No accepted work yet") && !report.contains("0.0%"));
+    assert!(report.contains("No accepted files") && !report.contains("0.0%"));
     invoke(&dir, &run("freeze"), 0).await;
     fs::write(dir.join("version"), "a").unwrap();
     invoke(&dir, &run("run"), 0).await;
     let r = invoke(&dir, &run("rate"), 0).await;
     assert!(
-        r.contains("Since acceptance")
-            && r.contains("0 of 1")
-            && r.contains("Durability is unknown"),
+        r.contains("Time since acceptance") && r.contains("None reported") && r.contains("Unknown"),
         "{r}"
     );
-    assert!(!r.contains("Too recent") && !r.contains("Correction history"));
+    assert!(!r.contains("Trace linking") && r.lines().count() == 3);
     invoke(&dir, &["outcome", "1", "clean", "--server", &server], 0).await;
     let r = invoke(&dir, &run("rate"), 0).await;
     assert!(
@@ -293,19 +291,20 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
     assert!(
         r.contains("1 of 2")
             && r.contains("First correction report")
-            && r.contains("Correction history")
+            && r.contains("50%")
+            && r.contains("#1")
             && !r.contains("Last clean check"),
         "{r}"
     );
     let latest = invoke(&dir, &["rate", "--last", "1", "--server", &server], 0).await;
-    assert!(latest.contains("latest file set") && latest.contains("0 of 1"));
+    assert!(latest.contains("None reported") && latest.contains("All correction reports"));
     let a = invoke(
         &dir,
         &["rate", "--window-days", "7", "--server", &server],
         0,
     )
     .await;
-    assert!(a.contains("Too recent") && a.contains("No accepted work is old enough"));
+    assert!(a.contains("Below the minimum age") && a.contains("--window-days 0"));
     let r = invoke(&dir, &["rate", "--json", "--server", &server], 0).await;
     let mut json: Value = serde_json::from_str(&r).unwrap();
     assert_eq!(json["so_far"]["rate"], 0.5);
@@ -314,5 +313,37 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
     assert!(json["rate"].is_null());
     json.as_object_mut().unwrap().remove("so_far");
     let old = serde_json::from_value(json).unwrap();
-    assert!(oss_verdict_cli::render::boomerang_rate(&old).contains("Too recent"));
+    assert!(oss_verdict_cli::render::boomerang_rate(&old).contains("Below the minimum age"));
+}
+
+#[tokio::test]
+async fn json_shortcut_writes_one_object_and_keeps_drafts_distinct() {
+    let dir = temp("json-shortcut");
+    let server = serve(mem_app()).await;
+    let report = |cmd| [cmd, "--server", server.as_str(), "--json"];
+    fs::write(dir.join(FILE), checks_text(&[("ready", "true")])).unwrap();
+    let draft = invoke(&dir, &["status", "--server", &server], 2).await;
+    assert!(draft.contains("Contract not frozen") && draft.contains("oss-verdict freeze"));
+    let draft: Value = serde_json::from_str(&invoke(&dir, &report("status"), 2).await).unwrap();
+    assert_eq!(draft["verdict"], "no_contract");
+    assert_eq!(draft["contract"]["locked"], false);
+    invoke(&dir, &["freeze", "--server", &server], 0).await;
+    for cmd in ["run", "show", "status", "rate"] {
+        let got: Value = serde_json::from_str(&invoke(&dir, &report(cmd), 0).await).unwrap();
+        assert!(got.is_object());
+        if cmd != "rate" {
+            let old: Value = serde_json::from_str(
+                &invoke(&dir, &[cmd, "--server", &server, "--format", "json"], 0).await,
+            )
+            .unwrap();
+            assert_eq!(got, old, "{cmd}");
+        }
+    }
+    for args in [
+        &["show", "--checks", "--json"][..],
+        &["run", "--all", "--json"],
+        &["status", "--format", "full", "--json"],
+    ] {
+        assert!(invoke(&dir, args, 3).await.is_empty());
+    }
 }

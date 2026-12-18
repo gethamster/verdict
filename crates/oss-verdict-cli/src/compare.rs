@@ -354,10 +354,16 @@ impl Comparison {
             };
             let _ = writeln!(s, "Unresolved  {}  {why}", preview(&item.input));
         }
-        if !self.complete() || !self.groups.is_empty() {
+        if !self.complete() {
             s.push_str(
-                "Use --json for all results. A difference does not determine the correct result.\n",
+                "Use the same inputs. Get two consistent results for each input in each version.\n",
             );
+        }
+        if self.changed > 0 {
+            s.push_str("Check the changes against the requirements.\n");
+        }
+        if self.changed > self.groups.len().min(5) || self.unresolved.len() > 3 {
+            s.push_str("Use --json to see all results.\n");
         }
         s
     }

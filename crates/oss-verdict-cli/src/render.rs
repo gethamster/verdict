@@ -290,7 +290,7 @@ pub fn attempts_by(r: &oss_verdict_server::outcomes::AttemptsBy) -> String {
     let by = r.by.as_str();
     let mut s = format!(
         "## Attempts by {by}, last {} days\n\n\
-         | {by} | Attempts | Accepted | Rejected | Boomerangs | Cost (USD) | Duration (s) |\n\
+         | {by} | Attempts | Accepted | Rejected | Corrected | Cost (USD) | Duration (s) |\n\
          |---|---|---|---|---|---|---|\n",
         r.since_days
     );
@@ -333,138 +333,141 @@ fn ages(range: oss_verdict_server::outcomes::AgeRange) -> String {
     }
 }
 
-fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> String {
-    let mut out = if s.accepted == 1 && last == 1 {
-        String::from("## Since acceptance (latest file set)\n\n")
-    } else if s.accepted == last {
-        format!("## Since acceptance (latest {last} file sets)\n\n")
+fn percent(n: i64, total: i64) -> String {
+    let p = n as f64 * 100.0 / total as f64;
+    if p.fract() == 0.0 {
+        format!("{p:.0}%")
     } else {
-        String::from("## Since acceptance\n\n")
-    };
-    let (Some(rate), Some(coverage), Some(age)) = (s.rate, s.coverage, s.age_seconds) else {
-        out.push_str("No accepted work yet.\n");
-        return out;
-    };
-    let _ = writeln!(
-        out,
-        "Boomerang Rate  {:.1}%  ({} of {} with a reported correction)",
-        rate * 100.,
-        s.corrected,
-        s.accepted
-    );
-    let _ = writeln!(out, "Time since acceptance  {}", ages(age));
-    let _ = writeln!(
-        out,
-        "\nWithout a reported correction  {} of {}",
-        s.accepted - s.corrected,
-        s.accepted
-    );
-    let _ = writeln!(
-        out,
-        "Checked clean  {}    Unknown  {}    Follow-up coverage  {:.1}%",
-        s.checked_clean,
-        s.unknown,
-        coverage * 100.
-    );
-    if let Some(span) = s.clean_after_seconds {
-        let _ = writeln!(out, "Last clean check  {} after acceptance", ages(span));
+        format!("{p:.1}%")
     }
-    if let Some(span) = s.corrected_after_seconds {
+}
+
+fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> String {
+    let Some(age) = s.age_seconds else {
+        return "No accepted files.\n".into();
+    };
+    let mut out = String::new();
+    if s.accepted == 1 {
+        let _ = writeln!(out, "Time since acceptance   {}", ages(age));
+        if let Some(span) = s.corrected_after_seconds {
+            let _ = writeln!(
+                out,
+                "First correction report {} after acceptance",
+                ages(span)
+            );
+        } else {
+            out.push_str("Correction              None reported\n");
+            if let Some(span) = s.clean_after_seconds {
+                let _ = writeln!(
+                    out,
+                    "Last clean check        {} after acceptance",
+                    ages(span)
+                );
+            } else {
+                out.push_str("Follow-up               Unknown\n");
+            }
+        }
+    } else {
+        let count = s.accepted - s.corrected;
+        let sample = if s.accepted == last { "latest " } else { "" };
         let _ = writeln!(
             out,
-            "First correction report  {} after acceptance",
-            ages(span)
+            "No correction reported  {}  ({count} of {sample}{})",
+            percent(count, s.accepted),
+            s.accepted
         );
-    }
-    if coverage == 0.0 {
-        out.push_str("No follow-up evidence. Durability is unknown.\n");
-    }
-    if !s.boomerang_verdict_ids.is_empty() {
-        let ids = s
-            .boomerang_verdict_ids
-            .iter()
-            .map(|id| format!("#{id}"))
-            .collect::<Vec<_>>();
-        let _ = writeln!(out, "Verdicts with a correction  {}", ids.join(", "));
+        let _ = writeln!(
+            out,
+            "Checked clean           {}    Unknown  {}    Corrections  {}",
+            s.checked_clean, s.unknown, s.corrected
+        );
+        let _ = writeln!(out, "Time since acceptance   {}", ages(age));
+        if let Some(span) = s.clean_after_seconds {
+            let _ = writeln!(
+                out,
+                "Last clean check        {} after acceptance",
+                ages(span)
+            );
+        }
+        if let Some(span) = s.corrected_after_seconds {
+            let _ = writeln!(
+                out,
+                "First correction report {} after acceptance",
+                ages(span)
+            );
+        }
     }
     out
 }
 
 fn windowed_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
-    let rate = r
-        .rate
-        .map_or_else(|| "none yet".to_owned(), |f| format!("{:.1}%", f * 100.0));
-    let days = if r.window_days == 1 { "day" } else { "days" };
-    let mut out = format!(
-        "## Boomerang Rate: {rate}\n\n| | |\n|---|---|\n\
-         | Came back | {} of {} eligible file sets |\n\
-         | Too recent | {} ({} already came back) |\n\
-         | Counting | up to {} file sets, at least {} {days} old |\n",
-        r.boomerangs, r.observed, r.pending, r.came_back, r.last, r.window_days,
-    );
-    if !r.boomerang_verdict_ids.is_empty() {
-        let ids: Vec<String> = r
-            .boomerang_verdict_ids
-            .iter()
-            .map(|v| format!("#{v}"))
-            .collect();
-        out += &format!("| Verdicts carrying a boomerang | {} |\n", ids.join(", "));
+    let mut out = String::new();
+    if r.window_days > 0 {
+        let unit = if r.window_days == 1 { "day" } else { "days" };
+        let _ = writeln!(out, "Minimum age             {} {unit}", r.window_days);
     }
-    if let Some(f) = &r.follow_up {
-        let period = if r.window_days == 0 {
-            "to date".to_string()
-        } else {
-            format!("at {} {days}", r.window_days)
-        };
-        let _ = writeln!(out, "\nFollow-up {period}");
-        if let (Some(coverage), Some(lo), Some(hi)) = (f.coverage, f.lower, f.upper) {
+    if r.observed > 0 {
+        let count = r.observed - r.boomerangs;
+        let _ = writeln!(
+            out,
+            "No correction reported  {}  ({count} of {})",
+            percent(count, r.observed),
+            r.observed
+        );
+        if let Some(f) = &r.follow_up {
+            let period = if r.window_days > 0 {
+                format!("At day {}", r.window_days)
+            } else {
+                "To date".to_string()
+            };
             let _ = writeln!(
                 out,
-                "Held: {}. Corrected: {}. Unknown: {}.",
-                f.held, f.corrected, f.unknown
+                "{period:<24}Held  {}    Unknown  {}    Corrections  {}",
+                f.held, f.unknown, f.corrected
             );
-            let _ = writeln!(out, "Follow-up coverage: {:.1}%.", coverage * 100.);
-            if coverage == 0.0 {
-                let _ = writeln!(out, "No follow-up evidence. Durability is unknown.");
-            } else if f.unknown > 0 {
-                let _ = writeln!(
-                    out,
-                    "Possible share that held: {:.1}% to {:.1}%.",
-                    lo * 100.,
-                    hi * 100.
-                );
-            }
-        } else {
-            out.push_str("No accepted work is old enough for this report.\n");
+        }
+    } else if r.pending == 0 {
+        out.push_str("No accepted files.\n");
+    }
+    if r.pending > 0 {
+        let _ = writeln!(
+            out,
+            "Below the minimum age   {}    Corrections  {}",
+            r.pending, r.came_back
+        );
+        if r.observed == 0 && r.window_days > 0 {
+            out.push_str("Use --window-days 0 to include all ages.\n");
         }
     }
     out
 }
 
-/// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.
+/// Human output names the absence of a report explicitly. Clean checks
+/// are evidence at a specific age. The JSON response retains all sources.
 pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
-    // Older services have no per-acceptance timing data. The zero-day
-    // request still gives the right counts on those versions.
-    let mut out = match (&r.so_far, r.window_days) {
-        (Some(s), 0) => since_acceptance(s, r.last),
-        _ => windowed_rate(r),
+    let (mut out, ids) = match (&r.so_far, r.window_days) {
+        (Some(s), 0) => (since_acceptance(s, r.last), &s.boomerang_verdict_ids),
+        _ => (windowed_rate(r), &r.boomerang_verdict_ids),
     };
-    if let Some(h) = r
-        .history
-        .as_ref()
-        .filter(|h| h.reports > 0 || r.window_days > 0)
-    {
+    if !ids.is_empty() {
+        let shown = ids
+            .iter()
+            .take(4)
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>();
+        let more = if ids.len() > shown.len() {
+            " … (all IDs in --json)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "Correction reports for  {}{more}", shown.join(", "));
+    }
+    if let Some(h) = r.history.as_ref().filter(|h| h.reports > ids.len() as i64) {
         let _ = writeln!(
             out,
-            "\nCorrection history (all time, including replaced verdicts)\nReports: {} ({} manual, {} from traces). Distinct accepted verdicts with reports: {}.",
-            h.reports, h.manual, h.trace, h.corrected_acceptances
+            "All correction reports  {}    Verdicts  {}",
+            h.reports, h.corrected_acceptances
         );
-        if h.reports > 0 {
-            out.push_str("A report alone does not demonstrate a fix.\n");
-        }
-    }
-    if !r.traces_linked {
-        out += "\nTrace linking is off here. Reports from other services still count.\n";
     }
     out
 }

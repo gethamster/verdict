@@ -16,10 +16,10 @@ const TOP: &str = "\
 {about}
 
 Start here:
-  oss-verdict demo      See it work on a sample project
-  oss-verdict init      Write a contract that runs this project's tests
-  oss-verdict freeze    Freeze it, before the work
-  oss-verdict run       After the work: run its checks and get a verdict
+  oss-verdict demo      See a check pass and fail
+  oss-verdict init      Create a contract for this project
+  oss-verdict freeze    Freeze the contract before you change the files
+  oss-verdict run       Run the checks after you change the files
 
 {usage-heading} {usage}
 
@@ -36,8 +36,7 @@ const TRACE_EXIT_CODES: &str = "\
 Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
 that keeps no traces), 4 unavailable (retry).";
 
-/// Freeze what "done" means before the work, run the checks that prove it
-/// after, and get a verdict for the exact files.
+/// Check the files against a contract. See which requirements pass.
 #[derive(Parser)]
 #[command(
     name = "oss-verdict",
@@ -53,7 +52,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// See the whole loop on a sample project; needs only a POSIX shell
+    /// See a check pass and fail in a sample project
     Demo,
     /// Write a starter contract that runs this project's tests
     ///
@@ -72,7 +71,7 @@ enum Command {
         #[command(flatten)]
         at: At,
     },
-    /// Freeze the contract, before the work
+    /// Freeze the contract before you change the files
     ///
     /// A frozen contract never changes. To change it, bump `version` in the
     /// file and freeze again. The files a check lists (`files`) are frozen
@@ -178,6 +177,9 @@ enum Command {
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         #[command(flatten)]
         hashes: Hashes,
         #[command(flatten)]
@@ -264,6 +266,9 @@ enum Command {
         /// How to print the verdict
         #[arg(long, value_enum, default_value_t = Format::Markdown)]
         format: Format,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         #[command(flatten)]
         hashes: Hashes,
         #[command(flatten)]
@@ -333,6 +338,9 @@ enum Command {
         /// How to print the status
         #[arg(long, value_enum, default_value_t = StatusFormat::Text)]
         format: StatusFormat,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         /// The contract file, if not .oss-verdict/contract.toml in DIR
         #[arg(long, value_name = "FILE")]
         contract: Option<PathBuf>,
@@ -347,7 +355,7 @@ enum Command {
         #[command(flatten)]
         tracked: Tracked,
     },
-    /// Say whether a new version of a contract only adds to the old one
+    /// Check if the new contract keeps each requirement
     ///
     /// OLD and NEW are two versions of one contract, each a TOML contract
     /// file or a Markdown document that holds one. NEW extends OLD when it
@@ -367,6 +375,9 @@ enum Command {
         /// How to print the result
         #[arg(long, value_enum, default_value_t = ExtendsFormat::Text)]
         format: ExtendsFormat,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
     },
     /// Print a shell completion script
     ///
@@ -390,6 +401,9 @@ enum Command {
         /// How to print the summary
         #[arg(long, value_enum, default_value_t = TraceFormat::Markdown)]
         format: TraceFormat,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
         #[command(flatten)]
         place: Where,
     },
@@ -418,7 +432,7 @@ enum Command {
         #[command(flatten)]
         records: Records,
     },
-    /// Show the share of accepted work with a reported correction so far
+    /// Show how much accepted work has no reported correction
     ///
     /// Count each file set once per contract across environments. Show time
     /// since acceptance separately from clean checks. Use --window-days
@@ -470,7 +484,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the agent skill: how an agent uses oss-verdict
+    /// Print the instructions for a coding agent
     ///
     /// The copy that matches this binary. Put it where your agent reads skills,
     /// for example `mkdir -p .claude/skills/oss-verdict && oss-verdict skill >
@@ -816,6 +830,9 @@ async fn run(command: Command) -> Result<i32> {
             let projects = at.projects()?;
             for p in projects {
                 println!("{}: valid", p.label());
+                if init::has_placeholder(&p.contract) {
+                    eprintln!("The example check always fails. Set the test command in {} before you freeze the contract.", p.file);
+                }
                 for rule in &p.contract.obligations {
                     if rule.applicability == "release" {
                         println!("  Release requirement {:?}  {:?}", rule.id, rule.scope);
@@ -852,6 +869,7 @@ async fn run(command: Command) -> Result<i32> {
             jobs,
             fail_fast,
             format,
+            json,
             hashes,
             tracked,
             env,
@@ -864,6 +882,12 @@ async fn run(command: Command) -> Result<i32> {
             fixes,
             no_reuse,
         } => {
+            if json && at.several() {
+                return Err(Error::Usage(
+                    "--json requires one contract. Specify one file with --contract.".into(),
+                ));
+            }
+            let format = if json { Format::Json } else { format };
             Place::no_password_in_flag(at.store.as_deref())?;
             let tracked = flow::tracked_list(tracked.tracked_list)?;
             let redo = flow::redo_reason(redo)?;
@@ -941,6 +965,7 @@ async fn run(command: Command) -> Result<i32> {
         Command::Show {
             at,
             format,
+            json,
             hashes,
             tracked,
             env,
@@ -949,6 +974,17 @@ async fn run(command: Command) -> Result<i32> {
             checks,
             quiet,
         } => {
+            if json && at.several() {
+                return Err(Error::Usage(
+                    "--json requires one contract. Specify one file with --contract.".into(),
+                ));
+            }
+            if json && (checks || quiet) {
+                return Err(Error::Usage(
+                    "Remove --quiet and --checks to use --json.".into(),
+                ));
+            }
+            let format = if json { Format::Json } else { format };
             let tracked = flow::tracked_list(tracked.tracked_list)?;
             if tracked.is_some() && commit.is_some() {
                 return Err(Error::Usage(
@@ -1091,7 +1127,9 @@ async fn run(command: Command) -> Result<i32> {
             tracked,
             input,
             format,
+            json,
         } => {
+            let format = if json { StatusFormat::Json } else { format };
             let status = if let Some(input) = input {
                 Status::read(&input).await?
             } else {
@@ -1113,7 +1151,13 @@ async fn run(command: Command) -> Result<i32> {
             emit(status.render(format).as_bytes(), "the status")?;
             Ok(status.exit_code())
         }
-        Command::Extends { old, new, format } => {
+        Command::Extends {
+            old,
+            new,
+            format,
+            json,
+        } => {
+            let format = if json { ExtendsFormat::Json } else { format };
             let found = extends::compare(&ContractFile::read(&old)?, &ContractFile::read(&new)?)
                 .map_err(|e| {
                     Error::Usage(format!("{} and {}: {e}", old.display(), new.display()))
@@ -1142,8 +1186,10 @@ async fn run(command: Command) -> Result<i32> {
         Command::Traces {
             thread,
             format,
+            json,
             place,
         } => {
+            let format = if json { TraceFormat::Json } else { format };
             let api = Place::choose(place.store, place.server)?.connect().await?;
             let path = format!(
                 "/v1/traces/threads/{}",

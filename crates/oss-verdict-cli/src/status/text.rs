@@ -36,7 +36,13 @@ impl State {
 
 impl Status {
     pub(super) fn text(&self, full: bool) -> String {
-        let label = self.verdict.label();
+        let label = if self.verdict == Verdict::NoContract
+            && self.contract.as_ref().is_some_and(|c| !c.locked)
+        {
+            "Contract not frozen"
+        } else {
+            self.verdict.label()
+        };
         let title = self
             .title
             .as_deref()
@@ -104,11 +110,11 @@ impl Status {
             }
             lines.push(line);
         }
-        if full && (self.mode.is_some() || !self.actions.is_empty()) {
+        if full && !self.actions.is_empty() {
             lines.extend([
                 String::new(),
-                "ACTIONS".into(),
-                "  verdict sources <obligation>  (proposed)".into(),
+                "PROPOSED ACTIONS".into(),
+                "These commands are unavailable in this CLI.".into(),
             ]);
             for action in &self.actions {
                 let cmd = match action.as_str() {
