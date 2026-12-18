@@ -1,6 +1,6 @@
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use oss_verdict_cli::artifact::{self, Source};
-use oss_verdict_cli::contract::{self, ContractFile, Project, FILE};
+use oss_verdict_cli::contract::{self, ContractFile, Project};
 use oss_verdict_cli::flow::{self, Ended, Options, Report};
 use oss_verdict_cli::place::Place;
 use oss_verdict_cli::render::{self, Format};
@@ -50,7 +50,7 @@ enum Command {
     Demo,
     /// Make a contract for the tests in this project
     ///
-    /// Verdict writes .oss-verdict/contract.toml. It selects a test command for
+    /// Verdict writes .verdict/contract.toml. It selects a test command for
     /// Rust, Go, Python or Node.js. Rust and Go projects must have at least one
     /// test. For other projects, set the command before you freeze the contract.
     /// Verdict keeps an existing file unchanged.
@@ -287,7 +287,7 @@ enum Command {
         /// Write one JSON object to standard output
         #[arg(long, conflicts_with = "format")]
         json: bool,
-        /// The contract file, if not .oss-verdict/contract.toml in DIR
+        /// The contract file, if not .verdict/contract.toml in DIR
         #[arg(long, value_name = "FILE")]
         contract: Option<PathBuf>,
         /// Environment ID. Verdict uses $OSS_VERDICT_ENV or the operating system and
@@ -618,7 +618,7 @@ struct At {
         help_heading = "Advanced"
     )]
     tenant: String,
-    /// The default file is .oss-verdict/contract.toml in DIR. A Markdown file must
+    /// The default file is .verdict/contract.toml in DIR. A Markdown file must
     /// contain one oss-verdict-contract TOML block. You can specify --contract more
     /// than once. Verdict reads the files in the specified sequence.
     #[arg(
@@ -944,8 +944,12 @@ async fn run(command: Command) -> Result<i32> {
                         let origin = format!(" in {rev}");
                         Project::all_from_texts(&at.dir, &held, &origin, &at.tenant)?
                     } else {
-                        let standing = [PathBuf::from(FILE)];
+                        let standing;
                         let paths = if at.contract.is_empty() {
+                            let paths = artifact::contract_paths_in_tree(&at.dir, &tree)?;
+                            standing = [PathBuf::from(contract::standing_in(
+                                paths.iter().map(String::as_str),
+                            )?)];
                             &standing[..]
                         } else {
                             &at.contract[..]
@@ -1315,7 +1319,7 @@ async fn local_status(
     if at.contract.is_empty()
         && at.dir.is_dir()
         && matches!(
-            std::fs::symlink_metadata(at.dir.join(FILE)),
+            std::fs::symlink_metadata(at.dir.join(contract::standing(&at.dir)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         )
     {

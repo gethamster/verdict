@@ -19,7 +19,7 @@ The coordinator drafts the contract and asks for approval. The coding agent impl
 
 Use `validate --all`, `freeze --all`, `run --all --brief` and `show --all` to include every change contract. The default selects only the project contract. For raw JSON, use `status --contract FILE --json` or `show --contract FILE --json` for each contract. Verify that the test command runs real tests. A blank Node.js test script needs a replacement command.
 
-1. `oss-verdict init` writes `.oss-verdict/contract.toml` with a check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For Rust and Go, whose test runners pass when there are no tests, a second check requires at least one test. For any other project it writes a check that fails until you set it.
+1. `oss-verdict init` writes `.verdict/contract.toml` with a check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For Rust and Go, whose test runners pass when there are no tests, a second check requires at least one test. For any other project it writes a check that fails until you set it.
 2. Write the obligations (below). Show them to the person you work for; they approve them.
 3. `oss-verdict freeze`, before changing any code (`freeze --all` and `run --all` when the project has [change contracts](#a-contract-for-one-change)).
 4. Do the work.
@@ -145,16 +145,16 @@ A frozen contract never changes. To change any obligation or check, bump `versio
 
 ## A contract for one change
 
-Where the project keeps a contract per change (it has a `.oss-verdict/changes/` folder, or the person you work for asks for one), write your task's contract there instead of editing the standing one:
+Where the project keeps a contract per change (it has a `.verdict/changes/` folder, or the person you work for asks for one), write your task's contract there instead of editing the standing one:
 
-1. Make `.oss-verdict/changes/<name>/contract.toml`, with `<name>` a short name for the task. It is an ordinary contract: the same `project`, a `thread` of its own (use `<name>`), `version = 1`, and the task's checks and obligations.
+1. Make `.verdict/changes/<name>/contract.toml`, with `<name>` a short name for the task. It is an ordinary contract: the same `project`, a `thread` of its own (use `<name>`), `version = 1`, and the task's checks and obligations.
 2. Put the scripts its checks need beside it. Checks run in the project directory, so name a script by its path from there, and list it in `files`:
 
    ```toml
    [[check]]
    id = "redaction"
-   run = "./.oss-verdict/changes/redact-logs/check.sh"
-   files = [".oss-verdict/changes/redact-logs/check.sh"]
+   run = "./.verdict/changes/redact-logs/check.sh"
+   files = [".verdict/changes/redact-logs/check.sh"]
    ```
 
 3. Get it approved, then `oss-verdict freeze --all` before changing code. If your token may not freeze, ask a person to: until then `run --all` exits 3.

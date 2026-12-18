@@ -43,7 +43,7 @@ pub async fn run(out: &mut impl Write) -> Result<()> {
 
 async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let io = |e: std::io::Error| Error::Local(format!("demo: {e}"));
-    std::fs::create_dir_all(dir.join(".oss-verdict")).map_err(io)?;
+    std::fs::create_dir_all(dir.join(".verdict")).map_err(io)?;
     std::fs::write(
         dir.join("hello.sh"),
         format!("#!/bin/sh\necho \"{HELLO}\"\n"),

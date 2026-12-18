@@ -169,14 +169,14 @@ Wherever a commit is promoted (a required check, a merge queue, a server-side ho
 ```sh
 # BASE is the protected branch's current commit. The contract must be the one on
 # that branch: a change to it is reviewed and frozen on its own (see below).
-git -C REPO diff --quiet "$BASE" "$COMMIT" -- .oss-verdict/contract.toml || exit 3
+git -C REPO diff --quiet "$BASE" "$COMMIT" -- .verdict/contract.toml || exit 3
 oss-verdict show --commit "$COMMIT" --env ci-gate --issued-by ci-gate REPO
 # With $OSS_VERDICT_SERVER, $OSS_VERDICT_TENANT and a read-only $OSS_VERDICT_TOKEN. Promote only on exit 0.
 ```
 
 - `--issued-by ci-gate` makes a verdict that anyone but `ci-gate` issued count as none (exit 2).
 - A change to the contract fails this check by design. Freeze the new version, then merge that change through review without this gate; the next commit is judged under it.
-- For a project in a subdirectory, use its path (`sub/.oss-verdict/contract.toml`) and pass `--contract sub/.oss-verdict/contract.toml REPO`.
+- For a project in a subdirectory, use its path (`sub/.verdict/contract.toml`) and pass `--contract sub/.verdict/contract.toml REPO`.
 - `REPO` is a work tree or a bare repository, and is left as it is. `show --commit` checks the commit out into a private temporary folder (beside REPO's objects, else in the system's temporary folder) as `git clone` on this machine would, digests those files, and removes them. Its contract is read from the commit. This costs about what a checkout does, since the whole commit is written to disk: 2 to 4 seconds for 20,000 files, and as much disk space as their checkout (236 MB in one such repository).
 - **Check out the same way as CI.** The gate writes the commit's files with this machine's global and system git config and the commit's own `.gitattributes`, never with REPO's own config, as a fresh clone does. So run it on the same OS family as CI, with the same `core.autocrlf`, `core.eol` and `core.symlinks`. A gate with `core.autocrlf=true` and a CI without it writes other bytes, so it finds no verdict, or the verdict of another commit whose files had those bytes.
 - **Git LFS.** If CI checks out LFS pointers (as `actions/checkout` does without `lfs: true`), set `GIT_LFS_SKIP_SMUDGE=1` for the gate, so it writes the pointers too. If CI checks out the content, the gate needs git-lfs and REPO needs the objects (`git lfs fetch`).
@@ -221,4 +221,4 @@ dagger call test-postgres   # or one check on its own
 - A cold `dagger call check` leaves about 9.3 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
 - To cap the cache, put `{"gc": {"maxUsedSpace": "15GB"}}` in `engine.json` in Dagger's config folder (`~/.config/dagger/` on Linux, `~/Library/Application Support/dagger/` on macOS) before the CLI creates its engine container.
 - To empty it, run `dagger core engine local-cache prune`.
-- `.oss-verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. It says `parallel = true`, so they run at the same time. An optional obligation reports the cache budget.
+- `.verdict/contract.toml` has one obligation per check, each running its `dagger call`, so `oss-verdict run` judges this repository with exactly these checks. It says `parallel = true`, so they run at the same time. An optional obligation reports the cache budget.

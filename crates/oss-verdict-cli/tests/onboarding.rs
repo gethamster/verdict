@@ -41,7 +41,7 @@ async fn existing_paths() {
         "preserve this file"
     );
     #[cfg(unix)]
-    for name in [FILE, ".oss-verdict/.gitignore"] {
+    for name in [FILE, ".verdict/.gitignore"] {
         let d = temp("existing-link");
         let missing = d.join("missing");
         std::os::unix::fs::symlink(&missing, d.join(name)).unwrap();
@@ -77,7 +77,7 @@ check = "check"
 "#
         )
     };
-    let file = ".oss-verdict/changes/retry/contract.toml";
+    let file = ".verdict/changes/retry/contract.toml";
     fs::write(d.join(FILE), contract("main", "exit 0")).unwrap();
     let one = command(&d, &["validate"], 0).await;
     assert!(!one.stderr.contains("--all"));

@@ -107,9 +107,9 @@ fn claude_code_stop_hook_works() {
     // A project whose one obligation holds while answer.txt says yes.
     let project = tempfile::tempdir().unwrap();
     let p = project.path();
-    std::fs::create_dir_all(p.join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(p.join(".verdict")).unwrap();
     std::fs::write(
-        p.join(".oss-verdict/contract.toml"),
+        p.join(".verdict/contract.toml"),
         r#"project = "p"
 thread = "t"
 version = 1
@@ -128,11 +128,11 @@ check = "answer"
     .unwrap();
     std::fs::write(p.join("answer.txt"), "yes\n").unwrap();
     // The project passes, but a separate contract requires a receipt.
-    let change = p.join(".oss-verdict/changes/receipt");
+    let change = p.join(".verdict/changes/receipt");
     std::fs::create_dir_all(&change).unwrap();
     std::fs::write(
         change.join("contract.toml"),
-        read(&p.join(".oss-verdict/contract.toml"))
+        read(&p.join(".verdict/contract.toml"))
             .replace("thread = \"t\"", "thread = \"receipt\"")
             .replace("answer.txt", "receipt.txt")
             .replace("says-yes", "has-receipt"),
@@ -177,8 +177,8 @@ check = "answer"
     // An error is a notice, never a block: here, a contract edited without
     // a new version.
     std::fs::write(
-        p.join(".oss-verdict/contract.toml"),
-        read(&p.join(".oss-verdict/contract.toml")).replace("says yes.", "says yes!"),
+        p.join(".verdict/contract.toml"),
+        read(&p.join(".verdict/contract.toml")).replace("says yes.", "says yes!"),
     )
     .unwrap();
     let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);

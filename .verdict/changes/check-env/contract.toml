@@ -1,0 +1,89 @@
+# Checks run the change's code, so nothing that lets a writer reach the
+# verdict store may reach them, and how many checks ran at once must be on
+# the record. On `oss-verdict run`:
+#  1. Every variable whose name starts with OSS_VERDICT_ is taken out of
+#     every check's environment (the run itself still reads them).
+#  2. A password in the --store URL (user:password@, or a password query
+#     parameter) is refused before anything runs: exit 3, saying --store and
+#     password, without printing it. $OSS_VERDICT_STORE is not refused.
+#  3. The number of checks the run allowed at once (its jobs, but no more
+#     than the checks it runs) is recorded: in every piece of evidence's
+#     observation as `jobs`, and, when above 1, as a verdict limitation.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds. Scenarios build this
+# repository's CLI and server and drive them on scratch projects outside the
+# judged files (see ../../lib/lib.sh).
+#
+# Version 2 is version 1 moved into the repository: the scenarios find the
+# repository from their own path, jobs-recorded's contract says
+# `parallel = true` (without it checks now run one at a time), and
+# store-password no longer bounds how long a refusal takes.
+project = "oss-verdict"
+thread = "check-env"
+version = 3
+
+[[check]]
+id = "env-scrubbed"
+run = "./.verdict/changes/check-env/env-scrubbed.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/check-env/env-scrubbed.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/check-env"]
+
+[[check]]
+id = "store-password"
+run = "./.verdict/changes/check-env/store-password.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/check-env/store-password.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/check-env"]
+
+[[check]]
+id = "jobs-recorded"
+run = "./.verdict/changes/check-env/jobs-recorded.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/check-env/jobs-recorded.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/check-env"]
+
+[[check]]
+id = "documented"
+run = "./.verdict/changes/check-env/documented.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/check-env/documented.sh"]
+inputs = ["docs/cli.md", "docs/ci-and-gates.md", ".verdict/changes/check-env/documented.sh"]
+
+[[obligation]]
+id = "env-scrubbed"
+claim = "Checks see no OSS_VERDICT_* variable, while the run still uses them. (1) With a SQLite store named by $OSS_VERDICT_STORE, the run also given OSS_VERDICT_TENANT, _ENV, _TRACE_THREAD, _JOBS=2, _ISSUED_BY, _TOKEN, _CLICKHOUSE_URL (with a password) and a made-up OSS_VERDICT_MADE_UP, beside KEEP_ME, PGPASSWORD, DATABASE_URL, XOSS_VERDICT_STORE and OSS_VERDICTX: neither of two checks' environments (each dumped as JSON) has a name starting with OSS_VERDICT_, or a value holding the token, the made-up value, the ClickHouse password, the tenant, the environment id, the trace thread, the issuer or the store's file name; the five others are there with their values. The run accepts, and that store holds its one verdict, accept, under that tenant and environment id, with an attempt on that trace thread. (2) Against the judged oss-verdict-server with credentials, given OSS_VERDICT_SERVER, _TOKEN, _TENANT and _ENV: the check's environment has no OSS_VERDICT_ name and no value holding the token, the server's address or the environment id; the run accepts, and show with the same settings finds the accept."
+falsifier = "A check's environment has an OSS_VERDICT_ name or one of those values (main: OSS_VERDICT_STORE, _TENANT, _ENV, _ISSUED_BY, _MADE_UP and the others, all but _TOKEN), a kept variable is missing or changed, or the run no longer uses its settings: it does not accept, or the verdict is not in that store under that tenant, environment and thread, or not on the server."
+check = "env-scrubbed"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "store-password"
+claim = "run refuses a password on its command line. With nothing listening on 127.0.0.1:1 and one check that writes a marker: `run --store` with postgres://u:PW@127.0.0.1:1/db, postgresql://u:PW@…, postgres://u@…/db?password=PW and postgres://u@…/db?sslmode=disable&password=PW each exits 3, its stderr holds `--store` and `password` (any case), PW is in neither stdout nor stderr, and the check did not run. As on main: `run --store postgres://u@127.0.0.1:1/db` (no password) exits 4 with no `password` on stderr; $OSS_VERDICT_STORE=postgres://u:PW@127.0.0.1:1/db with no flag exits 4 without printing PW; `run --server http://u:PW@127.0.0.1:1` exits 3 without printing PW; and in none of them did the check run."
+falsifier = "A --store URL with a password is not refused (main: exit 4, after trying to connect), is refused without naming --store and password, prints PW or lets the check run; or a case kept as on main changes."
+check = "store-password"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "jobs-recorded"
+claim = "How many checks a run allowed at once is recorded. J is the run's jobs (--jobs, else $OSS_VERDICT_JOBS, else the default), but no more than the number of checks it runs. Every piece of evidence the run records has a key `jobs` in its observation, an integer equal to J. When J is above 1, the verdict's limitations hold exactly one entry that says `at a time` or `at once` (any case) and has J as a whole number, without `stopped early`, `fail-fast` or `fail fast`, and the report the run prints holds that entry; when J is 1, no limitation says `at a time`, `at once`, `concurren`, `parallel` or `--jobs`. On a SQLite store, under a contract that says `parallel = true`, three checks of `sleep 1` behind mandatory obligations, each run in its own environment id and accepting: --jobs 2 -> 2; --jobs 1 -> 1; $OSS_VERDICT_JOBS=2 -> 2; no setting -> 3 (the three checks, where the default is 3 or more); one check with --jobs 8 -> 1."
+falsifier = "An observation lacks `jobs` or has another number (main has no `jobs`), a limitation is missing, doubled, without J, or present when J is 1, the report lacks it, or a run does not accept."
+check = "jobs-recorded"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Exits 127 on a machine whose default jobs is below 3."
+
+[[obligation]]
+id = "documented"
+claim = "The changes are documented: in docs/cli.md, a paragraph names the OSS_VERDICT_ prefix (`OSS_VERDICT_*`, or `OSS_VERDICT_` in backticks) and checks; a paragraph holds `--store` and password; and a paragraph holds limitation with `at a time`, `at once` or `--jobs`. In docs/ci-and-gates.md, a paragraph says a direct Postgres store (`--store`) is never or not a gate (Postgres, --store, gate, and never or not in one paragraph)."
+falsifier = "One of those paragraphs is missing (main: docs/cli.md says only $OSS_VERDICT_TOKEN is taken out)."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

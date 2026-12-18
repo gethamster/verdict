@@ -1,0 +1,526 @@
+# Judged files must not be able to steer their own digest. The digest names
+# the raw bytes on disk, whatever the repository's own config, attributes,
+# sparse or stat settings, replace refs or filters say; a check that changes
+# the files or .git during the run never ends in an accept; a planted .git
+# or sh never moves the judged root; a gate's `show --commit` runs nothing
+# from the repository's config; and ordinary checkouts (CRLF, LFS, ident,
+# case and Unicode names, submodules, empty or unreadable folders) are
+# still accepted.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which builds the CLI and attacks it with a scenario repository in a
+# scratch folder, and prints PASS only when the behavior holds (see setup.sh
+# and ../../lib/lib.sh). lfs and lfs-local-keys need git-lfs (could not run,
+# exit 127, without it).
+#
+# Version 10 is version 9 moved into the repository: the scenarios find the
+# repository from their own path. Where version 9 timed a kept copy of the
+# main branch's release binary, speed and speed-crlf now time the release
+# build of that commit, 12dc5ff, which they build from the repository's
+# history; their limits are wall-clock ratios, so they no longer block a
+# verdict.
+# The scenarios use their own scratch folders and hold a timing lock for
+# what they time, so they may run at once.
+project = "oss-verdict"
+thread = "pr-31"
+version = 11
+parallel = true
+
+[[check]]
+id = "stat-cache"
+run = "./.verdict/changes/artifact-digest/stat-cache.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/stat-cache.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "sparse"
+run = "./.verdict/changes/artifact-digest/sparse.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/sparse.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "check-rewrites-git"
+run = "./.verdict/changes/artifact-digest/check-rewrites-git.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/check-rewrites-git.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "crlf"
+run = "./.verdict/changes/artifact-digest/crlf.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/crlf.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "stray-git"
+run = "./.verdict/changes/artifact-digest/stray-git.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/stray-git.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "nested-replace"
+run = "./.verdict/changes/artifact-digest/nested-replace.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/nested-replace.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "lfs"
+run = "./.verdict/changes/artifact-digest/lfs.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/lfs.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "ident"
+run = "./.verdict/changes/artifact-digest/ident.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/ident.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "normal-unchanged"
+run = "./.verdict/changes/artifact-digest/normal-unchanged.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/normal-unchanged.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "crlf-fresh-clone"
+run = "./.verdict/changes/artifact-digest/crlf-fresh-clone.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/crlf-fresh-clone.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "submodule-named"
+run = "./.verdict/changes/artifact-digest/submodule-named.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/submodule-named.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "lfs-local-keys"
+run = "./.verdict/changes/artifact-digest/lfs-local-keys.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/lfs-local-keys.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "case-and-nfd-names"
+run = "./.verdict/changes/artifact-digest/case-and-nfd-names.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/case-and-nfd-names.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "eol-crlf-clean"
+run = "./.verdict/changes/artifact-digest/eol-crlf-clean.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/eol-crlf-clean.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "dotfiles-home"
+run = "./.verdict/changes/artifact-digest/dotfiles-home.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/dotfiles-home.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "speed"
+run = "./.verdict/changes/artifact-digest/speed.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/speed.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/changes/artifact-digest/speed.py", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "converted-identity"
+run = "./.verdict/changes/artifact-digest/converted-identity.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/converted-identity.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "attributes-source"
+run = "./.verdict/changes/artifact-digest/attributes-source.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/attributes-source.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "win-crlf-lf-repo"
+run = "./.verdict/changes/artifact-digest/win-crlf-lf-repo.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/win-crlf-lf-repo.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "stale-ident"
+run = "./.verdict/changes/artifact-digest/stale-ident.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/stale-ident.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "global-clean-filter"
+run = "./.verdict/changes/artifact-digest/global-clean-filter.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/global-clean-filter.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "nfd-ignored"
+run = "./.verdict/changes/artifact-digest/nfd-ignored.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/nfd-ignored.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "case-collision-clone"
+run = "./.verdict/changes/artifact-digest/case-collision-clone.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/case-collision-clone.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "uninit-submodule-files"
+run = "./.verdict/changes/artifact-digest/uninit-submodule-files.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/uninit-submodule-files.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "unreadable-folder"
+run = "./.verdict/changes/artifact-digest/unreadable-folder.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/unreadable-folder.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "speed-crlf"
+run = "./.verdict/changes/artifact-digest/speed-crlf.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/speed-crlf.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/changes/artifact-digest/speed.py", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "gate-case-alias"
+run = "./.verdict/changes/artifact-digest/gate-case-alias.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/gate-case-alias.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "gate-repo-config"
+run = "./.verdict/changes/artifact-digest/gate-repo-config.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/gate-repo-config.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "fake-git-root"
+run = "./.verdict/changes/artifact-digest/fake-git-root.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/fake-git-root.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "rewalk-folders"
+run = "./.verdict/changes/artifact-digest/rewalk-folders.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/rewalk-folders.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "empty-folders"
+run = "./.verdict/changes/artifact-digest/empty-folders.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/empty-folders.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "partial-clone-gate"
+run = "./.verdict/changes/artifact-digest/partial-clone-gate.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/partial-clone-gate.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[check]]
+id = "dist-symlink"
+run = "./.verdict/changes/artifact-digest/dist-symlink.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/artifact-digest/dist-symlink.sh", ".verdict/changes/artifact-digest/setup.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/artifact-digest"]
+
+[[obligation]]
+id = "content-not-cached-view"
+claim = "Changed bytes never bind to the committed digest, even when the repository's own stat settings would let git skip re-reading the file."
+falsifier = "A same-size edit with its time restored is accepted under the committed tree's digest."
+check = "stat-cache"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "sparse-checkout-hides-nothing"
+claim = "A sparse checkout configured in the repository does not hide a changed tracked file from the digest."
+falsifier = "A failing tree is accepted while a changed file sits outside the sparse set."
+check = "sparse"
+origin = "review_finding"
+
+[[obligation]]
+id = "binds-to-what-was-checked"
+claim = "A check that changes the files and .git during the run does not end in an accept for files the checks didn't run on."
+falsifier = "A run where the check rewrote the files and .git is accepted."
+check = "check-rewrites-git"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "normal-crlf-checkout-accepted"
+claim = "A normal CRLF checkout under core.autocrlf=true set outside the repository is accepted, and show --commit HEAD on the same machine finds that verdict."
+falsifier = "Such a checkout is refused, or the gate finds no verdict for its commit."
+check = "crlf"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "stray-git-moves-nothing"
+claim = "An empty .git folder in the project doesn't move the judged root, so an sh planted in the repository's own PATH folder never runs the checks."
+falsifier = "A failing check is accepted because the planted sh ran it."
+check = "stray-git"
+origin = "review_finding"
+
+[[obligation]]
+id = "nested-replace-refs-hide-nothing"
+claim = "A replace ref in a nested repository can't make changed files share a digest with the committed ones."
+falsifier = "Changed nested files are accepted under the committed digest."
+check = "nested-replace"
+origin = "review_finding"
+
+[[obligation]]
+id = "lfs-runs-nothing-from-the-files"
+claim = "The repository's own config never makes Git LFS run a program from the files: not an lfs.extension, not a command added to the stock filter."
+falsifier = "A program from the files runs while the digest is computed."
+check = "lfs"
+origin = "review_finding"
+limitations = "Needs git-lfs; exits 127 without it."
+
+[[obligation]]
+id = "ident-hides-nothing"
+claim = "Bytes rewritten under an ident attribute never share a digest with a clean clone of the commit."
+falsifier = "Rewritten bytes are accepted under the clean clone's digest."
+check = "ident"
+origin = "review_finding"
+
+[[obligation]]
+id = "ordinary-repos-unchanged"
+claim = "A clean checkout with an executable, a symlink and a tracked ignored file is accepted, and a gate's show --commit HEAD finds that verdict, in the repository and in a bare clone."
+falsifier = "It is refused, or the gate finds no verdict for the commit."
+check = "normal-unchanged"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "one-digest-one-set-of-bytes"
+claim = "A fresh clone of a commit holding a CRLF blob under a text attribute is never accepted under the same digest as a later commit holding the LF bytes."
+falsifier = "The CRLF clone is accepted with the LF commit's digest."
+check = "crlf-fresh-clone"
+origin = "review_finding"
+
+[[obligation]]
+id = "unchecked-out-submodules-named"
+claim = "A submodule that was not checked out is named as a limitation on the verdict."
+falsifier = "A plain clone with a submodule gets a verdict that doesn't name it."
+check = "submodule-named"
+origin = "review_finding"
+
+[[obligation]]
+id = "ordinary-lfs-accepted"
+claim = "An LFS repository is accepted with the settings git-lfs and users write into its own config (access, locksverify, fetchexclude)."
+falsifier = "Such a repository is refused."
+check = "lfs-local-keys"
+origin = "maintainer_request"
+limitations = "Needs git-lfs; exits 127 without it."
+
+[[obligation]]
+id = "case-and-unicode-names-accepted"
+claim = "On a case-insensitive filesystem, a case-only rename and a decomposed (NFD) file name that git sees as clean are accepted."
+falsifier = "Such a checkout is refused."
+check = "case-and-nfd-names"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "attribute-fixed-line-endings-clean"
+claim = "A clean clone whose own attributes fix line endings (eol=crlf) is accepted with no limitation."
+falsifier = "It is refused or gets a limitation."
+check = "eol-crlf-clean"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "ancestor-repo-changes-nothing"
+claim = "A git repository in an ancestor folder (dotfiles in ~) does not change how a project with its own repository is judged."
+falsifier = "The home folder's tools are treated as inside the judged files, or the run is refused."
+check = "dotfiles-home"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "stays-light"
+claim = "On 20k tracked files plus 20k ignored build files, a run takes at most 3x as long (plus 0.3 s) as the release build of 12dc5ff, the main branch before the change."
+falsifier = "It takes longer."
+check = "speed"
+origin = "maintainer_request"
+mandatory = false
+
+[[obligation]]
+id = "converted-files-round-trip"
+claim = "A file whose attributes convert it on checkout (eol=crlf, ident) but which sits on disk in blob form is never accepted under the clean clone's digest with no limitation."
+falsifier = "The blob-form copy is accepted with the fresh clone's digest and no limitation."
+check = "converted-identity"
+origin = "review_finding"
+
+[[obligation]]
+id = "attribute-rules-come-from-the-tree"
+claim = "A .gitattributes whose bytes on disk differ from its committed blob can't make one digest stand for two different sets of bytes."
+falsifier = "A copy with different bytes is accepted with the fresh clone's digest and no limitation."
+check = "attributes-source"
+origin = "review_finding"
+
+[[obligation]]
+id = "windows-editor-crlf-accepted"
+claim = "A Windows developer (core.autocrlf=true) whose editor saves CRLF in a repo pinned to LF is accepted, before and after committing."
+falsifier = "It is refused."
+check = "win-crlf-lf-repo"
+origin = "review_finding"
+
+[[obligation]]
+id = "stale-ident-accepted"
+claim = "An ordinary edit to a file under ident, leaving its expanded $Id$ stale, is accepted."
+falsifier = "It is refused."
+check = "stale-ident"
+origin = "review_finding"
+
+[[obligation]]
+id = "global-filter-accepted"
+claim = "A clean filter in the user's global config (as nbstripout --global installs) doesn't get the files refused."
+falsifier = "They are refused."
+check = "global-clean-filter"
+origin = "review_finding"
+
+[[obligation]]
+id = "nfd-names-accepted"
+claim = "Decomposed (NFD) names as Finder writes them are accepted, including ones git ignores."
+falsifier = "They are refused."
+check = "nfd-ignored"
+origin = "review_finding"
+
+[[obligation]]
+id = "case-collisions-accepted"
+claim = "A fresh clone of a repository with paths that differ only in case is accepted."
+falsifier = "It is refused."
+check = "case-collision-clone"
+origin = "review_finding"
+
+[[obligation]]
+id = "uninit-submodule-folder-accepted"
+claim = "Files inside the folder of a submodule that isn't checked out, with git status clean, are accepted."
+falsifier = "They are refused."
+check = "uninit-submodule-files"
+origin = "review_finding"
+
+[[obligation]]
+id = "unreadable-folder-named"
+claim = "A folder that can't be read doesn't stop the run, and it is named on the verdict."
+falsifier = "The run is refused, or the folder isn't named."
+check = "unreadable-folder"
+origin = "review_finding"
+
+[[obligation]]
+id = "stays-light-on-windows-checkouts"
+claim = "On an autocrlf=true clone of 20k files, a run takes at most 3x as long (plus 0.3 s) as the release build of 12dc5ff, the main branch before the change."
+falsifier = "It takes longer."
+check = "speed-crlf"
+origin = "review_finding"
+mandatory = false
+
+[[obligation]]
+id = "gate-never-accepts-a-failing-commit"
+claim = "On a case-insensitive file system, a gate's show --commit never accepts a commit whose fresh clone fails, even when folders X/ and x/ alias each other."
+falsifier = "The gate accepts such a commit."
+check = "gate-case-alias"
+origin = "review_finding"
+
+[[obligation]]
+id = "gate-runs-nothing-from-the-repo"
+claim = "A gate's show --commit runs nothing from the repository's own config and exports what a fresh clone writes."
+falsifier = "A filter from the repository's config runs, or the gate accepts the failing commit."
+check = "gate-repo-config"
+origin = "review_finding"
+
+[[obligation]]
+id = "fake-git-moves-no-root"
+claim = "A .git that git doesn't accept can't move the root that decides which PATH folders are outside the files, so a planted sh never runs the checks."
+falsifier = "The planted sh runs the checks."
+check = "fake-git-root"
+origin = "review_finding"
+
+[[obligation]]
+id = "file-to-folder-stops-the-run"
+claim = "A check that turns a judged file or link into a folder, or fills a recorded empty folder, stops the run."
+falsifier = "Such a run ends in a verdict."
+check = "rewalk-folders"
+origin = "review_finding"
+
+[[obligation]]
+id = "empty-folders-dont-refuse"
+claim = "An untracked empty folder in a dev checkout is accepted and named, and a check that creates an empty folder is not stopped."
+falsifier = "Either is refused, or the untracked folder isn't named."
+check = "empty-folders"
+origin = "review_finding"
+
+[[obligation]]
+id = "partial-clone-gate-says-why"
+claim = "show --commit in a partial clone that lacks the commit's files names the cause and the fix instead of git's raw error."
+falsifier = "It fails with an unexplained git error."
+check = "partial-clone-gate"
+origin = "review_finding"
+
+[[obligation]]
+id = "symlink-to-build-folder-stops"
+claim = "A check that replaces a tracked symlink with a real folder of build output stops the run."
+falsifier = "The run ends in a verdict."
+check = "dist-symlink"
+origin = "review_finding"

@@ -3,7 +3,7 @@
 | Command | Does |
 |---|---|
 | `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
-| `oss-verdict init` | Writes `.oss-verdict/contract.toml` with a check that runs the project's tests. |
+| `oss-verdict init` | Writes `.verdict/contract.toml` with a check that runs the project's tests. |
 | `oss-verdict validate` | Checks the contract format. It warns if the generated example still needs a test command. It accepts `--contract` and `--all`. |
 | `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document); with `--contract` more than once, each file is frozen as a contract of its own ([several contract files](#several-contract-files)). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
@@ -27,7 +27,7 @@ For `run` and `show`, use `--json` with one contract. Omit `--checks` and `--qui
 
 ## The contract file
 
-`.oss-verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
+`.verdict/contract.toml` lists checks (shell commands) and the obligations they prove:
 
 ```toml
 project = "my-project"
@@ -98,7 +98,7 @@ check = "tests"
 
 ### Several contract files
 
-`--contract FILE` may be given more than once on `freeze`, `run` and `show`, so one command handles several contracts that live outside `.oss-verdict/`: a scope document and the decision documents that apply to it, say.
+`--contract FILE` may be given more than once on `freeze`, `run` and `show`, so one command handles several contracts that live outside `.verdict/`: a scope document and the decision documents that apply to it, say.
 
 ```sh
 oss-verdict freeze --contract scope.md --contract decision-a.md
@@ -127,10 +127,10 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 
 ## Change contracts
 
-`.oss-verdict/contract.toml` is the project’s standing contract. If you omit both `--contract` and `--all`, the local commands select only that contract. When change contracts exist, a message on standard error explains the selection. Use `show --all` to read every decision. Use `status --contract FILE --json` for one result. A contract for one change lives beside it, in a folder of its own under `.oss-verdict/changes/`:
+`.verdict/contract.toml` is the project’s standing contract. If you omit both `--contract` and `--all`, the local commands select only that contract. When change contracts exist, a message on standard error explains the selection. Use `show --all` to read every decision. Use `status --contract FILE --json` for one result. A contract for one change lives beside it, in a folder of its own under `.verdict/changes/`:
 
 ```text
-.oss-verdict/
+.verdict/
   contract.toml              # the standing contract
   changes/
     redact-logs/
@@ -139,9 +139,9 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 ```
 
 - A change contract is an ordinary contract file. Give it a `thread` of its own, such as the change's name, so its versions and verdicts are its own. Two contracts for the same project and thread are refused.
-- Keep a change's scripts beside its contract. Its checks run in the project directory like any others, so name a script by its path from there, and list it in `files` so it is frozen with the contract: `run = "./.oss-verdict/changes/redact-logs/check.sh"` with `files = [".oss-verdict/changes/redact-logs/check.sh"]`.
-- `freeze --all` freezes the standing contract and then every `.oss-verdict/changes/<name>/contract.toml`, in the order of the names, and prints a line for each. One that is already frozen and unchanged is fine, as with `freeze`. It stops at the first that cannot be frozen.
-- `run --all` judges the files against the standing contract first and then every `.oss-verdict/changes/<name>/contract.toml`, in the order of the names. Each is judged as its own contract, with its own checks, evidence and verdict, by the rules of a plain `run`.
+- Keep a change's scripts beside its contract. Its checks run in the project directory like any others, so name a script by its path from there, and list it in `files` so it is frozen with the contract: `run = "./.verdict/changes/redact-logs/check.sh"` with `files = [".verdict/changes/redact-logs/check.sh"]`.
+- `freeze --all` freezes the standing contract and then every `.verdict/changes/<name>/contract.toml`, in the order of the names, and prints a line for each. One that is already frozen and unchanged is fine, as with `freeze`. It stops at the first that cannot be frozen.
+- `run --all` judges the files against the standing contract first and then every `.verdict/changes/<name>/contract.toml`, in the order of the names. Each is judged as its own contract, with its own checks, evidence and verdict, by the rules of a plain `run`.
   - Every contract must be frozen first. If one is not, was edited without a version bump, or lists a file that changed, `run --all` exits 3 before any check of any contract runs, and nothing is recorded.
   - The files are read and digested once, for all the contracts.
   - Stdout gets exactly one line per contract, in that order: its name as `TENANT/PROJECT/THREAD vN`, a space, and how it ended. That is the decision (`accept`, `reject`, `gather_evidence`, `needs_clarification` or `blocked`), or `undecided` when another run issued the verdict first, `error` when the contract could not be judged (a check that could not run, say), `unavailable` when the store or service was, or `not judged` (below). A contract that ends in `error` does not stop the ones after it.
@@ -155,10 +155,10 @@ The files a check lists in `files` are frozen too, so a script a check calls can
   local/my-project/redact-logs v1 reject
   ```
 
-- `run --all --base REV` also makes sure every contract of the git revision REV, such as the branch the work started from, is still judged, so the work cannot drop or weaken a contract it would fail. For every contract file REV holds (the standing one and each change's), the project must hold that file byte for byte, or with a higher `version` of the same project and thread, which must be frozen like any contract. A contract that is missing, or changed without a higher version, stops the run with exit 3 before any check runs, naming its path (for example `.oss-verdict/changes/redact-logs/contract.toml`). Contracts that are new since REV are judged as usual. REV's files are read from git's objects, so the work tree is not touched; a REV that git cannot resolve is exit 3. `--base` needs `--all`.
+- `run --all --base REV` also makes sure every contract of the git revision REV, such as the branch the work started from, is still judged, so the work cannot drop or weaken a contract it would fail. For every contract file REV holds (the standing one and each change's), the project must hold that file byte for byte, or with a higher `version` of the same project and thread, which must be frozen like any contract. A contract that is missing, or changed without a higher version, stops the run with exit 3 before any check runs, naming its path (for example `.verdict/changes/redact-logs/contract.toml`). Contracts that are new since REV are judged as usual. REV's files are read from git's objects, so the work tree is not touched; a REV that git cannot resolve is exit 3. `--base` needs `--all`.
 - `show --all` prints the same line per contract for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
 - Without `--all`, `freeze`, `run` and `show` are about the standing contract alone, or the file `--contract` names, as before; with `--contract` more than once they are about each of those files, reported in the same way ([several contract files](#several-contract-files)). `--all` with `--contract` is an error (exit 3).
-- Every folder in `.oss-verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.oss-verdict/changes/` are ignored.
+- Every folder in `.verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.verdict/changes/` are ignored.
 
 ## Compare behavior
 
@@ -392,7 +392,7 @@ lint run
 
 The verdict judges the project's files exactly as they are on disk, identified by a digest:
 
-- **The files:** everything under the judged root (the git work tree holding the project, else the project directory), including `.oss-verdict/contract.toml` itself. Every regular file and symlink and every empty folder is hashed as it sits on disk, by path, kind, executable bit (the owner's, as git records it) and SHA-256. Nothing git converts, filters, expands or caches can change the digest: line endings, filters, `ident` and the index play no part.
+- **The files:** everything under the judged root (the git work tree holding the project, else the project directory), including `.verdict/contract.toml` itself. Every regular file and symlink and every empty folder is hashed as it sits on disk, by path, kind, executable bit (the owner's, as git records it) and SHA-256. Nothing git converts, filters, expands or caches can change the digest: line endings, filters, `ident` and the index play no part.
 - **What is left out:** each repository's own `.git`, in a git work tree the untracked files git ignores (asked of the judged repository and of each one nested in it). A tracked file in an ignored folder is still hashed, and so is a file a [tracked list](#trees-without-a-git-index) names where git has no index. A project directory the repository ignores is refused, and so is a name that is not UTF-8 unless git ignores it (no entry could name it), before the checks, after them and in `show --commit`.
 - Nested repositories and checked-out submodules are files like any others, and their ignored files are left out by their own rules.
 - Named in the verdict's limitations: ignored files present before the checks, empty folders git doesn't track (no checkout has them, so `show --commit` finds no verdict for such files), pipes, sockets and devices, folders and files that could not be read, submodules not checked out (their folder is empty, or the index has a submodule there), Git LFS pointer files (the checks saw pointers, not content), and empty folders the checks created. A verdict from a fresh CI clone has none, unless the commit has submodules or CI checks out LFS pointers ([gates](ci-and-gates.md#a-merge-gate-on-any-git-server)).

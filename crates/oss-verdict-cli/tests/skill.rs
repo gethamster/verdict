@@ -35,9 +35,9 @@ name: oss-verdict
 fn top_level_limitations_is_refused() {
     // The skill puts limitations on an obligation because this is refused.
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".verdict")).unwrap();
     std::fs::write(
-        dir.path().join(".oss-verdict/contract.toml"),
+        dir.path().join(".verdict/contract.toml"),
         "project = \"p\"\nthread = \"t\"\nversion = 1\nlimitations = \"x\"\n\n[[check]]\nid = \"c\"\nrun = \"true\"\n\n[[obligation]]\nid = \"o\"\nclaim = \"c\"\nfalsifier = \"f\"\ncheck = \"c\"\n",
     )
     .unwrap();
@@ -80,7 +80,7 @@ fn skill_example_freezes_after_init() {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
-    let file = dir.path().join(".oss-verdict/contract.toml");
+    let file = dir.path().join(".verdict/contract.toml");
     let written = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("{written}\n{example}")).unwrap();
     let freeze = run(&["freeze", "--store", "memory"]);

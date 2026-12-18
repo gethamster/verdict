@@ -22,7 +22,7 @@ fn is_empty(d: &Path) -> bool {
 
 fn empty(tag: &str) -> Dir {
     let d = temp(tag);
-    std::fs::remove_dir(d.join(".oss-verdict")).unwrap();
+    std::fs::remove_dir(d.join(".verdict")).unwrap();
     d
 }
 
@@ -445,7 +445,7 @@ async fn the_judged_files_are_the_whole_work_tree() {
     for stray in [false, true] {
         let repo = temp("work-tree");
         let project = repo.join("proj");
-        std::fs::create_dir_all(project.join(".oss-verdict")).unwrap();
+        std::fs::create_dir_all(project.join(".verdict")).unwrap();
         let contract = contract_text(1, "It works.", "echo ok")
             .replace("run = \"echo ok\"", "run = \"echo ok\"\nexpect = \"ok\"");
         std::fs::write(project.join(FILE), contract).unwrap();
@@ -1067,7 +1067,7 @@ async fn a_project_inside_another_repository_leaves_it_as_it_was() {
     // that it ran): judging it changes nothing git keeps, and runs no hook.
     let outer = temp("outer-repo");
     let project = outer.join("proj");
-    std::fs::create_dir_all(project.join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(project.join(".verdict")).unwrap();
     std::fs::write(project.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     git_repo(&outer);
     let marks = temp("outer-marks");
@@ -3252,7 +3252,7 @@ async fn a_store_among_the_judged_files_is_refused() {
     // project is a folder inside it.
     let top = temp("inside");
     let sub = top.join("sub");
-    std::fs::create_dir_all(sub.join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(sub.join(".verdict")).unwrap();
     std::fs::write(sub.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     git_repo(&top);
     for store in [
@@ -3743,9 +3743,9 @@ async fn the_trace_thread_can_come_from_the_environment() {
 #[tokio::test]
 async fn show_commit_finds_a_projects_contract_in_a_subdirectory() {
     let repo = temp("subdir");
-    std::fs::remove_dir(repo.join(".oss-verdict")).unwrap();
+    std::fs::remove_dir(repo.join(".verdict")).unwrap();
     let sub = repo.join("sub");
-    std::fs::create_dir_all(sub.join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(sub.join(".verdict")).unwrap();
     std::fs::write(sub.join(FILE), contract_text(1, "It works.", "true")).unwrap();
     git_repo(&repo);
     let records = tempfile::tempdir().unwrap();
@@ -3776,14 +3776,14 @@ async fn show_commit_finds_a_projects_contract_in_a_subdirectory() {
         &["clone", "-q", "--bare", repo.to_str().unwrap(), "p.git"],
     );
     let mut args = show.to_vec();
-    args.extend(["--contract", "sub/.oss-verdict/contract.toml"]);
+    args.extend(["--contract", "sub/.verdict/contract.toml"]);
     let r = cli(&args, Some(&bare.path().join("p.git"))).await;
     assert_eq!((r.code, id(&r)), (0, id(&ran)), "{}", r.stderr);
 
     // A commit without the contract, a path outside the commit, and a
     // directory that is not a repository are errors that say so.
     let r = cli(&show, Some(&bare.path().join("p.git"))).await;
-    one_line_fix(&r, 3, &["has no .oss-verdict/contract.toml"], "no contract");
+    one_line_fix(&r, 3, &["has no .verdict/contract.toml"], "no contract");
     let mut args = show.to_vec();
     args.extend(["--contract", "/etc/passwd"]);
     one_line_fix(

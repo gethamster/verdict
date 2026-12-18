@@ -29,7 +29,7 @@ scripts/verify-contract.sh                             # contract/ matches MANIF
 DATABASE_URL=postgres://... cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector   # Postgres-backed tests
 ```
 
-The contracts for past changes live in `.oss-verdict/changes/`, one folder per change with its scenario scripts beside it; the helpers they share are in `.oss-verdict/lib/`. `oss-verdict freeze --all` and then `oss-verdict run --all` judge a change against the standing contract and all of them ([change contracts](docs/cli.md#change-contracts)). A merged contract, or a file its checks list, is changed only by giving the contract a higher `version`.
+The contracts for past changes live in `.verdict/changes/`, one folder per change with its scenario scripts beside it; the helpers they share are in `.verdict/lib/`. `oss-verdict freeze --all` and then `oss-verdict run --all` judge a change against the standing contract and all of them ([change contracts](docs/cli.md#change-contracts)). A merged contract, or a file its checks list, is changed only by giving the contract a higher `version`.
 
 Before opening a pull request, run `dagger call check`. It runs all of the above, the ClickHouse round trip and a Windows lint in containers, with nothing to install but Dagger and Docker ([how](docs/ci-and-gates.md#this-repositorys-own-checks)).
 

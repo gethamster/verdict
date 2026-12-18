@@ -6,7 +6,7 @@ The person decides what "done" means; the agent proves it. The obligations are f
 
 | Step | Who | What |
 |---|---|---|
-| 1 | You, once per project | `oss-verdict init` writes `.oss-verdict/contract.toml`. Install the skill and, for Claude Code, the Stop hook (below). |
+| 1 | You, once per project | `oss-verdict init` writes `.verdict/contract.toml`. Install the skill and, for Claude Code, the Stop hook (below). |
 | 2 | Coordinator | Writes obligations for the task: a claim, a falsifier and a check for each. |
 | 3 | You | Review them. Add what's missing, cut what isn't the task. |
 | 4 | You or the coordinator | `oss-verdict freeze --all`, before any code changes. |
@@ -31,9 +31,9 @@ With a shared [service](server.md#authentication), the boundary is the agent's t
 
 ## The next task
 
-Keep one standing contract per project. For a new task, add its obligations to `.oss-verdict/contract.toml`, and keep the earlier ones that still hold so they catch regressions. Bump `version`, get the obligations approved, and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
+Keep one standing contract per project. For a new task, add its obligations to `.verdict/contract.toml`, and keep the earlier ones that still hold so they catch regressions. Bump `version`, get the obligations approved, and freeze before changing code. `thread` names the line of versions; leave it as `init` wrote it.
 
-Or give the task a contract of its own: a [change contract](cli.md#change-contracts) in `.oss-verdict/changes/<name>/contract.toml`, with its scripts beside it. The standing contract then stays as it is, `oss-verdict freeze --all` freezes the new one with it, and `oss-verdict run --all` judges the work against every contract in the repository. A merged change contract is never edited or deleted, and a gate that runs with `--base` [refuses work that does either](ci-and-gates.md#a-gate-over-every-contract).
+Or give the task a contract of its own: a [change contract](cli.md#change-contracts) in `.verdict/changes/<name>/contract.toml`, with its scripts beside it. The standing contract then stays as it is, `oss-verdict freeze --all` freezes the new one with it, and `oss-verdict run --all` judges the work against every contract in the repository. A merged change contract is never edited or deleted, and a gate that runs with `--base` [refuses work that does either](ci-and-gates.md#a-gate-over-every-contract).
 
 ## The skill
 
@@ -71,7 +71,9 @@ if printf '%s' "$input" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*t
   exit 0             # already sent back once for this stop
 fi
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 1
-[ -f .oss-verdict/contract.toml ] || exit 0    # no contract in this project
+if [ ! -f .verdict/contract.toml ] && oss-verdict status --json | grep -q '"verdict": "no_contract"'; then
+  exit 0
+fi
 oss-verdict run --all --brief >&2
 case $? in
   0) exit 0 ;;       # accept

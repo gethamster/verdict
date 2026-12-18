@@ -145,6 +145,12 @@ check = "tests"
 /// Write the starter contract into `dir`, never over an existing one. Returns
 /// what to tell the user.
 pub fn write(dir: &Path) -> Result<String> {
+    let existing = crate::contract::standing(dir)?;
+    if existing != FILE {
+        return Err(Error::Usage(
+            "A project contract folder already exists. Inspect it before you make changes.".into(),
+        ));
+    }
     let path = dir.join(FILE);
     let mut kind = Kind::detect(dir);
     let mut command = kind.check().0.to_owned();

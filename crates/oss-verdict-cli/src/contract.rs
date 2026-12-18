@@ -1,8 +1,8 @@
-//! The contract file, `.oss-verdict/contract.toml`: checks (commands that
+//! The contract file, `.verdict/contract.toml`: checks (commands that
 //! produce evidence) and the obligations they prove.
 //!
 //! A project has one standing contract, and may hold a contract for each
-//! change beside it, at `.oss-verdict/changes/<name>/contract.toml`
+//! change beside it, at `.verdict/changes/<name>/contract.toml`
 //! ([`Project::load_all`]).
 //!
 //! The file names a contract by project, thread and version; the tenant comes
@@ -24,12 +24,48 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 /// The standing contract, from the project folder.
-pub const FILE: &str = ".oss-verdict/contract.toml";
+pub const FILE: &str = ".verdict/contract.toml";
 /// The folder of change contracts, from the project folder: one folder per
 /// change, each holding a [`CHANGE_FILE`].
-pub const CHANGES: &str = ".oss-verdict/changes";
+pub const CHANGES: &str = ".verdict/changes";
 /// A change contract's file name in its folder.
 pub const CHANGE_FILE: &str = "contract.toml";
+pub const ROOT: &str = ".verdict";
+pub const OLD_ROOT: &str = ".oss-verdict";
+const OLD_FILE: &str = ".oss-verdict/contract.toml";
+const OLD_CHANGES: &str = ".oss-verdict/changes";
+
+fn select(current: bool, old: bool) -> Result<&'static str> {
+    match (current,old) {
+        (true,true) => Err(Error::Usage("Two contract folders contain project files. Keep one contract folder or specify --contract FILE.".into())),
+        (false,true) => Ok(OLD_FILE),
+        _ => Ok(FILE),
+    }
+}
+
+pub fn standing(dir: &Path) -> Result<&'static str> {
+    let exists = |path: &str| -> Result<bool> {
+        match std::fs::symlink_metadata(dir.join(path)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::Usage(format!("Cannot inspect {path}. {e}"))),
+        }
+    };
+    select(
+        exists(FILE)? || exists(CHANGES)?,
+        exists(OLD_FILE)? || exists(OLD_CHANGES)?,
+    )
+}
+
+pub fn standing_in<'a>(paths: impl Iterator<Item = &'a str>) -> Result<&'static str> {
+    let (mut current, mut old) = (false, false);
+    for path in paths {
+        current |= path.starts_with(".verdict/");
+        old |= path.starts_with(".oss-verdict/");
+    }
+    select(current, old)
+}
+
 /// The line that opens the block holding the contract in a Markdown
 /// document. A line of three backticks closes it.
 pub const DOCUMENT_BLOCK: &str = "```toml oss-verdict-contract";
@@ -430,8 +466,9 @@ pub struct Unpinned {
 
 impl Project {
     pub fn load(dir: &Path, tenant: &str) -> Result<Self> {
-        let mut p = Self::load_from(dir, &dir.join(FILE), tenant)?;
-        p.file = FILE.into();
+        let file = standing(dir)?;
+        let mut p = Self::load_from(dir, &dir.join(file), tenant)?;
+        p.file = file.into();
         Ok(p)
     }
 
@@ -465,7 +502,7 @@ impl Project {
     }
 
     /// The standing contract, then every change contract in the order of
-    /// their folders' names: each `.oss-verdict/changes/<name>/contract.toml`.
+    /// their folders' names: each `.verdict/changes/<name>/contract.toml`.
     /// A folder there without a contract is refused, so a contract cannot be
     /// set aside by renaming it, as are two contracts for one project and
     /// thread.
@@ -506,9 +543,10 @@ impl Project {
     ) -> Result<Vec<Self>> {
         let mut files: Vec<&(String, String)> = files.iter().collect();
         // The standing contract first, then the changes by name.
-        files.sort_by_key(|(path, _)| (path != FILE, path.clone()));
-        if files.first().map(|(path, _)| path.as_str()) != Some(FILE) {
-            return Err(Error::Usage(format!("there is no {FILE}{origin}")));
+        let file = standing_in(files.iter().map(|p| p.0.as_str()))?;
+        files.sort_by_key(|(path, _)| (path != file, path.clone()));
+        if files.first().map(|(path, _)| path.as_str()) != Some(file) {
+            return Err(Error::Usage(format!("there is no {file}{origin}")));
         }
         let mut all = Vec::with_capacity(files.len());
         for (path, text) in files {
@@ -830,7 +868,12 @@ fn document_block(text: &str) -> std::result::Result<String, String> {
 /// the order of their folders' names. Files beside the folders are not
 /// contracts; a folder without a contract is refused.
 pub fn change_files(dir: &Path) -> Result<Vec<String>> {
-    let changes = dir.join(CHANGES);
+    let root = if standing(dir)? == FILE {
+        CHANGES
+    } else {
+        OLD_CHANGES
+    };
+    let changes = dir.join(root);
     let unreadable =
         |e: std::io::Error| Error::Local(format!("reading {}: {e}", changes.display()));
     let entries = match std::fs::read_dir(&changes) {
@@ -847,7 +890,7 @@ pub fn change_files(dir: &Path) -> Result<Vec<String>> {
         }
         let name = entry.file_name().into_string().map_err(|name| {
             Error::Usage(format!(
-                "the change folder {CHANGES}/{} is not named in UTF-8",
+                "the change folder {root}/{} is not named in UTF-8",
                 name.to_string_lossy()
             ))
         })?;
@@ -855,10 +898,10 @@ pub fn change_files(dir: &Path) -> Result<Vec<String>> {
     }
     let mut files = Vec::with_capacity(names.len());
     for name in names {
-        let file = format!("{CHANGES}/{name}/{CHANGE_FILE}");
+        let file = format!("{root}/{name}/{CHANGE_FILE}");
         if !dir.join(&file).is_file() {
             return Err(Error::Usage(format!(
-                "{CHANGES}/{name} holds no {CHANGE_FILE}. Every folder there is one change's \
+                "{root}/{name} holds no {CHANGE_FILE}. Every folder there is one change's \
                  contract: add its contract, or remove the folder."
             )));
         }
@@ -871,8 +914,10 @@ pub fn change_files(dir: &Path) -> Result<Vec<String>> {
 /// lives: the standing one, or a change's.
 pub fn is_contract_path(path: &str) -> bool {
     path == FILE
+        || path == OLD_FILE
         || path
             .strip_prefix(CHANGES)
+            .or_else(|| path.strip_prefix(OLD_CHANGES))
             .and_then(|rest| rest.strip_prefix('/'))
             .and_then(|rest| rest.strip_suffix(CHANGE_FILE))
             .and_then(|name| name.strip_suffix('/'))
@@ -933,8 +978,21 @@ pub fn still_judged(dir: &Path, rev: &str, base: &[(String, String)]) -> Result<
              freeze --all`). No check ran and nothing was recorded."
         ))
     };
+    let previous = standing_in(base.iter().map(|(p, _)| p.as_str()))?;
+    let current = standing(dir)?;
     for (path, was) in base {
-        let now = match std::fs::read(dir.join(path)) {
+        // Match the same relative file across a directory rename. All
+        // existing checks on the contents and version still apply.
+        let target = if current == previous {
+            dir.join(path)
+        } else {
+            let folder = if current == FILE { ROOT } else { OLD_ROOT };
+            let (_, rest) = path
+                .split_once('/')
+                .ok_or_else(|| refuse(path, "has no folder".into()))?;
+            dir.join(folder).join(rest)
+        };
+        let now = match std::fs::read(target) {
             Ok(now) => now,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(refuse(path, format!("is in {rev} and is missing here")))
@@ -1080,7 +1138,7 @@ mod tests {
         }
         for tenant in ["", "..", "a/b"] {
             let dir = crate::private_temp_dir("ov-contract-").unwrap();
-            std::fs::create_dir_all(dir.path().join(".oss-verdict")).unwrap();
+            std::fs::create_dir_all(dir.path().join(".verdict")).unwrap();
             std::fs::write(dir.path().join(FILE), rust_template()).unwrap();
             assert!(
                 Project::load(dir.path(), tenant).is_err(),
@@ -1300,16 +1358,16 @@ mod tests {
 
     #[test]
     fn contracts_live_at_the_standing_path_and_one_folder_per_change() {
-        for path in [FILE, ".oss-verdict/changes/one/contract.toml"] {
+        for path in [FILE, ".verdict/changes/one/contract.toml"] {
             assert!(is_contract_path(path), "{path}");
         }
         for path in [
-            ".oss-verdict/changes/contract.toml",
-            ".oss-verdict/changes//contract.toml",
-            ".oss-verdict/changes/one/two/contract.toml",
-            ".oss-verdict/changes/one/check.sh",
-            ".oss-verdict/changesone/contract.toml",
-            ".oss-verdict/other.toml",
+            ".verdict/changes/contract.toml",
+            ".verdict/changes//contract.toml",
+            ".verdict/changes/one/two/contract.toml",
+            ".verdict/changes/one/check.sh",
+            ".verdict/changesone/contract.toml",
+            ".verdict/other.toml",
             "contract.toml",
         ] {
             assert!(!is_contract_path(path), "{path}");

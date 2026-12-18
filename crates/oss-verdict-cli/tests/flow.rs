@@ -905,7 +905,7 @@ async fn a_clean_checkout_is_its_commit_as_this_machine_writes_it() {
     // (where there are links), and a tracked file that matches .gitignore.
     let dir = temp("clean");
     // An empty folder is an entry; git keeps none.
-    std::fs::remove_dir(dir.join(".oss-verdict")).unwrap();
+    std::fs::remove_dir(dir.join(".verdict")).unwrap();
     script(&dir.join("run.sh"), "#!/bin/sh\n");
     #[cfg(unix)]
     std::os::unix::fs::symlink("run.sh", dir.join("link")).unwrap();
@@ -1367,7 +1367,7 @@ async fn a_name_that_is_not_utf8_is_refused_unless_ignored() {
 #[tokio::test]
 async fn the_export_takes_the_repository_s_object_format() {
     let dir = temp("sha256");
-    std::fs::remove_dir(dir.join(".oss-verdict")).unwrap();
+    std::fs::remove_dir(dir.join(".verdict")).unwrap();
     std::fs::write(dir.join("answer.txt"), "yes\n").unwrap();
     git(&dir, &["init", "-q", "--object-format=sha256"]);
     git(&dir, &["add", "--all"]);
@@ -1527,7 +1527,7 @@ async fn artifact_refuses_or_discloses_what_it_cannot_see() {
         let outer = temp("outer");
         std::fs::write(outer.join(".gitignore"), ignore).unwrap();
         git_repo(&outer);
-        std::fs::create_dir_all(outer.join(at).join(".oss-verdict")).unwrap();
+        std::fs::create_dir_all(outer.join(at).join(".verdict")).unwrap();
         let p = project(&outer.join(at), 1, "It works.", "true");
         let err = flow::run(&Api::memory(), &p, &opts("env-a", Source::Auto))
             .await
@@ -1720,7 +1720,7 @@ async fn temp_files_cannot_be_planted() {
     // With TMPDIR full of symlinks at the old predictable names, a git run
     // and the demo write nothing through them and leave nothing behind.
     let tmp = temp("tmpdir");
-    std::fs::remove_dir(tmp.join(".oss-verdict")).unwrap();
+    std::fs::remove_dir(tmp.join(".verdict")).unwrap();
     let victims = temp("victim");
     let victim = victims.join("victim.txt");
     std::fs::write(&victim, "untouched").unwrap();

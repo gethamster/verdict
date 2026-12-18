@@ -11,7 +11,7 @@ After the work, Verdict runs the checks and returns a decision for the exact fil
 
 | Step | Command | Result |
 |---|---|---|
-| 1. Capture intent as a contract | `oss-verdict init` | Creates `.oss-verdict/contract.toml`. Your coordinator agent (or you) adds one obligation for each thing the task must make true. |
+| 1. Capture intent as a contract | `oss-verdict init` | Creates `.verdict/contract.toml`. Your coordinator agent (or you) adds one obligation for each thing the task must make true. |
 | 2. Freeze it before coding | `oss-verdict freeze` | Locks the contract before any code changes. Changing it requires bumping `version` and freezing again. |
 | 3. Let the coding agent work | | The coding agent implements the change without writing or editing the contract it is judged against. |
 | 4. Get a verdict | `oss-verdict run` | Runs the checks on the exact files and returns ACCEPT (exit 0), REJECT (exit 1), or UNDECIDED (exit 2), with the state and evidence of each obligation. |
@@ -55,7 +55,7 @@ Start with a committed project that builds. Generate the lock files first. This 
 
 <!-- quickstart -->
 ```sh
-oss-verdict init      # create .oss-verdict/contract.toml
+oss-verdict init      # create .verdict/contract.toml
 # your coordinator agent (or you) adds one obligation per thing the task must make true
 oss-verdict validate  # check the structure, then review the requirements
 oss-verdict freeze    # freeze the approved contract before implementation
@@ -106,7 +106,7 @@ Verdict can reuse a previous pass while those inputs stay the same. `oss-verdict
 
 ### Do I need one TOML file per pull request?
 
-No. Start with one project contract at `.oss-verdict/contract.toml`. Reuse it for each pull request. If only the code changes, run the same checks on the new files. If a requirement or a check changes, keep the same `thread`, increase `version`, review the change, and freeze it before implementation.
+No. Start with one project contract at `.verdict/contract.toml`. Reuse it for each pull request. If only the code changes, run the same checks on the new files. If a requirement or a check changes, keep the same `thread`, increase `version`, review the change, and freeze it before implementation.
 
 ### How do I start with an existing app?
 
@@ -114,7 +114,7 @@ Run `oss-verdict init` once if the contract is missing. Check the test command i
 
 ### When should I add a separate contract?
 
-Use a [change contract](docs/cli.md#change-contracts) when you need a separate history or when several teams work in parallel. Give it its own `thread` and save it as `.oss-verdict/changes/<name>/contract.toml`. Later runs with `--all` include it. Use this option for a check you intend to keep.
+Use a [change contract](docs/cli.md#change-contracts) when you need a separate history or when several teams work in parallel. Give it its own `thread` and save it as `.verdict/changes/<name>/contract.toml`. Later runs with `--all` include it. Use this option for a check you intend to keep.
 
 | What you want to do | Command |
 |---|---|
@@ -128,7 +128,7 @@ Plain `run`, `show`, and `status` select only the project contract. It can pass 
 
 ### Who writes the contract? What goes into Git?
 
-The coordinator drafts the requirements. You approve them. The coding agent implements the change. Commit the contract, `.oss-verdict/.gitignore`, and any check scripts. List those scripts in the check’s `files` so Verdict freezes their contents. Keep the local database out of Git. A trusted runner must control the approved checks and evidence for an [independent merge decision](docs/ci-and-gates.md#how-a-gates-verdicts-are-made).
+The coordinator drafts the requirements. You approve them. The coding agent implements the change. Commit the contract, `.verdict/.gitignore`, and any check scripts. List those scripts in the check’s `files` so Verdict freezes their contents. Keep the local database out of Git. A trusted runner must control the approved checks and evidence for an [independent merge decision](docs/ci-and-gates.md#how-a-gates-verdicts-are-made).
 
 ## With Claude Code and other agents
 
@@ -153,7 +153,7 @@ Keep control of the approved contract. Give implementation to a separate worker.
    cargo install --locked --git https://github.com/gethamster/verdict oss-verdict-cli
    Then read the skill. Follow this repository’s instructions and keep existing settings.
 2. Check the current revision and build. Read the existing contracts and CI commands.
-   If .oss-verdict/contract.toml is missing, run `oss-verdict init` once.
+   If .verdict/contract.toml is missing, run `oss-verdict init` once.
    Verify that the selected test command runs real tests. Report any existing failures.
 3. Turn my request into a short list of observable requirements. Reuse existing checks.
    For each gap, propose a claim, what would disprove it, and a check that can fail.

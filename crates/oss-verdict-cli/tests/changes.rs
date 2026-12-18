@@ -24,7 +24,7 @@ fn write(dir: &Path, file: &str, text: &str) {
 }
 
 fn change(name: &str) -> String {
-    format!(".oss-verdict/changes/{name}/contract.toml")
+    format!(".verdict/changes/{name}/contract.toml")
 }
 
 fn commit(dir: &Path, message: &str) -> String {
@@ -166,7 +166,7 @@ async fn all_judges_the_standing_contract_then_each_change_in_name_order() {
     write(&d, &change("b"), &text("b", 1, &b, ""));
     write(&d, &change("a"), &text("a", 1, &logs("a"), ""));
     // A file beside the change folders is not a contract.
-    write(&d, ".oss-verdict/changes/README.md", "Change contracts.\n");
+    write(&d, ".verdict/changes/README.md", "Change contracts.\n");
     write(&d, "n", "0\n");
     git_repo(&d);
     let ran_checks = || {
@@ -336,7 +336,7 @@ async fn all_with_fail_fast_stops_at_the_first_contract_that_does_not_accept() {
 async fn a_change_folder_needs_a_contract_and_a_thread_of_its_own() {
     let d = temp("all-odd");
     write(&d, FILE, &text("main", 1, "true", ""));
-    std::fs::create_dir_all(d.join(".oss-verdict/changes/empty")).unwrap();
+    std::fs::create_dir_all(d.join(".verdict/changes/empty")).unwrap();
     let all = |d: &Path| {
         let mut c = bin();
         c.args(["run", "-q", "--all", "--store", "memory"]).arg(d);
@@ -346,7 +346,7 @@ async fn a_change_folder_needs_a_contract_and_a_thread_of_its_own() {
     assert_eq!(r.code, 3, "{}", r.stderr);
     assert!(
         r.stderr
-            .contains(".oss-verdict/changes/empty holds no contract.toml"),
+            .contains(".verdict/changes/empty holds no contract.toml"),
         "{}",
         r.stderr
     );
@@ -398,11 +398,11 @@ async fn base_keeps_every_contract_the_revision_holds() {
 
     // Deleted.
     let one = std::fs::read_to_string(d.join(change("one"))).unwrap();
-    std::fs::remove_dir_all(d.join(".oss-verdict/changes/one")).unwrap();
+    std::fs::remove_dir_all(d.join(".verdict/changes/one")).unwrap();
     commit(&d, "drop");
     refused(
         &with_base(&base).await,
-        &[".oss-verdict/changes/one/contract.toml", "is missing"],
+        &[".verdict/changes/one/contract.toml", "is missing"],
     );
     // Without --base nothing says it was there.
     assert_eq!(ov(&["run", "-q", "--all"], &d, &db).await.code, 0);
@@ -417,7 +417,7 @@ async fn base_keeps_every_contract_the_revision_holds() {
         commit(&d, "weaken");
         refused(
             &with_base(&base).await,
-            &[".oss-verdict/changes/one/contract.toml", says],
+            &[".verdict/changes/one/contract.toml", says],
         );
     }
     // The standing contract is held the same way.
@@ -475,7 +475,7 @@ async fn show_all_reads_a_commits_contracts_from_the_commit() {
     assert_eq!(r.code, 0, "{}", r.stderr);
 
     // Later files, with one contract fewer: the commit still has both.
-    std::fs::remove_dir_all(d.join(".oss-verdict/changes/one")).unwrap();
+    std::fs::remove_dir_all(d.join(".verdict/changes/one")).unwrap();
     commit(&d, "later");
     let now = ov(&["show", "--all"], &d, &db).await;
     assert_eq!(

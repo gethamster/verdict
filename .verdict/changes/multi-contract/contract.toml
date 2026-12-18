@@ -1,0 +1,114 @@
+# `--contract FILE` may be given more than once on `freeze`, `run` and
+# `show`, so one command handles several contract files, such as a scope
+# document and the decision documents that apply to it. Each file is a
+# contract of its own, reported as `--all` reports several contracts.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# The scenarios use their own scratch folders and stores, so they may run at
+# once.
+project = "oss-verdict"
+thread = "multi-contract"
+version = 2
+parallel = true
+
+[[check]]
+id = "each"
+run = "./.verdict/changes/multi-contract/each.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/multi-contract/each.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/multi-contract"]
+
+[[check]]
+id = "source"
+run = "./.verdict/changes/multi-contract/source.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/multi-contract/source.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/multi-contract"]
+
+[[check]]
+id = "refused"
+run = "./.verdict/changes/multi-contract/refused.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/multi-contract/refused.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/multi-contract"]
+
+[[check]]
+id = "twice"
+run = "./.verdict/changes/multi-contract/twice.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/multi-contract/twice.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/multi-contract"]
+
+[[check]]
+id = "single"
+run = "./.verdict/changes/multi-contract/single.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/multi-contract/single.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/multi-contract"]
+
+[[check]]
+id = "documented"
+run = "./.verdict/changes/multi-contract/documented.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/multi-contract/documented.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/multi-contract/documented.sh"]
+
+[[obligation]]
+id = "each-its-own"
+claim = "`freeze`, `run` and `show` with `--contract` given more than once take each file as a contract of its own, in the order given: `freeze` prints the lines, with the digests, that freezing each file alone prints; `run` judges each with a verdict of its own and prints one line per contract, `TENANT/PROJECT/THREAD vN` and its decision, with the verdicts on stderr, also with `--brief` and `-q`; a contract gets the decision it gets alone; `run` exits 0 when every contract accepts and 1 when one rejects; `show` prints the same lines and exits the same way. `--all` with several `--contract` is exit 3."
+falsifier = "A second `--contract` is refused (main: exit 3) or ignored, the contracts are frozen or judged as something other than what each is alone, the lines are missing or out of the order given, or the exit code is not that of `run --all` for the same decisions."
+check = "each"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "`--redo` and `show --checks` are about one contract and are refused with several; that is not judged here. The files are digested once for all the contracts, as with `--all`."
+
+[[obligation]]
+id = "source-lines"
+claim = "With `--contract` given more than once, `freeze` and `run` (plain, with `--brief`, and with `-q`) print on stderr one line `oss-verdict: contract source: PATH sha256:HEX` per Markdown document, in the order the documents were given, PATH as given and HEX the SHA-256 of that document's bytes; none on stdout, and none for a TOML contract file among them."
+falsifier = "A document's line is missing, repeated, out of order, on stdout, or holds another document's hash; or a TOML file gets a line."
+check = "source"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "`run` prints all the lines before the first check starts; `freeze` prints each once its contract is frozen."
+
+[[obligation]]
+id = "one-bad-refuses-all"
+claim = "When one of several `--contract` files cannot be read, or is a document with no contract block, with two, or with one that is never closed, `freeze`, `run` and `show` exit 3 with one line on stderr that names that file and the problem, wherever it stands among the files; nothing is frozen, and no check runs and nothing is recorded for the good files."
+falsifier = "The command exits with another code, prints more than one line, does not name the bad file or its problem, or a contract is frozen, an attempt made or a verdict issued."
+check = "refused"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "passed-once"
+claim = "The same file given to `--contract` twice, by the same path or by another path to it, and two files whose contracts are for the same project and thread, are exit 3 from `freeze`, `run` and `show`, with one line on stderr that names both files as given; nothing is frozen or judged."
+falsifier = "One of them is accepted, exits with another code, prints more than one line, does not name both files, or something is frozen or judged."
+check = "twice"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Two contracts are the same when they are for one project and thread, whatever their versions, as with `--all`. With `show --commit`, paths are compared as given."
+
+[[obligation]]
+id = "single-unchanged"
+claim = "One `--contract`, a Markdown document or a TOML file, behaves as before: `freeze` prints, on stdout and stderr, byte for byte what the CLI before this change (2f86460) prints, and `run`, `run --brief` and `show` the same once their measured times are masked, with the same exit codes; `run` prints the verdict itself on stdout, not a line per contract."
+falsifier = "An output or exit code differs from the earlier CLI's, or a single contract is reported as several are."
+check = "single"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Compared on freeze, an accepting and a rejecting run (plain and `--brief`) and show, with numbers before `s` and `ms` masked. This holds before the change too: it guards against a regression."
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md says that `--contract` may be given more than once, that the same file twice is exit 3, and that each document gets its contract source line in the order given; skills/oss-verdict/SKILL.md says to pass `--contract` once per document and when the exit is 3; `oss-verdict run --help` says `--contract` may be given more than once."
+falsifier = "A paragraph or the help sentence is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"

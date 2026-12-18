@@ -1,0 +1,111 @@
+# A run can say what did the work it judges: `run --model NAME --harness
+# NAME` (or OSS_VERDICT_MODEL and OSS_VERDICT_HARNESS) records the two labels
+# on the run's attempt, in the fields attempts already had (model_version
+# and toolset_version), and `show` prints them. No schema change.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh
+# and helpers.sh).
+# The scenarios use their own scratch folders and stores, so they may run at
+# once.
+project = "oss-verdict"
+thread = "model-harness"
+version = 2
+parallel = true
+
+[[check]]
+id = "recorded"
+run = "./.verdict/changes/model-harness/recorded.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/model-harness/recorded.sh", ".verdict/changes/model-harness/helpers.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/model-harness"]
+
+[[check]]
+id = "labels"
+run = "./.verdict/changes/model-harness/labels.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/model-harness/labels.sh", ".verdict/changes/model-harness/helpers.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/model-harness"]
+
+[[check]]
+id = "shown"
+run = "./.verdict/changes/model-harness/shown.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/model-harness/shown.sh", ".verdict/changes/model-harness/helpers.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/model-harness"]
+
+[[check]]
+id = "hidden"
+run = "./.verdict/changes/model-harness/hidden.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/model-harness/hidden.sh", ".verdict/changes/model-harness/helpers.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/model-harness"]
+
+[[check]]
+id = "first-label"
+run = "./.verdict/changes/model-harness/first-label.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/model-harness/first-label.sh", ".verdict/changes/model-harness/helpers.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/model-harness"]
+
+[[check]]
+id = "documented"
+run = "./.verdict/changes/model-harness/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".verdict/changes/model-harness/documented.sh"]
+inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/model-harness/documented.sh"]
+
+[[obligation]]
+id = "recorded"
+claim = "`run --model NAME --harness NAME` records the labels on the attempt the run makes: the model as its model_version, the harness as its toolset_version, each with the whitespace around it removed and otherwise as given. Without a flag, OSS_VERDICT_MODEL and OSS_VERDICT_HARNESS give them; a flag wins over its variable; a variable that is empty gives none. Either may be given alone, and with --all every contract's attempt holds them."
+falsifier = "A label given by flag or variable is not on the attempt, is in another field, or is changed; a variable wins over its flag (main: --model is not an option, and every attempt has the fields empty)."
+check = "recorded"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "labels"
+claim = "A label that, with the whitespace around it removed, is blank, longer than 200 bytes or holds a control character, from a flag or a variable, stops the run with exit 3 and one line on stderr, before any check runs and with nothing recorded. A run given no label records an attempt with no model and no harness, `show` after it prints no Attempt row, and `run` prints the same with labels as without."
+falsifier = "A bad label is recorded, a check runs before it is refused, the refusal is not exit 3 with one line, or a run without labels records or prints something new."
+check = "labels"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "The stdout without labels is compared with this build's stdout with labels and with `show`, not with an earlier build's."
+
+[[obligation]]
+id = "shown"
+claim = "`show` in Markdown prints the model and the harness of the attempt behind the verdict on one line, an Attempt row after the Verdict row, holding only what was recorded, from a local store and from a server. The json and in-toto formats are unchanged; the labels are reachable from the json record: the second word of its runner_id is the attempt's id, and GET /v1/attempts/{tenant}/{id} returns model_version and toolset_version."
+falsifier = "show prints no row, more than one, or a label that was not recorded; the verdict record holds a label; or the attempt read by the id in runner_id lacks them."
+check = "shown"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "hidden"
+claim = "No check sees the labels: its environment has no OSS_VERDICT_MODEL or OSS_VERDICT_HARNESS, no other OSS_VERDICT_ variable, and no value holding a label, whether the labels came from the variables or from the flags."
+falsifier = "A check's environment holds one of the variables or a label's value."
+check = "hidden"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "first-label"
+claim = "A verdict keeps the labels of the run that made it. A later run of the same files with other labels, from flags or variables, reprints the verdict, runs no check, records no attempt and says on stderr that the labels given were not recorded; `show` still prints the first run's. A run that reuses a check's pass for changed files records its own attempt with its own labels, and a --redo records a new attempt with the labels given to it, or none; earlier attempts are never changed."
+falsifier = "A later run changes the labels of an attempt or of what show prints for an unredone verdict, records a second attempt for judged files, or drops its labels without saying so."
+check = "first-label"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md describes --model and --harness, their variables, the fields they are recorded in, what a label may be, what show prints, that a verdict keeps the first run's labels and that checks do not see them; the shipped skill describes the flags."
+falsifier = "A paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"
