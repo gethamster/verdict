@@ -261,3 +261,93 @@ async fn expectations_expose_stale_results_and_noise_stays_unresolved() {
         "missing_or_inconsistent_output"
     );
 }
+
+#[tokio::test]
+async fn rate_shows_new_work_immediately_without_promoting_silence() {
+    let dir = temp("recent");
+    let server = serve(mem_app()).await;
+    let run = |cmd: &'static str| [cmd, "--server", server.as_str()];
+    fs::write(dir.join(FILE), checks_text(&[("ready", "true")])).unwrap();
+    let report = invoke(&dir, &run("rate"), 0).await;
+    assert!(report.contains("No accepted files") && !report.contains("0.0%"));
+    invoke(&dir, &run("freeze"), 0).await;
+    fs::write(dir.join("version"), "a").unwrap();
+    invoke(&dir, &run("run"), 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("Time since acceptance")
+            && r.contains("Correction report       None")
+            && r.contains("Unknown"),
+        "{r}"
+    );
+    assert!(!r.contains("Trace linking") && r.lines().count() == 3);
+    invoke(&dir, &["outcome", "1", "clean", "--server", &server], 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("Last clean check") && r.contains("under a minute after acceptance"),
+        "{r}"
+    );
+    fs::write(dir.join("version"), "b").unwrap();
+    invoke(&dir, &["run", "--fixes", "1", "--server", &server], 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("1 of 2")
+            && r.contains("First correction report")
+            && r.contains("50%")
+            && r.contains("#1")
+            && !r.contains("Last clean check"),
+        "{r}"
+    );
+    let latest = invoke(&dir, &["rate", "--last", "1", "--server", &server], 0).await;
+    assert!(
+        latest.contains("Correction report       None") && latest.contains("All files, all time")
+    );
+    let a = invoke(
+        &dir,
+        &["rate", "--window-days", "7", "--server", &server],
+        0,
+    )
+    .await;
+    assert!(a.contains("Below the minimum age") && a.contains("--window-days 0"));
+    let r = invoke(&dir, &["rate", "--json", "--server", &server], 0).await;
+    let mut json: Value = serde_json::from_str(&r).unwrap();
+    assert_eq!(json["so_far"]["rate"], 0.5);
+    assert_eq!(json["window_days"], 7);
+    assert_eq!(json["pending"], 2);
+    assert!(json["rate"].is_null());
+    json.as_object_mut().unwrap().remove("so_far");
+    let old = serde_json::from_value(json).unwrap();
+    assert!(oss_verdict_cli::render::boomerang_rate(&old).contains("Below the minimum age"));
+}
+
+#[tokio::test]
+async fn json_shortcut_writes_one_object_and_keeps_drafts_distinct() {
+    let dir = temp("json-shortcut");
+    let server = serve(mem_app()).await;
+    let report = |cmd| [cmd, "--server", server.as_str(), "--json"];
+    fs::write(dir.join(FILE), checks_text(&[("ready", "true")])).unwrap();
+    let draft = invoke(&dir, &["status", "--server", &server], 2).await;
+    assert!(draft.contains("Contract not frozen") && draft.contains("oss-verdict freeze"));
+    let draft: Value = serde_json::from_str(&invoke(&dir, &report("status"), 2).await).unwrap();
+    assert_eq!(draft["verdict"], "no_contract");
+    assert_eq!(draft["contract"]["locked"], false);
+    invoke(&dir, &["freeze", "--server", &server], 0).await;
+    for cmd in ["run", "show", "status", "rate"] {
+        let got: Value = serde_json::from_str(&invoke(&dir, &report(cmd), 0).await).unwrap();
+        assert!(got.is_object());
+        if cmd != "rate" {
+            let old: Value = serde_json::from_str(
+                &invoke(&dir, &[cmd, "--server", &server, "--format", "json"], 0).await,
+            )
+            .unwrap();
+            assert_eq!(got, old, "{cmd}");
+        }
+    }
+    for args in [
+        &["show", "--checks", "--json"][..],
+        &["run", "--all", "--json"],
+        &["status", "--format", "full", "--json"],
+    ] {
+        assert!(invoke(&dir, args, 3).await.is_empty());
+    }
+}

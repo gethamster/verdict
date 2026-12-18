@@ -80,6 +80,14 @@ impl Kind {
     }
 }
 
+/// Recognize the generated command without interpreting user shell code.
+pub fn has_placeholder(contract: &crate::contract::ContractFile) -> bool {
+    contract
+        .checks
+        .iter()
+        .any(|c| c.run == Kind::Other.check().0)
+}
+
 /// The starter contract for `kind`, named `project`.
 pub fn template(kind: Kind, project: &str) -> String {
     let (run, expect) = kind.check();
@@ -139,7 +147,7 @@ pub fn write(dir: &Path) -> Result<String> {
     let path = dir.join(FILE);
     if path.exists() {
         return Err(Error::Usage(format!(
-            "{} already exists; edit it, or bump its `version` to change a frozen contract",
+            "{} already exists. To change a frozen contract, increase its version number.",
             path.display()
         )));
     }
@@ -201,27 +209,22 @@ pub fn write(dir: &Path) -> Result<String> {
     }
     let shown = shown(&path);
     let message = match kind {
-        Kind::Other => format!(
-            "wrote {shown}. Set its check to your test command (it fails until you do), \
-             then run `oss-verdict freeze` before the work."
-        ),
+        Kind::Other => format!("Set the test command in {shown}. The check fails until you do."),
         _ => format!(
-            "wrote {shown} for {}: its check runs `{}`{}. Review it, then run \
-             `oss-verdict freeze` before the work.",
+            "New file {shown} for {}. The check runs `{command}`.{}",
             manager.map_or_else(
                 || kind.describe().to_owned(),
                 |pm| format!("a {pm} project")
             ),
-            command,
             if kind.has_tests().is_some() {
-                ", and a second check requires at least one test"
+                " The contract requires at least one test."
             } else {
                 ""
             }
         ),
     };
     Ok(format!(
-        "{message} Commit the contract file and .gitignore. Frozen state is kept in your user data directory; do not commit a local store."
+        "{message}\nExamine the contract. Then use oss-verdict freeze."
     ))
 }
 

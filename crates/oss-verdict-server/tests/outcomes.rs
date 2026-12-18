@@ -272,6 +272,20 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
         "this service reads no traces"
     );
 
+    let (_, now) = get(&app, "/v1/metrics/boomerang-rate?tenant=org&window_days=30").await;
+    assert!(now["rate"].is_null());
+    let live = &now["so_far"];
+    assert_eq!(live["accepted"], 2);
+    assert_eq!(live["checked_clean"], 1);
+    assert_eq!(live["unknown"], 0);
+    assert_eq!(live["corrected_per_10000"], 5000.0);
+    assert_eq!(live["coverage"], 1.0);
+    assert_eq!(live["boomerang_verdict_ids"], json!([a_mac.id]));
+    let (_, last) = get(&app, "/v1/metrics/boomerang-rate?tenant=org&last=1").await;
+    assert_eq!(last["so_far"]["accepted"], 1);
+    assert_eq!(last["so_far"]["rate"], 0.0);
+    assert_eq!(last["pending"], 2);
+
     // Once the window has passed: two pieces of work, one came back. The two
     // machines' accepts of the same files count once.
     let (_, rate) = get(&app, "/v1/metrics/boomerang-rate?tenant=org&window_days=0").await;
@@ -315,6 +329,18 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
         (rate["observed"].as_i64(), rate["rate"].clone()),
         (Some(0), Value::Null)
     );
+
+    assert_eq!(rate["so_far"]["accepted"], 0);
+    for field in [
+        "rate",
+        "coverage",
+        "age_seconds",
+        "corrected_per_10000",
+        "clean_after_seconds",
+        "corrected_after_seconds",
+    ] {
+        assert!(rate["so_far"][field].is_null());
+    }
 
     for bad in [
         "?tenant=org&last=0",

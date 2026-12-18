@@ -1021,43 +1021,48 @@ impl Store for PgStore {
                  WHERE v.tenant_id = $1 AND v.decision = $2 AND {NEWEST_REVISION}
                  GROUP BY v.contract_id, v.artifact_digest)"
         );
-        let accepts = sqlx::query(&format!(
-            "{work} SELECT first_id, boomerang_id, first_at, corrected_at, clean_at FROM work WHERE first_at <= $3
-             ORDER BY first_at DESC, first_id DESC LIMIT $4"
+        // One snapshot. Rank the two age groups independently so recent
+        // work cannot displace older items from the windowed sample.
+        // Count pending items before applying the row limit.
+        let rows = sqlx::query(&format!(
+            "{work}, ranked AS (
+                 SELECT *,
+                     row_number() OVER (PARTITION BY (first_at > $3)
+                                        ORDER BY first_at DESC, first_id DESC) AS position_in_group,
+                     count(CASE WHEN first_at > $3 THEN 1 END) OVER () AS pending,
+                     count(CASE WHEN first_at > $3 THEN boomerang_id END) OVER () AS came_back
+                 FROM work)
+             SELECT * FROM ranked WHERE position_in_group <= $4
+             ORDER BY first_at DESC, first_id DESC"
         ))
         .bind(tenant_id)
         .bind(ACCEPT)
         .bind(observed_before)
-        .bind(i64::from(limit))
+        .bind(i64::from(limit.max(1)))
         .fetch_all(&self.pool)
         .await
-        .map_err(unavailable)?
-        .iter()
-        .map(|r| {
-            Ok(ObservedAccept {
+        .map_err(unavailable)?;
+        let mut out = ObservedAccepts::default();
+        if let Some(row) = rows.first() {
+            out.pending = row.try_get("pending").map_err(decode)?;
+            out.came_back = row.try_get("came_back").map_err(decode)?;
+        }
+        for r in &rows {
+            let item = ObservedAccept {
                 first_verdict_id: r.try_get("first_id").map_err(decode)?,
                 boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
                 first_at: r.try_get("first_at").map_err(decode)?,
                 corrected_at: r.try_get("corrected_at").map_err(decode)?,
                 clean_at: r.try_get("clean_at").map_err(decode)?,
-            })
-        })
-        .collect::<Result<_, StoreError>>()?;
-        let rest = sqlx::query(&format!(
-            "{work} SELECT count(*) AS pending, count(boomerang_id) AS came_back
-             FROM work WHERE first_at > $3"
-        ))
-        .bind(tenant_id)
-        .bind(ACCEPT)
-        .bind(observed_before)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(unavailable)?;
-        Ok(ObservedAccepts {
-            accepts,
-            pending: rest.try_get("pending").map_err(decode)?,
-            came_back: rest.try_get("came_back").map_err(decode)?,
-        })
+            };
+            if out.latest.len() < limit as usize {
+                out.latest.push(item);
+            }
+            if item.first_at <= observed_before && out.accepts.len() < limit as usize {
+                out.accepts.push(item);
+            }
+        }
+        Ok(out)
     }
 
     async fn accepts_from_trace_thread(
@@ -1171,12 +1176,15 @@ impl Store for PgStore {
     }
 
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM oss_verdict.idempotency_keys WHERE scope=$1 AND key=$2")
-            .bind(s)
-            .bind(k)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
+        sqlx::query(
+            "DELETE FROM oss_verdict.idempotency_keys
+             WHERE scope=$1 AND key=$2 AND status_code IS NULL",
+        )
+        .bind(s)
+        .bind(k)
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
         Ok(())
     }
 }

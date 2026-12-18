@@ -48,6 +48,8 @@ async fn demo_needs_nothing_and_shows_accept_then_reject() {
     let accept = r.stdout.find("## oss-verdict: ACCEPT").expect("an accept");
     let reject = r.stdout.find("## oss-verdict: REJECT").expect("a reject");
     assert!(accept < reject, "{}", r.stdout);
+    assert!(r.stdout.lines().count() <= 18 && r.stdout.contains("no comma"));
+    assert!(!r.stdout.contains("sha256:") && !r.stdout.contains("oss-verdict-demo-"));
     assert!(r.stdout.contains("| supported |") && r.stdout.contains("| contradicted |"));
     assert!(took < Duration::from_secs(5), "took {took:?}");
     for (what, d) in [
@@ -2816,6 +2818,9 @@ async fn init_fits_the_project() {
     let r = cli(&["init"], Some(&dir)).await;
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stderr.contains("fails until you do") && r.stderr.contains("oss-verdict freeze"));
+    let check = cli(&["validate"], Some(&dir)).await;
+    assert_eq!(check.code, 0);
+    assert!(check.stderr.contains("Set the test command"));
     let verdict = cli(&["run", "--quiet", "--store", "memory"], Some(&dir)).await;
     assert_eq!(verdict.code, 1, "{}{}", verdict.stdout, verdict.stderr);
     assert!(

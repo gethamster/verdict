@@ -57,7 +57,7 @@ async fn bad_settings_stop_the_service_and_name_the_problem() {
             &[
                 "OSS_VERDICT_CREDENTIALS",
                 "OSS_VERDICT_AUTH=none",
-                "https://github.com/gethamster/oss-verdict/blob/main/docs/server.md#authentication",
+                "https://github.com/gethamster/verdict/blob/main/docs/server.md#authentication",
             ],
         ),
         (

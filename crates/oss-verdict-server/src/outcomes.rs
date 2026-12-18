@@ -158,13 +158,12 @@ pub struct RateQuery {
     pub window_days: Option<String>,
 }
 
-/// How many pieces of fully observed accepted work the rate covers, by
-/// default.
+/// Default size of each sample.
 const DEFAULT_LAST: i64 = 50;
-/// How long accepted work is watched before it counts as fully observed.
+/// Default minimum age for the windowed sample.
 const DEFAULT_WINDOW_DAYS: i64 = 7;
 
-/// The Boomerang Rate over the latest fully observed accepted work. One piece
+/// The Boomerang Rate for the latest eligible acceptances. One piece
 /// of work is one set of files accepted under one contract, in however many
 /// environments.
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,11 +171,11 @@ pub struct BoomerangRate {
     pub tenant: String,
     pub last: i64,
     pub window_days: i64,
-    /// Fully observed pieces of work counted (at most `last`).
+    /// Accepted file sets old enough to count (at most `last`).
     pub observed: i64,
     /// Of those, how many came back.
     pub boomerangs: i64,
-    /// `boomerangs / observed`; null when nothing is fully observed yet.
+    /// `boomerangs / observed`; null when nothing is old enough yet.
     pub rate: Option<f64>,
     /// Accepted work still inside its window.
     pub pending: i64,
@@ -188,12 +187,90 @@ pub struct BoomerangRate {
     /// Whether this service turns trace corrections into boomerangs itself.
     /// Boomerangs another service linked in the same store count either way.
     pub traces_linked: bool,
+    /// Newest work without an age filter. Absent on older services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_far: Option<SoFar>,
     /// Independent of --last, --window-days and later verdict revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<oss_verdict_store::CorrectionHistory>,
     /// Older services return only the lifetime boomerang counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<FollowUp>,
+}
+
+/// Durations in whole seconds, measured from each file set's acceptance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgeRange {
+    pub min: i64,
+    pub max: i64,
+}
+
+impl AgeRange {
+    fn include(range: &mut Option<Self>, elapsed: Duration) {
+        let secs = elapsed.num_seconds().max(0);
+        let r = range.get_or_insert(Self {
+            min: secs,
+            max: secs,
+        });
+        r.min = r.min.min(secs);
+        r.max = r.max.max(secs);
+    }
+}
+
+/// Current outcomes for the newest file sets without a minimum age.
+/// A clean check is dated evidence, not continuous observation.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SoFar {
+    pub accepted: i64,
+    pub corrected: i64,
+    pub checked_clean: i64,
+    pub unknown: i64,
+    /// Fraction with a recorded correction. Missing reports never prove success.
+    pub rate: Option<f64>,
+    pub corrected_per_10000: Option<f64>,
+    pub coverage: Option<f64>,
+    pub age_seconds: Option<AgeRange>,
+    /// Age at the last clean report, only for work without a correction.
+    pub clean_after_seconds: Option<AgeRange>,
+    /// Age at the first correction for work that came back.
+    pub corrected_after_seconds: Option<AgeRange>,
+    pub boomerang_verdict_ids: Vec<i64>,
+}
+
+impl SoFar {
+    fn count(accepts: &[oss_verdict_store::ObservedAccept], now: DateTime<Utc>) -> Self {
+        let mut age_seconds = None;
+        let mut clean_after_seconds = None;
+        let mut corrected_after_seconds = None;
+        let mut boomerang_verdict_ids = Vec::new();
+        for a in accepts {
+            AgeRange::include(&mut age_seconds, now - a.first_at);
+            if let Some(at) = a.corrected_at {
+                AgeRange::include(&mut corrected_after_seconds, at - a.first_at);
+                if let Some(id) = a.boomerang_verdict_id {
+                    boomerang_verdict_ids.push(id);
+                }
+            } else if let Some(at) = a.clean_at.filter(|at| *at >= a.first_at) {
+                AgeRange::include(&mut clean_after_seconds, at - a.first_at);
+            }
+        }
+        let all = FollowUp::count(accepts, 0);
+        let accepted = accepts.len() as i64;
+        let rate = (accepted > 0).then(|| all.corrected as f64 / accepted as f64);
+        Self {
+            accepted,
+            corrected: all.corrected,
+            checked_clean: all.held,
+            unknown: all.unknown,
+            rate,
+            corrected_per_10000: rate.map(|share| share * 10_000.0),
+            coverage: all.coverage,
+            age_seconds,
+            clean_after_seconds,
+            corrected_after_seconds,
+            boomerang_verdict_ids,
+        }
+    }
 }
 
 /// Outcome reports for the selected horizon. Absence of a correction
@@ -237,6 +314,77 @@ impl FollowUp {
 mod follow_up_tests {
     use super::*;
     use oss_verdict_store::ObservedAccept;
+
+    #[test]
+    fn only_age_advances_without_a_new_report() {
+        let now = Utc::now();
+        let item = |id, days, clean: Option<i64>, back: Option<i64>| {
+            let first_at = now - Duration::days(days);
+            ObservedAccept {
+                first_at,
+                first_verdict_id: id,
+                corrected_at: back.map(|d| first_at + Duration::days(d)),
+                clean_at: clean.map(|d| first_at + Duration::days(d)),
+                boomerang_verdict_id: back.map(|_| id),
+            }
+        };
+        let items = [
+            item(3, 0, None, None),
+            item(2, 5, Some(2), None),
+            item(1, 9, Some(8), Some(3)),
+        ];
+        let first = SoFar::count(&items, now);
+        let later = SoFar::count(&items, now + Duration::days(45));
+        assert_eq!(
+            (
+                first.accepted,
+                first.checked_clean,
+                first.corrected,
+                first.unknown
+            ),
+            (3, 1, 1, 1)
+        );
+        assert_eq!(
+            first.age_seconds,
+            Some(AgeRange {
+                min: 0,
+                max: 9 * 86400
+            })
+        );
+        assert_eq!(
+            later.age_seconds,
+            Some(AgeRange {
+                min: 45 * 86400,
+                max: 54 * 86400
+            })
+        );
+        assert_eq!(
+            first.clean_after_seconds,
+            Some(AgeRange {
+                min: 2 * 86400,
+                max: 2 * 86400
+            })
+        );
+        assert_eq!(later.clean_after_seconds, first.clean_after_seconds);
+        assert_eq!(
+            later.corrected_after_seconds,
+            Some(AgeRange {
+                min: 3 * 86400,
+                max: 3 * 86400
+            })
+        );
+        assert_eq!(first.rate, Some(1.0 / 3.0));
+        assert_eq!(later.coverage, Some(2.0 / 3.0));
+        assert_eq!(later.rate, first.rate);
+        assert_eq!(later.boomerang_verdict_ids, vec![1]);
+        assert_eq!(
+            SoFar::count(&[item(1, 0, None, None)], now - Duration::seconds(1))
+                .age_seconds
+                .unwrap()
+                .min,
+            0
+        );
+    }
 
     #[test]
     fn the_horizon_is_inclusive_and_requires_a_real_follow_up() {
@@ -298,7 +446,8 @@ pub async fn boomerang_rate(
     if window_days > 3650 {
         return Err(bad("`window_days` must be at most 3650"));
     }
-    let observed_before = Utc::now() - Duration::days(window_days);
+    let now = Utc::now();
+    let observed_before = now - Duration::days(window_days);
     let o = st
         .store
         .observed_accepts(&tenant, observed_before, last as u32)
@@ -317,6 +466,7 @@ pub async fn boomerang_rate(
         .await
         .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(BoomerangRate {
+        so_far: Some(SoFar::count(&o.latest, now)),
         history: Some(history),
         tenant,
         last,
