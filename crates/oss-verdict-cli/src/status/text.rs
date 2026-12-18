@@ -80,6 +80,9 @@ impl Status {
             self.groups(&mut lines, full);
         }
         if full {
+            if self.has_failure_output {
+                lines.push("For captured failure output, run oss-verdict show with the same contract and store settings.".into());
+            }
             self.screenshots(&mut lines);
             if let Some(run) = self.run.as_ref().filter(|run| {
                 show_results
@@ -204,6 +207,9 @@ impl Status {
             if let Some(label) = &c.label {
                 lines.push(format!("Contract: {label}"));
             }
+            if let Some(author) = &c.declared_author {
+                lines.push(format!("Declared author: {author}"));
+            }
             if let Some(author) = &c.written_by {
                 let author = if author == "chief" {
                     "Chief"
@@ -216,7 +222,7 @@ impl Status {
                 }
                 lines.push(line);
             } else if c.locked {
-                lines.push("The thread can't edit the contract.".into());
+                lines.push("This contract version is frozen.".into());
             }
         }
         lines.push(String::new());

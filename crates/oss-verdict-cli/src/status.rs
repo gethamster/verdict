@@ -119,6 +119,9 @@ struct Origin {
 #[derive(Serialize, Deserialize)]
 struct Contract {
     written_by: Option<String>,
+    // The author's name in a local contract is self-reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared_author: Option<String>,
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -190,6 +193,9 @@ pub struct Status {
     // The MCP envelope carries the change title outside the status.
     #[serde(skip)]
     title: Option<String>,
+    // Only a local report can tell us whether show has output to inspect.
+    #[serde(skip)]
+    has_failure_output: bool,
 }
 
 impl Status {
@@ -246,6 +252,20 @@ impl Status {
             change
         };
         let mut s: Self = serde_json::from_value(status.clone()).map_err(invalid)?;
+        if s.verdict == Verdict::Passed {
+            if let Some(head) = change.get("headSha") {
+                let head = head.as_str().filter(|h| !h.trim().is_empty());
+                if !s.run.as_ref().is_some_and(|run| {
+                    head.is_some()
+                        && run.commit.as_deref() == head
+                        && run.current_commit.as_deref() == head
+                }) {
+                    return Err(Error::Usage(
+                        "the passed run does not identify the revision of this change".into(),
+                    ));
+                }
+            }
+        }
         s.title = change["title"]
             .as_str()
             .or(content["title"].as_str())
@@ -293,6 +313,7 @@ impl Status {
             merge: None,
             actions: vec![],
             title: None,
+            has_failure_output: false,
         }
     }
 
@@ -333,7 +354,8 @@ impl Status {
         );
         let author = &frozen.0.contract.author_model;
         s.contract = Some(Contract {
-            written_by: (author != "unspecified").then(|| author.clone()),
+            written_by: None,
+            declared_author: (author != "unspecified").then(|| author.clone()),
             locked: true,
             label: Some(p.label()),
         });
@@ -344,6 +366,7 @@ impl Status {
         }
         let artifact = flow::digest(p, Source::Auto, cache, tracked).await?;
         if let Some(report) = flow::show_frozen(api, p, artifact, env, frozen).await? {
+            s.has_failure_output = report.failure_output().next().is_some();
             s.verdict = match report.decision {
                 Decision::Accept => Verdict::Passed,
                 Decision::Reject => Verdict::Failed,

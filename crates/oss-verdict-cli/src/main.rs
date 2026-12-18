@@ -92,8 +92,9 @@ enum Command {
     /// that declares `inputs` is not run while the
     /// files they name are the same as when it last passed for this contract
     /// and environment: that pass is recorded again for these files, and the
-    /// verdict names the checks that were not run (--no-reuse runs them
-    /// all). Checks run one at a time unless the contract says
+    /// verdict names the checks that were not run. Use --no-reuse to
+    /// disable this shortcut when judging new files.
+    /// Checks run one at a time unless the contract says
     /// `parallel = true`, its promise that they share no ports, temporary
     /// files or other state; then they run at the same time. A declared
     /// unavailable exit records unknown evidence and other checks continue.
@@ -236,8 +237,8 @@ enum Command {
             conflicts_with = "all"
         )]
         redo: Option<String>,
-        /// Run every check, also one whose declared `inputs` are unchanged
-        /// since it last passed, so the verdict weighs every check afresh
+        /// Disable reuse of individual checks. An existing verdict for
+        /// these exact files still stands. See --redo for re-evaluation.
         #[arg(long)]
         no_reuse: bool,
     },

@@ -118,7 +118,7 @@ run = "cargo test rate_limit"
 inputs = ["src/api", "Cargo.lock"]
 ```
 
-While those files are unchanged, `run` reuses the check's last pass instead of running it, and the verdict names the checks it did not run. `oss-verdict show --checks` says what a run would do with each check now, and `run --no-reuse` runs them all. Inputs are your promise: oss-verdict does not watch what a check reads ([inputs and reuse](docs/cli.md#inputs-and-reuse)).
+When judging new work, `run` can reuse a check's last pass if its inputs are unchanged. `oss-verdict show --checks` previews which checks would run. `run --no-reuse` disables reuse of individual checks. An existing verdict for these exact files still stands. List everything the check reads in its [inputs](docs/cli.md#inputs-and-reuse).
 
 [`oss-verdict status`](docs/cli.md#status) groups obligations by result. Use `--format full` to see the source and cited evidence for each one.
 
