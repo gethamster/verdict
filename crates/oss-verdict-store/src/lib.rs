@@ -665,6 +665,11 @@ pub struct ObservedAccept {
     pub first_verdict_id: i64,
     /// The first of the work's accepted verdicts that has a boomerang, if any.
     pub boomerang_verdict_id: Option<i64>,
+    /// The first accepted result across the environments that still count.
+    pub first_at: DateTime<Utc>,
+    /// Earliest correction and latest positive follow-up, by store time.
+    pub corrected_at: Option<DateTime<Utc>>,
+    pub clean_at: Option<DateTime<Utc>>,
 }
 
 /// The newest accepted verdict, in one organization, for files that an

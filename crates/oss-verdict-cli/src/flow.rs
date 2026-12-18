@@ -634,6 +634,50 @@ async fn changed_since(artifact: &Artifact) -> Result<Vec<artifact::Change>> {
         .map_err(|e| Error::Local(format!("comparing the files after the checks: {e}")))?
 }
 
+/// The caller identifies the earlier acceptance. Never infer a correction
+/// from two runs being close together. The second write is idempotent, so
+/// a retry can finish recording a repair after a lost response.
+pub async fn run_repair(api: &Api, p: &Project, opts: &Options, earlier: i64) -> Result<Report> {
+    preflight(
+        api,
+        p,
+        "record a correction",
+        &["outcome:write"],
+        Some(&opts.env),
+    )
+    .await?;
+    let report = run(api, p, opts).await?;
+    if report.exit_code() != EXIT_ACCEPT {
+        return Ok(report);
+    }
+    let correction = report.verdict.id;
+    let body = oss_verdict_server::outcomes::RecordOutcome {
+        tenant: p.tenant.clone(),
+        verdict_id: earlier,
+        corrected_by: Some(correction),
+        label: oss_verdict_store::OutcomeLabel::Boomerang,
+        cites: None,
+        note: None,
+        principal_issuer: "local".into(),
+        principal_subject: "oss-verdict-cli".into(),
+    };
+    let result = api
+        .post("/v1/outcomes", &body, "recording the correction")
+        .await;
+    let written = result.and_then(|w| match w {
+        crate::api::Written::Done(_) => Ok(()),
+        crate::api::Written::Conflict(m) => Err(Error::Usage(m)),
+    });
+    if let Err(e) = written {
+        eprintln!("Verdict {correction} accepted the files. The link to verdict {earlier} is unconfirmed.");
+        return Err(e);
+    }
+    if opts.echo {
+        eprintln!("Verdict {correction} corrects verdict {earlier}.");
+    }
+    Ok(report)
+}
+
 pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     can_run(api, p, opts).await?;
     let ready = frozen(api, p, opts.freeze).await?;

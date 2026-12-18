@@ -10,6 +10,7 @@ pub mod api;
 pub mod artifact;
 pub mod cache;
 pub mod check;
+pub mod compare;
 pub mod contract;
 pub mod demo;
 pub mod extends;

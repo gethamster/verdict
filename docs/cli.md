@@ -9,6 +9,7 @@
 | `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
 | `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
 | `oss-verdict status` | [Groups one contract’s obligations by result](#status). Use `--format full` for sources and evidence or `--format json` for the status object. |
+| `oss-verdict compare BEFORE AFTER` | [Compare observed behavior](#compare-behavior) or run a trusted probe on each version. |
 | `oss-verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
 | `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
@@ -152,6 +153,88 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 - `show --all` prints the same line per contract for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
 - Without `--all`, `freeze`, `run` and `show` are about the standing contract alone, or the file `--contract` names, as before; with `--contract` more than once they are about each of those files, reported in the same way ([several contract files](#several-contract-files)). `--all` with `--contract` is an error (exit 3).
 - Every folder in `.oss-verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.oss-verdict/changes/` are ignored.
+
+## Compare behavior
+
+```sh
+oss-verdict compare before.json after.json
+oss-verdict compare ./old ./new --probe ./observe --json
+```
+
+Use the first command for saved observations. Use the second command to collect observations from two versions. Neither command needs a contract, a database or a service.
+
+### Use a program to collect results
+
+The probe is an executable file that you supply. Verdict calls it twice for each version. It passes the version as one argument. This argument can be a file, a directory or a revision name that your probe understands. The probe selects the inputs. Use the same inputs each time.
+
+For example, this probe reads a JSON catalog that maps each target name to a revision. Save it as `observe` and make it executable.
+
+```python
+#!/usr/bin/env python3
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    catalog = json.load(f)
+print(json.dumps([
+    {"input": target, "output": {"revision": revision}}
+    for target, revision in catalog.items()
+]))
+```
+
+If one file contains `{"linux":"a"}` and the other contains `{"linux":"b"}`, the comparison shows the change for Linux. To compare two programs, have the probe run each program on the same files. Include each result that matters in the output. For example, you can record a count and the displayed rows separately.
+
+Run only trusted probes against safe test data. The probe can access your files and environment. It can have side effects. Verdict removes its own environment variables. It does not provide a sandbox. Each invocation must finish within 60 seconds and write one JSON array to standard output. A nonzero exit stops the comparison. Record a program's expected failure as a field in the output if it is part of the test.
+
+### Use saved observations
+
+Each file contains one capture. For example, save this object as `before.json`.
+
+```json
+{
+  "artifact": "build-42",
+  "environment": "local",
+  "adapter": "catalog-v1",
+  "cases": [
+    {"input": "linux", "observations": [{"revision":"a"}, {"revision":"a"}]}
+  ]
+}
+```
+
+Use the same adapter and environment for the other file. These labels describe the capture. Verdict cannot authenticate the producer of a saved file. Each file or probe result can contain up to 16 MiB of JSON. Use unique object keys and one case per input. Use integers from -9007199254740991 to 9007199254740991 for numbers. For fractional measurements, select a smaller unit.
+
+### Read the comparison
+
+Inputs match by JSON value. Object key order does not matter. Array order matters. Each input must have two or more identical, nonempty output objects on each side. Otherwise the input is unresolved. A missing field differs from a field with a null value.
+
+The text report shows a short example for up to five groups of changed fields. Changes in the same fields can have different causes. The JSON report includes every changed input with its changed fields. Each group has a zero-based `example_index` in `differences`. The shortest array input comes first for example selection. The length of the JSON breaks ties.
+
+Exit 0 means the comparison is complete. Exit 2 means at least one input is unresolved. Exit 3 indicates an error. A difference alone cannot establish a defect. Use an approved requirement to determine the correct behavior. If the requirement is missing, get a decision before you add a test to a new contract version.
+
+## Release requirements
+
+A general requirement can check that the program returns the value in the selected catalog. A release requirement can check that the catalog contains the approved revision for one release. Use the existing fields on that obligation.
+
+```toml
+applicability = "release"
+scope = "2026.12"
+```
+
+The default applicability is `always`. Use `validate` to see release requirements before you freeze the contract. The Markdown reports for `run` and `show` identify these requirements. Use `status --format full` to see their scope. The fields are frozen. A failed mandatory check always rejects the change. No check expires automatically.
+
+To use a release test only on a release, keep its contract outside the standing and change contracts. Freeze and run both contracts for the release. Use [several contract files](#several-contract-files). Keep the general test in the standing contract.
+
+## Record a repair
+
+```sh
+oss-verdict run --fixes 12
+oss-verdict rate --window-days 30
+```
+
+Use the earlier accepted verdict number when you know which work this change corrects. Use one contract and a persistent store. The service must support correction links. A remote caller needs permission to record outcomes.
+
+When the repair passes, Verdict records a boomerang on verdict 12. The citation identifies the verdict for the repair. A failed or undecided run records no correction. The verdict and the link are separate writes. If only the link fails, the CLI reports the accepted verdict number. Repeat the command with the same files to retry the link. The same request cannot record the outcome twice.
+
+The [follow-up report](how-it-works.md#outcomes-and-the-boomerang-rate) separates positive results, corrections and unknown results.
 
 ## Comparing two versions of a contract
 

@@ -145,6 +145,16 @@ fn get_opt<T: DeserializeOwned>(r: &SqliteRow, col: &str) -> Result<Option<T>, S
         .transpose()
 }
 
+fn optional_time(r: &SqliteRow, col: &str) -> Result<Option<DateTime<Utc>>, StoreError> {
+    let text: Option<String> = r.try_get(col).map_err(decode)?;
+    text.map(|s| {
+        DateTime::parse_from_rfc3339(&s)
+            .map(|x| x.with_timezone(&Utc))
+            .map_err(|e| decode(format!("{col}: {e}")))
+    })
+    .transpose()
+}
+
 fn time(r: &SqliteRow, col: &str) -> Result<DateTime<Utc>, StoreError> {
     let text: String = r.try_get(col).map_err(decode)?;
     DateTime::parse_from_rfc3339(&text)
@@ -996,19 +1006,22 @@ impl Store for SqliteStore {
         // first of its accepts that came back, among the verdicts that
         // count. Stamps compare as text.
         let work = format!(
-            "WITH back AS (
-                 SELECT DISTINCT verdict_id FROM outcomes
-                 WHERE tenant_id = ?1 AND label = 'boomerang'),
+            "WITH follow_up AS (
+                 SELECT verdict_id,
+                        min(CASE WHEN label = 'boomerang' THEN recorded_at END) AS corrected_at,
+                        max(CASE WHEN label = 'clean' THEN recorded_at END) AS clean_at
+                 FROM outcomes WHERE tenant_id = ?1 GROUP BY verdict_id),
              work AS (
                  SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
-                        min(back.verdict_id) AS boomerang_id
-                 FROM verdicts v LEFT JOIN back ON back.verdict_id = v.id
+                        min(CASE WHEN f.corrected_at IS NOT NULL THEN v.id END) AS boomerang_id,
+                        min(f.corrected_at) AS corrected_at, max(f.clean_at) AS clean_at
+                 FROM verdicts v LEFT JOIN follow_up f ON f.verdict_id = v.id
                  WHERE v.tenant_id = ?1 AND v.decision = ?2 AND {NEWEST_REVISION}
                  GROUP BY v.contract_id, v.artifact_digest)"
         );
         let before = stamp(&observed_before);
         let accepts = sqlx::query(&format!(
-            "{work} SELECT first_id, boomerang_id FROM work WHERE first_at <= ?3
+            "{work} SELECT first_id, boomerang_id, first_at, corrected_at, clean_at FROM work WHERE first_at <= ?3
              ORDER BY first_at DESC, first_id DESC LIMIT ?4"
         ))
         .bind(tenant_id)
@@ -1023,6 +1036,9 @@ impl Store for SqliteStore {
             Ok(ObservedAccept {
                 first_verdict_id: r.try_get("first_id").map_err(decode)?,
                 boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
+                first_at: time(r, "first_at")?,
+                corrected_at: optional_time(r, "corrected_at")?,
+                clean_at: optional_time(r, "clean_at")?,
             })
         })
         .collect::<Result<_, StoreError>>()?;

@@ -652,49 +652,56 @@ impl Store for MemStore {
         limit: u32,
     ) -> Result<ObservedAccepts, StoreError> {
         self.up()?;
-        let boomerangs: std::collections::HashSet<i64> = self
+        let mut outcomes: HashMap<i64, Vec<_>> = HashMap::new();
+        for o in self
             .outcomes
             .lock()
             .expect("lock")
             .iter()
-            .filter(|o| {
-                o.outcome.tenant_id == tenant_id && o.outcome.label == OutcomeLabel::Boomerang
-            })
-            .map(|o| o.outcome.verdict_id)
-            .collect();
-        // One piece of work per (contract, files): its first accept, and the
-        // first of its accepts that came back, among the verdicts that
-        // count.
-        type Work = (chrono::DateTime<chrono::Utc>, i64, Option<i64>);
-        let mut work: HashMap<(i64, String), Work> = HashMap::new();
+            .filter(|o| o.outcome.tenant_id == tenant_id)
+        {
+            outcomes
+                .entry(o.outcome.verdict_id)
+                .or_default()
+                .push((o.outcome.label, o.recorded_at));
+        }
+        let mut work: HashMap<(i64, String), ObservedAccept> = HashMap::new();
         let verdicts = self.verdicts.lock().expect("lock");
         for v in verdicts.iter() {
             if v.verdict.tenant_id != tenant_id || !v.verdict.accepted() || !counts(&verdicts, v) {
                 continue;
             }
-            let back = boomerangs.contains(&v.id).then_some(v.id);
-            let e = work
+            let a = work
                 .entry((v.verdict.contract_id, v.verdict.artifact_digest.clone()))
-                .or_insert((v.issued_at, v.id, back));
-            e.0 = e.0.min(v.issued_at);
-            e.1 = e.1.min(v.id);
-            e.2 = match (e.2, back) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-        }
-        let mut work: Vec<Work> = work.into_values().collect();
-        work.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        let mut out = ObservedAccepts::default();
-        for (first_at, first_verdict_id, boomerang_verdict_id) in work {
-            if first_at > observed_before {
-                out.pending += 1;
-                out.came_back += i64::from(boomerang_verdict_id.is_some());
-            } else if out.accepts.len() < limit as usize {
-                out.accepts.push(ObservedAccept {
-                    first_verdict_id,
-                    boomerang_verdict_id,
+                .or_insert(ObservedAccept {
+                    first_at: v.issued_at,
+                    first_verdict_id: v.id,
+                    boomerang_verdict_id: None,
+                    corrected_at: None,
+                    clean_at: None,
                 });
+            a.first_at = a.first_at.min(v.issued_at);
+            a.first_verdict_id = a.first_verdict_id.min(v.id);
+            for &(label, at) in outcomes.get(&v.id).into_iter().flatten() {
+                match label {
+                    OutcomeLabel::Boomerang => {
+                        a.boomerang_verdict_id =
+                            Some(v.id.min(a.boomerang_verdict_id.unwrap_or(v.id)));
+                        a.corrected_at = Some(at.min(a.corrected_at.unwrap_or(at)));
+                    }
+                    OutcomeLabel::Clean => a.clean_at = Some(at.max(a.clean_at.unwrap_or(at))),
+                }
+            }
+        }
+        let mut work: Vec<_> = work.into_values().collect();
+        work.sort_by_key(|a| std::cmp::Reverse((a.first_at, a.first_verdict_id)));
+        let mut out = ObservedAccepts::default();
+        for a in work {
+            if a.first_at > observed_before {
+                out.pending += 1;
+                out.came_back += i64::from(a.boomerang_verdict_id.is_some());
+            } else if out.accepts.len() < limit as usize {
+                out.accepts.push(a);
             }
         }
         Ok(out)

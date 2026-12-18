@@ -159,6 +159,12 @@ With credentials:
 
 `POST /v1/attempts`, `POST /v1/evidence` and `POST /v1/verdicts` stay for API callers that record piece by piece.
 
+### Correction links and follow-up
+
+For `POST /v1/outcomes`, the optional integer `corrected_by` identifies the verdict for a repair. Use it with `label: "boomerang"` and no `cites` value. Both verdicts must be the latest accepted revisions of different files in the same project and organization. The repair must have a later verdict ID. The stored citation is `verdict:<id>`. The service checks the references. The caller identifies the causal relationship.
+
+The response to `GET /v1/metrics/boomerang-rate` includes `follow_up`. It contains the counts `held`, `corrected` and `unknown`, and the fractions `coverage`, `lower` and `upper`. See [follow-up at a specific age](how-it-works.md#follow-up-at-a-specific-age). Older services can omit this object.
+
 ### Redoing a verdict
 
 A run can replace the verdict its files already have in an environment. It is how `oss-verdict run --redo` records.

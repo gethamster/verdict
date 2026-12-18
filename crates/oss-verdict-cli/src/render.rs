@@ -114,6 +114,45 @@ fn markdown_with(r: &Report, tails: bool) -> String {
             j.state.as_str(),
         );
     }
+    // This is an explanation of the frozen decision, never a second gate.
+    let releases: Vec<_> = r
+        .judged
+        .iter()
+        .filter(|j| j.obligation.applicability == "release")
+        .collect();
+    if !releases.is_empty() {
+        let _ = writeln!(s, "\nRelease requirements");
+        for j in releases {
+            let scope = j.obligation.scope.trim();
+            let label = if scope.is_empty() {
+                String::new()
+            } else {
+                format!(" for {}", code(scope))
+            };
+            let _ = writeln!(
+                s,
+                "- {}{label} is {}.",
+                code(&j.obligation.id),
+                j.state.as_str()
+            );
+        }
+        let general: Vec<_> = r
+            .judged
+            .iter()
+            .filter(|j| j.obligation.mandatory && j.obligation.applicability == "always")
+            .collect();
+        if !general.is_empty() {
+            let supported = general
+                .iter()
+                .filter(|j| j.state == oss_verdict_schema::verdict::ObligationState::Supported)
+                .count();
+            let _ = writeln!(
+                s,
+                "\nGeneral requirements supported: {supported} of {} mandatory.",
+                general.len()
+            );
+        }
+    }
     if tails {
         s += &output_tails(r);
     }
@@ -279,11 +318,12 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
     let rate = r
         .rate
         .map_or_else(|| "none yet".to_owned(), |f| format!("{:.1}%", f * 100.0));
+    let days = if r.window_days == 1 { "day" } else { "days" };
     let mut out = format!(
         "## Boomerang Rate: {rate}\n\n| | |\n|---|---|\n\
-         | Came back | {} of {} pieces of fully observed work |\n\
-         | Still being observed | {} ({} already came back) |\n\
-         | Counting | the latest {}, watched for {} days |\n",
+         | Came back | {} of {} eligible file sets |\n\
+         | Too recent | {} ({} already came back) |\n\
+         | Counting | up to {} file sets, at least {} {days} old |\n",
         r.boomerangs, r.observed, r.pending, r.came_back, r.last, r.window_days,
     );
     if !r.boomerang_verdict_ids.is_empty() {
@@ -294,10 +334,37 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
             .collect();
         out += &format!("| Verdicts carrying a boomerang | {} |\n", ids.join(", "));
     }
+    if let Some(f) = &r.follow_up {
+        let period = if r.window_days == 0 {
+            "to date".to_string()
+        } else {
+            format!("at {} {days}", r.window_days)
+        };
+        let _ = writeln!(out, "\nFollow-up {period}");
+        if let (Some(coverage), Some(lo), Some(hi)) = (f.coverage, f.lower, f.upper) {
+            let _ = writeln!(
+                out,
+                "Held: {}. Corrected: {}. Unknown: {}.",
+                f.held, f.corrected, f.unknown
+            );
+            let _ = writeln!(out, "Follow-up coverage: {:.1}%.", coverage * 100.);
+            if coverage == 0.0 {
+                let _ = writeln!(out, "No follow-up evidence. Durability is unknown.");
+            } else if f.unknown > 0 {
+                let _ = writeln!(
+                    out,
+                    "Possible share that held: {:.1}% to {:.1}%.",
+                    lo * 100.,
+                    hi * 100.
+                );
+            }
+        } else {
+            out.push_str("No accepted work is old enough for this report.\n");
+        }
+    }
     if !r.traces_linked {
-        out += "\nThis service does not link trace corrections itself: boomerangs \
-                here were recorded by hand, or by a service that reads traces into the \
-                same store.\n";
+        out += "\nTrace linking is off for this service. The report includes corrections \
+                recorded by users and other services in this store.\n";
     }
     out
 }

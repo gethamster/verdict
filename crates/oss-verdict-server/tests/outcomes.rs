@@ -156,6 +156,48 @@ fn label(org: &str, verdict_id: i64, label: &str) -> Value {
 }
 
 #[tokio::test]
+async fn only_a_distinct_later_acceptance_can_identify_a_repair() {
+    let s = Arc::new(MemStore::new());
+    let first = verdict(s.as_ref(), "org", "a", "linux", "accept").await;
+    let other = verdict(s.as_ref(), "org", "a", "mac", "accept").await;
+    let rejected = verdict(s.as_ref(), "org", "b", "linux", "reject").await;
+    let foreign = verdict(s.as_ref(), "other", "b", "linux", "accept").await;
+    let fixed = verdict(s.as_ref(), "org", "c", "linux", "accept").await;
+    let app = oss_verdict_server::app(s.clone());
+    let link = |prior, fix| {
+        let mut v = label("org", prior, "boomerang");
+        v["cites"] = Value::Null;
+        v["corrected_by"] = json!(fix);
+        v
+    };
+    for (key, id, want) in [
+        ("self", first.id, 400),
+        ("same", other.id, 400),
+        ("failed", rejected.id, 400),
+        ("foreign", foreign.id, 404),
+    ] {
+        assert_eq!(post(&app, key, link(first.id, id)).await.0, want);
+    }
+    assert_eq!(post(&app, "reverse", link(fixed.id, first.id)).await.0, 400);
+    let mut invalid = link(first.id, fixed.id);
+    invalid["label"] = json!("clean");
+    assert_eq!(post(&app, "clean", invalid).await.0, 400);
+    assert!(s
+        .outcomes_for_verdict("org", first.id)
+        .await
+        .unwrap()
+        .is_empty());
+    let (code, entry) = post(&app, "repair", link(first.id, fixed.id)).await;
+    assert_eq!(code, 202, "{entry}");
+    assert_eq!(entry["cites"], format!("verdict:{}", fixed.id));
+    assert_eq!(post(&app, "repair", link(first.id, fixed.id)).await.0, 200);
+    assert_eq!(
+        s.outcomes_for_verdict("org", first.id).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn people_label_accepted_work_and_the_rate_counts_it() {
     let s = Arc::new(MemStore::new());
     let a = verdict(s.as_ref(), "org", "sha256:a", "linux", "accept").await;
@@ -231,6 +273,10 @@ async fn people_label_accepted_work_and_the_rate_counts_it() {
         "{rate}"
     );
     assert_eq!(rate["rate"].as_f64(), Some(0.5));
+    assert_eq!(
+        rate["follow_up"],
+        json!({"corrected":1,"held":1,"unknown":0,"coverage":1.0,"lower":0.5,"upper":0.5})
+    );
     assert_eq!(
         rate["boomerang_verdict_ids"],
         json!([a_mac.id]),
@@ -460,7 +506,10 @@ async fn postgres_links_a_trace_correction_once() {
         rate.accepts,
         [oss_verdict_store::ObservedAccept {
             first_verdict_id: accepted.id,
-            boomerang_verdict_id: Some(accepted.id)
+            boomerang_verdict_id: Some(accepted.id),
+            first_at: accepted.issued_at,
+            corrected_at: Some(o[0].recorded_at),
+            clean_at: None,
         }]
     );
 }

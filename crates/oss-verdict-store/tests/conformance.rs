@@ -711,24 +711,28 @@ async fn redos(s: &S) {
         .await
         .unwrap()
         .verdict;
-    s.insert_outcome(NewOutcome {
-        tenant_id: org.into(),
-        verdict_id: accepted.id,
-        label: OutcomeLabel::Boomerang,
-        source: OutcomeSource::Manual,
-        cites: None,
-        note: None,
-        trace_event_id: None,
-        principal_issuer: "i".into(),
-        principal_subject: "s".into(),
-    })
-    .await
-    .unwrap();
+    let returned = s
+        .insert_outcome(NewOutcome {
+            tenant_id: org.into(),
+            verdict_id: accepted.id,
+            label: OutcomeLabel::Boomerang,
+            source: OutcomeSource::Manual,
+            cites: None,
+            note: None,
+            trace_event_id: None,
+            principal_issuer: "i".into(),
+            principal_subject: "s".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         observed().await,
         [ObservedAccept {
             first_verdict_id: accepted.id,
-            boomerang_verdict_id: Some(accepted.id)
+            boomerang_verdict_id: Some(accepted.id),
+            first_at: accepted.issued_at,
+            corrected_at: Some(returned.recorded_at),
+            clean_at: None,
         }]
     );
     assert_eq!(linked().await, [accepted.id]);
@@ -755,6 +759,9 @@ async fn redos(s: &S) {
         observed().await,
         [ObservedAccept {
             first_verdict_id: again.id,
+            first_at: again.issued_at,
+            corrected_at: None,
+            clean_at: None,
             boomerang_verdict_id: None
         }]
     );
@@ -976,14 +983,15 @@ async fn outcomes(s: &S) {
         .await
         .unwrap();
     // The boomerang lands on the other environment's verdict of the same work.
-    s.insert_outcome(outcome(
-        accepted_elsewhere.id,
-        OutcomeLabel::Boomerang,
-        OutcomeSource::Trace,
-        Some("ev1"),
-    ))
-    .await
-    .unwrap();
+    let returned = s
+        .insert_outcome(outcome(
+            accepted_elsewhere.id,
+            OutcomeLabel::Boomerang,
+            OutcomeSource::Trace,
+            Some("ev1"),
+        ))
+        .await
+        .unwrap();
     conflict(
         s.insert_outcome(outcome(
             accepted.id,
@@ -1055,7 +1063,7 @@ async fn outcomes(s: &S) {
     );
     assert_eq!(
         s.outcomes_for_verdict(org, accepted.id).await.unwrap(),
-        vec![manual],
+        vec![manual.clone()],
         "exactly as stored"
     );
 
@@ -1064,14 +1072,15 @@ async fn outcomes(s: &S) {
     let mut later = verdict(org, c.id, "c", vec![]);
     later.artifact_digest = "sha256:later".into();
     let later = s.insert_verdict(later).await.unwrap();
-    s.insert_outcome(outcome(
-        later.id,
-        OutcomeLabel::Clean,
-        OutcomeSource::Manual,
-        None,
-    ))
-    .await
-    .unwrap();
+    let clean = s
+        .insert_outcome(outcome(
+            later.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
     let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
     let o = s.observed_accepts(org, week_ago, 1).await.unwrap();
     assert_eq!(
@@ -1094,10 +1103,16 @@ async fn outcomes(s: &S) {
         [
             ObservedAccept {
                 first_verdict_id: later.id,
+                first_at: later.issued_at,
+                corrected_at: None,
+                clean_at: Some(clean.recorded_at),
                 boomerang_verdict_id: None
             },
             ObservedAccept {
                 first_verdict_id: accepted.id,
+                first_at: accepted.issued_at,
+                corrected_at: Some(returned.recorded_at),
+                clean_at: Some(manual.recorded_at),
                 boomerang_verdict_id: Some(accepted_elsewhere.id)
             },
         ],
@@ -1109,6 +1124,9 @@ async fn outcomes(s: &S) {
         s.observed_accepts(org, soon, 1).await.unwrap().accepts,
         [ObservedAccept {
             first_verdict_id: later.id,
+            first_at: later.issued_at,
+            corrected_at: None,
+            clean_at: Some(clean.recorded_at),
             boomerang_verdict_id: None
         }],
         "the newest, and a clean label is not a boomerang"

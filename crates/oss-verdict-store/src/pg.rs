@@ -916,18 +916,21 @@ impl Store for PgStore {
         // first of its accepts that came back, among the verdicts that
         // count.
         let work = format!(
-            "WITH back AS (
-                 SELECT DISTINCT verdict_id FROM oss_verdict.outcomes
-                 WHERE tenant_id = $1 AND label = 'boomerang'),
+            "WITH follow_up AS (
+                 SELECT verdict_id,
+                        min(CASE WHEN label = 'boomerang' THEN recorded_at END) AS corrected_at,
+                        max(CASE WHEN label = 'clean' THEN recorded_at END) AS clean_at
+                 FROM oss_verdict.outcomes WHERE tenant_id = $1 GROUP BY verdict_id),
              work AS (
                  SELECT min(v.issued_at) AS first_at, min(v.id) AS first_id,
-                        min(back.verdict_id) AS boomerang_id
-                 FROM oss_verdict.verdicts v LEFT JOIN back ON back.verdict_id = v.id
+                        min(CASE WHEN f.corrected_at IS NOT NULL THEN v.id END) AS boomerang_id,
+                        min(f.corrected_at) AS corrected_at, max(f.clean_at) AS clean_at
+                 FROM oss_verdict.verdicts v LEFT JOIN follow_up f ON f.verdict_id = v.id
                  WHERE v.tenant_id = $1 AND v.decision = $2 AND {NEWEST_REVISION}
                  GROUP BY v.contract_id, v.artifact_digest)"
         );
         let accepts = sqlx::query(&format!(
-            "{work} SELECT first_id, boomerang_id FROM work WHERE first_at <= $3
+            "{work} SELECT first_id, boomerang_id, first_at, corrected_at, clean_at FROM work WHERE first_at <= $3
              ORDER BY first_at DESC, first_id DESC LIMIT $4"
         ))
         .bind(tenant_id)
@@ -942,6 +945,9 @@ impl Store for PgStore {
             Ok(ObservedAccept {
                 first_verdict_id: r.try_get("first_id").map_err(decode)?,
                 boomerang_verdict_id: r.try_get("boomerang_id").map_err(decode)?,
+                first_at: r.try_get("first_at").map_err(decode)?,
+                corrected_at: r.try_get("corrected_at").map_err(decode)?,
+                clean_at: r.try_get("clean_at").map_err(decode)?,
             })
         })
         .collect::<Result<_, StoreError>>()?;
