@@ -150,6 +150,8 @@ printf '[{"input":"open","output":{"revision":"%s"}}]\n' "$1"
         serde_json::from_str::<Value>(&r.stdout).unwrap()["changed"],
         1
     );
+    fs::write(&path, "#!/bin/sh\necho '[[1,{\"v\":1}]]'\n").unwrap();
+    invoke(&d, &["compare", "a", "b", "--probe", "test probe"], 3).await;
     fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
     invoke(&d, &["compare", "a", "b", "--probe", "test probe"], 3).await;
 }
@@ -166,7 +168,10 @@ async fn release_labels_explain_the_failure_but_never_skip_it() {
     assert!(invoke(&d, &["validate"], 0).await.contains("January"));
     invoke(&d, &["freeze", "--server", &server], 0).await;
     let text = invoke(&d, &["run", "--server", &server], 1).await;
-    assert!(text.contains("January") && text.contains("1 of 1 mandatory"));
+    assert!(
+        text.contains("for `January` is contradicted.") && text.contains("1 of 1 mandatory"),
+        "{text}"
+    );
     let s = invoke(&d, &["status", "--format", "full", "--server", &server], 1).await;
     assert!(s.contains("January") && s.contains("release"));
     fs::write(d.join(FILE), contract.replace("January", "February")).unwrap();
@@ -203,4 +208,56 @@ async fn linking_requires_a_distinct_accepted_repair_and_is_safe_to_retry() {
     assert_eq!(result["came_back"], 1);
     assert!(result["follow_up"]["lower"].is_null());
     invoke(&d, &["run", "--fixes", "1", "--store", "memory"], 3).await;
+}
+
+#[tokio::test]
+async fn positional_records_are_invalid_but_inputs_keep_their_shape() {
+    let d = temp("named-only");
+    let out = json!({"ok":true});
+    let nested = json!([[1], 2]);
+    let full = capture(json!([
+        example(nested.clone(), out.clone()),
+        example(json!([1, 2]), out.clone())
+    ]));
+    save(&d, "a", full.clone());
+    for bad in [
+        json!(["revision A", "example/1", "test", full["cases"]]),
+        capture(json!([[nested, [out, out]]])),
+    ] {
+        save(&d, "b", bad);
+        invoke(&d, &["compare", "a", "b"], 3).await;
+    }
+    let mut other = full;
+    other["cases"][0]["observations"] = json!([{"ok":false},{"ok":false}]);
+    save(&d, "b", other);
+    let report: Value =
+        serde_json::from_str(&invoke(&d, &["compare", "a", "b", "--json"], 0).await).unwrap();
+    assert_eq!(report["differences"][0]["input"], nested);
+    assert_eq!(report["unchanged"], 1);
+}
+
+#[tokio::test]
+async fn expectations_expose_stale_results_and_noise_stays_unresolved() {
+    let d = temp("catalog");
+    let stable = |matches: bool| {
+        example(
+            json!("release"),
+            json!({"answer":"old","matches_catalog":matches}),
+        )
+    };
+    let noisy = json!({"input":"clock","observations":[{"answer":"old","elapsed":1},{"answer":"old","elapsed":2}]});
+    save(&d, "before", capture(json!([stable(true), noisy])));
+    save(&d, "after", capture(json!([stable(false), noisy])));
+    let r: Value =
+        serde_json::from_str(&invoke(&d, &["compare", "before", "after", "--json"], 2).await)
+            .unwrap();
+    assert_eq!(
+        r["differences"],
+        json!([{"input":"release","before":{"matches_catalog":true},"after":{"matches_catalog":false}}])
+    );
+    assert_eq!(r["unresolved"][0]["input"], "clock");
+    assert_eq!(
+        r["unresolved"][0]["reason"],
+        "missing_or_inconsistent_output"
+    );
 }

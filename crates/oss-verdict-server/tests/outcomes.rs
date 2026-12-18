@@ -191,6 +191,14 @@ async fn only_a_distinct_later_acceptance_can_identify_a_repair() {
     assert_eq!(code, 202, "{entry}");
     assert_eq!(entry["cites"], format!("verdict:{}", fixed.id));
     assert_eq!(post(&app, "repair", link(first.id, fixed.id)).await.0, 200);
+    let (_, same) = post(&app, "another-key", link(first.id, fixed.id)).await;
+    assert_eq!(entry["id"], same["id"]);
+    let (_, rate) = get(&app, "/v1/metrics/boomerang-rate?tenant=org&window_days=30").await;
+    assert_eq!(
+        rate["history"],
+        json!({"reports":1,"corrected_acceptances":1,"manual":1,"trace":0})
+    );
+    assert_eq!(rate["follow_up"]["coverage"], Value::Null);
     assert_eq!(
         s.outcomes_for_verdict("org", first.id).await.unwrap().len(),
         1

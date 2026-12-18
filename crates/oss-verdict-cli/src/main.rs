@@ -137,8 +137,9 @@ enum Command {
         /// before any check, with exit 3
         #[arg(long, value_name = "REV", requires = "all")]
         base: Option<String>,
-        /// If this repair passes, record a correction on the earlier accepted
-        /// verdict in the same project. Use one contract and a persistent store.
+        /// If this run passes, declare a repair of an earlier acceptance in
+        /// the same project. A link records a claim. To retry only the link,
+        /// use outcome VERDICT boomerang --corrected-by REPAIR.
         #[arg(long, value_name = "VERDICT", value_parser = verdict_number, conflicts_with = "all")]
         fixes: Option<i64>,
         /// Do not show progress or check output
@@ -404,6 +405,10 @@ enum Command {
         verdict: i64,
         #[arg(value_enum)]
         label: Label,
+        /// Declare an accepted repair by its verdict ID. Use with boomerang.
+        /// This retries only the original link, without running any checks.
+        #[arg(long, value_name = "REPAIR", value_parser = verdict_number, conflicts_with_all = ["cites", "note"])]
+        corrected_by: Option<i64>,
         /// What it cites, for example a decision or an issue URL
         #[arg(long, value_name = "TEXT")]
         cites: Option<String>,
@@ -1162,17 +1167,24 @@ async fn run(command: Command) -> Result<i32> {
         Command::Outcome {
             verdict,
             label,
+            corrected_by,
             cites,
             note,
             records,
         } => {
-            let api = Place::choose(records.place.store, records.place.server)?
-                .connect()
-                .await?;
+            let place = Place::choose(records.place.store, records.place.server)?;
+            if corrected_by.is_some()
+                && (!matches!(label, Label::Boomerang) || place.keeps_nothing())
+            {
+                return Err(Error::Usage(
+                    "--corrected-by requires boomerang and a persistent store".into(),
+                ));
+            }
+            let api = place.connect().await?;
             let body = oss_verdict_server::outcomes::RecordOutcome {
                 tenant: records.tenant,
                 verdict_id: verdict,
-                corrected_by: None,
+                corrected_by,
                 label: match label {
                     Label::Boomerang => oss_verdict_store::OutcomeLabel::Boomerang,
                     Label::Clean => oss_verdict_store::OutcomeLabel::Clean,
@@ -1204,10 +1216,16 @@ async fn run(command: Command) -> Result<i32> {
                     } else {
                         ""
                     };
-                    println!(
-                        "verdict {verdict}: {} {already}recorded",
-                        body.label.as_str()
-                    );
+                    if let Some(id) = corrected_by {
+                        println!(
+                            "verdict {verdict}: declared repair by verdict {id} {already}recorded"
+                        );
+                    } else {
+                        println!(
+                            "verdict {verdict}: {} {already}recorded",
+                            body.label.as_str()
+                        );
+                    }
                     Ok(0)
                 }
                 oss_verdict_cli::api::Written::Conflict(m) => Err(Error::Usage(m)),

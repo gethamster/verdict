@@ -362,6 +362,16 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
             out.push_str("No accepted work is old enough for this report.\n");
         }
     }
+    if let Some(h) = &r.history {
+        let _ = writeln!(
+            out,
+            "\nCorrection history (all time, including replaced verdicts)\nReports: {} ({} manual, {} from traces). Distinct accepted verdicts with reports: {}.",
+            h.reports, h.manual, h.trace, h.corrected_acceptances
+        );
+        if h.reports > 0 {
+            out.push_str("A report alone does not demonstrate a fix.\n");
+        }
+    }
     if !r.traces_linked {
         out += "\nTrace linking is off for this service. The report includes corrections \
                 recorded by users and other services in this store.\n";

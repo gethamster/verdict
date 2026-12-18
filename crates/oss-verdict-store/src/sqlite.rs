@@ -568,6 +568,85 @@ impl SqliteStore {
     }
 }
 
+async fn write_outcome<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    o: NewOutcome,
+) -> Result<StoredOutcome, StoreError> {
+    let recorded_at = now();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO outcomes
+                 (tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                  principal_issuer, principal_subject, recorded_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             WHERE EXISTS (SELECT 1 FROM verdicts
+                           WHERE tenant_id = ?1 AND id = ?2 AND decision = ?11)
+             ON CONFLICT (trace_event_id) DO NOTHING
+             RETURNING id",
+    )
+    .bind(&o.tenant_id)
+    .bind(o.verdict_id)
+    .bind(o.label.as_str())
+    .bind(o.source.as_str())
+    .bind(&o.cites)
+    .bind(&o.note)
+    .bind(&o.trace_event_id)
+    .bind(&o.principal_issuer)
+    .bind(&o.principal_subject)
+    .bind(stamp(&recorded_at))
+    .bind(ACCEPT)
+    .fetch_optional(executor)
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        StoreError::Conflict(
+            "outcome references no accepted verdict in its organization, \
+                 or its trace event is already recorded"
+                .into(),
+        )
+    })?;
+    Ok(StoredOutcome {
+        id,
+        outcome: o,
+        recorded_at,
+    })
+}
+
+async fn read_outcomes<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    tenant_id: &str,
+    verdict_id: i64,
+) -> Result<Vec<StoredOutcome>, StoreError> {
+    sqlx::query(
+        "SELECT id, tenant_id, verdict_id, label, source, cites, note, trace_event_id,
+                    principal_issuer, principal_subject, recorded_at
+             FROM outcomes WHERE tenant_id = ? AND verdict_id = ? ORDER BY id",
+    )
+    .bind(tenant_id)
+    .bind(verdict_id)
+    .fetch_all(executor)
+    .await
+    .map_err(unavailable)?
+    .iter()
+    .map(|r| {
+        Ok(StoredOutcome {
+            id: r.try_get("id").map_err(decode)?,
+            outcome: NewOutcome {
+                tenant_id: r.try_get("tenant_id").map_err(decode)?,
+                verdict_id: r.try_get("verdict_id").map_err(decode)?,
+                label: OutcomeLabel::parse(r.try_get("label").map_err(decode)?)?,
+                source: OutcomeSource::parse(r.try_get("source").map_err(decode)?)?,
+                cites: r.try_get("cites").map_err(decode)?,
+                note: r.try_get("note").map_err(decode)?,
+                trace_event_id: r.try_get("trace_event_id").map_err(decode)?,
+                principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
+                principal_subject: r.try_get("principal_subject").map_err(decode)?,
+            },
+            recorded_at: time(r, "recorded_at")?,
+        })
+    })
+    .collect()
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn change_verdicts(&self, b: &crate::ChangeVerdict) -> Result<Vec<i64>, StoreError> {
@@ -921,43 +1000,7 @@ impl Store for SqliteStore {
     }
 
     async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError> {
-        let recorded_at = now();
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO outcomes
-                 (tenant_id, verdict_id, label, source, cites, note, trace_event_id,
-                  principal_issuer, principal_subject, recorded_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-             WHERE EXISTS (SELECT 1 FROM verdicts
-                           WHERE tenant_id = ?1 AND id = ?2 AND decision = ?11)
-             ON CONFLICT (trace_event_id) DO NOTHING
-             RETURNING id",
-        )
-        .bind(&o.tenant_id)
-        .bind(o.verdict_id)
-        .bind(o.label.as_str())
-        .bind(o.source.as_str())
-        .bind(&o.cites)
-        .bind(&o.note)
-        .bind(&o.trace_event_id)
-        .bind(&o.principal_issuer)
-        .bind(&o.principal_subject)
-        .bind(stamp(&recorded_at))
-        .bind(ACCEPT)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(write_err)?
-        .ok_or_else(|| {
-            StoreError::Conflict(
-                "outcome references no accepted verdict in its organization, \
-                 or its trace event is already recorded"
-                    .into(),
-            )
-        })?;
-        Ok(StoredOutcome {
-            id,
-            outcome: o,
-            recorded_at,
-        })
+        write_outcome(&self.pool, o).await
     }
 
     async fn outcomes_for_verdict(
@@ -965,35 +1008,63 @@ impl Store for SqliteStore {
         tenant_id: &str,
         verdict_id: i64,
     ) -> Result<Vec<StoredOutcome>, StoreError> {
-        sqlx::query(
-            "SELECT id, tenant_id, verdict_id, label, source, cites, note, trace_event_id,
-                    principal_issuer, principal_subject, recorded_at
-             FROM outcomes WHERE tenant_id = ? AND verdict_id = ? ORDER BY id",
+        read_outcomes(&self.pool, tenant_id, verdict_id).await
+    }
+
+    async fn declare_repair(
+        &self,
+        mut o: NewOutcome,
+        correction: i64,
+    ) -> Result<StoredOutcome, StoreError> {
+        crate::prepare_repair(&mut o, correction)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(unavailable)?;
+
+        let eligible: bool = sqlx::query_scalar(&format!(
+            "SELECT count(*) = 2 AND count(DISTINCT v.artifact_digest) = 2
+                    AND count(DISTINCT c.project_id) = 1
+             FROM verdicts v JOIN eval_contracts c ON c.id = v.contract_id
+             WHERE v.tenant_id = ?1 AND v.id IN (?2,?3) AND v.decision='accept' AND {NEWEST_REVISION}"
+        )).bind(&o.tenant_id).bind(o.verdict_id).bind(correction)
+          .fetch_one(&mut *tx).await.map_err(unavailable)?;
+        if !eligible {
+            return Err(StoreError::Conflict(crate::INVALID_REPAIR.into()));
+        }
+        let existing = read_outcomes(&mut *tx, &o.tenant_id, o.verdict_id)
+            .await?
+            .into_iter()
+            .find(|row| row.outcome.same_repair(&o));
+        let stored = match existing {
+            Some(row) => row.replay_repair(&o)?,
+            None => write_outcome(&mut *tx, o).await?,
+        };
+        tx.commit().await.map_err(unavailable)?;
+        Ok(stored)
+    }
+
+    async fn correction_history(
+        &self,
+        tenant: &str,
+    ) -> Result<crate::CorrectionHistory, StoreError> {
+        let (reports, corrected_acceptances, manual, trace): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT verdict_id),
+                    count(CASE WHEN source='manual' THEN 1 END),
+                    count(CASE WHEN source='trace' THEN 1 END)
+             FROM outcomes WHERE tenant_id=?1 AND label='boomerang'",
         )
-        .bind(tenant_id)
-        .bind(verdict_id)
-        .fetch_all(&self.pool)
+        .bind(tenant)
+        .fetch_one(&self.pool)
         .await
-        .map_err(unavailable)?
-        .iter()
-        .map(|r| {
-            Ok(StoredOutcome {
-                id: r.try_get("id").map_err(decode)?,
-                outcome: NewOutcome {
-                    tenant_id: r.try_get("tenant_id").map_err(decode)?,
-                    verdict_id: r.try_get("verdict_id").map_err(decode)?,
-                    label: OutcomeLabel::parse(r.try_get("label").map_err(decode)?)?,
-                    source: OutcomeSource::parse(r.try_get("source").map_err(decode)?)?,
-                    cites: r.try_get("cites").map_err(decode)?,
-                    note: r.try_get("note").map_err(decode)?,
-                    trace_event_id: r.try_get("trace_event_id").map_err(decode)?,
-                    principal_issuer: r.try_get("principal_issuer").map_err(decode)?,
-                    principal_subject: r.try_get("principal_subject").map_err(decode)?,
-                },
-                recorded_at: time(r, "recorded_at")?,
-            })
+        .map_err(unavailable)?;
+        Ok(crate::CorrectionHistory {
+            reports,
+            corrected_acceptances,
+            manual,
+            trace,
         })
-        .collect()
     }
 
     async fn observed_accepts(

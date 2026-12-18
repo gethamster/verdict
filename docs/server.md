@@ -161,9 +161,9 @@ With credentials:
 
 ### Correction links and follow-up
 
-For `POST /v1/outcomes`, the optional integer `corrected_by` identifies the verdict for a repair. Use it with `label: "boomerang"` and no `cites` value. Both verdicts must be the latest accepted revisions of different files in the same project and organization. The repair must have a later verdict ID. The stored citation is `verdict:<id>`. The service checks the references. The caller identifies the causal relationship.
+For `POST /v1/outcomes`, the optional integer `corrected_by` identifies the verdict for a repair. Use it with `label: "boomerang"` and no `cites` value. Both verdicts must be the latest accepted revisions of different files in the same project and organization. The repair must have a later verdict ID. The stored citation is `verdict:<id>`. The service validates and records the declaration atomically. A concurrent recheck cannot supersede a verdict between validation and insertion. Replaying the same link with another idempotency key does not add a second outcome. The caller declares the relationship. The service does not verify that the change fixed the defect.
 
-The response to `GET /v1/metrics/boomerang-rate` includes `follow_up`. It contains the counts `held`, `corrected` and `unknown`, and the fractions `coverage`, `lower` and `upper`. See [follow-up at a specific age](how-it-works.md#follow-up-at-a-specific-age). Older services can omit this object.
+The response to `GET /v1/metrics/boomerang-rate` includes `follow_up`. It contains the counts `held`, `corrected` and `unknown`, and the fractions `coverage`, `lower` and `upper`. See [follow-up at a specific age](how-it-works.md#follow-up-at-a-specific-age). The separate `history` object counts all correction reports for this tenant, including outcomes on superseded revisions. It reports `reports`, `corrected_acceptances` (distinct original verdict IDs), `manual` and `trace`. Neither `last` nor `window_days` limits history. Older services can omit either object.
 
 ### Redoing a verdict
 

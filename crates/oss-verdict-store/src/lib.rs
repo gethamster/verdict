@@ -558,6 +558,54 @@ pub struct StoredRun {
     pub verdict: StoredVerdict,
 }
 
+/// All correction reports in an organization, including superseded acceptances.
+/// These are reported outcomes. They do not prove delivery or causality.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionHistory {
+    pub reports: i64,
+    pub corrected_acceptances: i64,
+    pub manual: i64,
+    pub trace: i64,
+}
+
+pub(crate) fn prepare_repair(o: &mut NewOutcome, correction: i64) -> Result<(), StoreError> {
+    if o.source != OutcomeSource::Manual
+        || o.label != OutcomeLabel::Boomerang
+        || o.trace_event_id.is_some()
+        || o.cites.is_some()
+        || correction <= o.verdict_id
+    {
+        return Err(StoreError::Conflict("invalid repair declaration".into()));
+    }
+    o.cites = Some(format!("verdict:{correction}"));
+    Ok(())
+}
+
+impl NewOutcome {
+    pub(crate) fn same_repair(&self, other: &Self) -> bool {
+        self.tenant_id == other.tenant_id
+            && self.verdict_id == other.verdict_id
+            && self.source == other.source
+            && self.label == other.label
+            && self.cites == other.cites
+    }
+}
+
+impl StoredOutcome {
+    fn replay_repair(self, requested: &NewOutcome) -> Result<Self, StoreError> {
+        if &self.outcome == requested {
+            Ok(self)
+        } else {
+            Err(StoreError::Conflict(
+                "this pair already has a repair declaration with different details".into(),
+            ))
+        }
+    }
+}
+
+pub(crate) const INVALID_REPAIR: &str =
+    "a repair needs two current acceptances of different files in the same project";
+
 /// What happened to accepted work afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -834,6 +882,15 @@ pub trait Store: Send + Sync + 'static {
     /// verdict outside the organization or one that did not accept is a
     /// `Conflict`, and so is a trace event already recorded anywhere.
     async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError>;
+    /// Validate both current verdicts and record the declaration atomically.
+    /// An identical pair is stored at most once, even across request keys.
+    async fn declare_repair(
+        &self,
+        outcome: NewOutcome,
+        correction: i64,
+    ) -> Result<StoredOutcome, StoreError>;
+    /// Report history independently of the active revision and observation window.
+    async fn correction_history(&self, tenant: &str) -> Result<CorrectionHistory, StoreError>;
     /// One verdict's outcomes, oldest first.
     async fn outcomes_for_verdict(
         &self,

@@ -629,6 +629,68 @@ impl Store for MemStore {
         Ok(s)
     }
 
+    async fn declare_repair(
+        &self,
+        mut o: NewOutcome,
+        correction: i64,
+    ) -> Result<StoredOutcome, StoreError> {
+        self.up()?;
+        crate::prepare_repair(&mut o, correction)?;
+        // Match record_run's lock order. Neither verdict can be replaced
+        // between this check and the append.
+        let contracts = self.contracts.lock().expect("lock");
+        let verdicts = self.verdicts.lock().expect("lock");
+        let target = |id| {
+            let v = verdicts.iter().find(|v| {
+                v.id == id
+                    && v.verdict.tenant_id == o.tenant_id
+                    && v.verdict.accepted()
+                    && counts(&verdicts, v)
+            })?;
+            let contract = contracts.iter().find(|c| c.id == v.verdict.contract_id)?;
+            Some((&contract.contract.key.project, &v.verdict.artifact_digest))
+        };
+        match (target(o.verdict_id), target(correction)) {
+            (Some((a, x)), Some((b, y))) if a == b && x != y => {}
+            _ => return Err(StoreError::Conflict(crate::INVALID_REPAIR.into())),
+        }
+        let mut all = self.outcomes.lock().expect("lock");
+        if let Some(row) = all.iter().find(|row| row.outcome.same_repair(&o)) {
+            return row.clone().replay_repair(&o);
+        }
+        let row = StoredOutcome {
+            id: all.len() as i64 + 1,
+            outcome: o,
+            recorded_at: chrono::Utc::now(),
+        };
+        all.push(row.clone());
+        Ok(row)
+    }
+
+    async fn correction_history(
+        &self,
+        tenant: &str,
+    ) -> Result<crate::CorrectionHistory, StoreError> {
+        self.up()?;
+        let mut history = crate::CorrectionHistory::default();
+        let mut ids = std::collections::HashSet::new();
+        let all = self.outcomes.lock().expect("lock");
+        for row in all
+            .iter()
+            .map(|s| &s.outcome)
+            .filter(|o| o.tenant_id == tenant && o.label == OutcomeLabel::Boomerang)
+        {
+            ids.insert(row.verdict_id);
+            history.reports += 1;
+            match row.source {
+                OutcomeSource::Manual => history.manual += 1,
+                OutcomeSource::Trace => history.trace += 1,
+            }
+        }
+        history.corrected_acceptances = ids.len() as i64;
+        Ok(history)
+    }
+
     async fn outcomes_for_verdict(
         &self,
         tenant_id: &str,

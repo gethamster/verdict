@@ -670,10 +670,11 @@ pub async fn run_repair(api: &Api, p: &Project, opts: &Options, earlier: i64) ->
     });
     if let Err(e) = written {
         eprintln!("Verdict {correction} accepted the files. The link to verdict {earlier} is unconfirmed.");
+        eprintln!("Retry only the link with the same store or server and tenant: oss-verdict outcome {earlier} boomerang --corrected-by {correction}");
         return Err(e);
     }
     if opts.echo {
-        eprintln!("Verdict {correction} corrects verdict {earlier}.");
+        eprintln!("Declared repair of verdict {earlier} by verdict {correction}. The link alone does not verify the fix.");
     }
     Ok(report)
 }

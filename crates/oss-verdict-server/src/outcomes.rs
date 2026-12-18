@@ -67,74 +67,45 @@ pub async fn record(
             &rid.0,
         ));
     }
-    let cites = if let Some(id) = req.corrected_by {
-        let bad = |msg| ApiError::bad_request(msg, &rid.0);
-        if req.label != OutcomeLabel::Boomerang || req.cites.is_some() {
-            return Err(bad(
+    let outcome = NewOutcome {
+        tenant_id: req.tenant,
+        verdict_id: req.verdict_id,
+        label: req.label,
+        source: OutcomeSource::Manual,
+        cites: req.cites,
+        note: req.note,
+        trace_event_id: None,
+        principal_issuer: req.principal_issuer,
+        principal_subject: req.principal_subject,
+    };
+    let stored = if let Some(id) = req.corrected_by {
+        if outcome.label != OutcomeLabel::Boomerang || outcome.cites.is_some() {
+            return Err(ApiError::bad_request(
                 "corrected_by requires a boomerang without a separate citation",
+                &rid.0,
             ));
         }
-        let fix = st
+        // Preserve the tenant-scoped 404. Only the store decides whether
+        // these verdicts are still eligible when the link is written.
+        if st
             .store
-            .get_verdict_by_id(&req.tenant, id)
+            .get_verdict_by_id(&outcome.tenant_id, id)
             .await
             .map_err(err)?
-            .ok_or_else(|| ApiError::not_found("no such correction verdict", &rid.0))?;
-        if !fix.verdict.accepted()
-            || fix.id <= v.id
-            || fix.verdict.artifact_digest == v.verdict.artifact_digest
+            .is_none()
         {
-            return Err(bad(
-                "the correction must be a later acceptance of different files",
-            ));
+            return Err(ApiError::not_found("no such correction verdict", &rid.0));
         }
-        let mut project = None;
-        for target in [&v, &fix] {
-            let record = &target.verdict;
-            let contract = st
-                .store
-                .get_contract_by_id(&req.tenant, record.contract_id)
-                .await
-                .map_err(err)?
-                .ok_or_else(|| bad("the verdict has no contract"))?;
-            let key = &contract.contract.key;
-            if project.as_ref().is_some_and(|p| p != &key.project) {
-                return Err(bad("the two verdicts must belong to the same project"));
-            }
-            project = Some(key.project.clone());
-            let latest = st
-                .store
-                .get_verdict(
-                    key,
-                    &record.artifact_digest,
-                    &record.environment_id,
-                    &record.evaluator_version,
-                )
-                .await
-                .map_err(err)?;
-            if latest.is_none_or(|last| last.id != target.id) {
-                return Err(bad("the verdict has a newer revision"));
-            }
-        }
-        Some(format!("verdict:{id}"))
+        st.store
+            .declare_repair(outcome, id)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict(m) => ApiError::bad_request(m, &rid.0),
+                other => err(other),
+            })?
     } else {
-        req.cites
+        st.store.insert_outcome(outcome).await.map_err(err)?
     };
-    let stored = st
-        .store
-        .insert_outcome(NewOutcome {
-            tenant_id: req.tenant,
-            verdict_id: req.verdict_id,
-            label: req.label,
-            source: OutcomeSource::Manual,
-            cites,
-            note: req.note,
-            trace_event_id: None,
-            principal_issuer: req.principal_issuer,
-            principal_subject: req.principal_subject,
-        })
-        .await
-        .map_err(err)?;
     Ok(Json(stored))
 }
 
@@ -217,6 +188,9 @@ pub struct BoomerangRate {
     /// Whether this service turns trace corrections into boomerangs itself.
     /// Boomerangs another service linked in the same store count either way.
     pub traces_linked: bool,
+    /// Independent of --last, --window-days and later verdict revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<oss_verdict_store::CorrectionHistory>,
     /// Older services return only the lifetime boomerang counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<FollowUp>,
@@ -337,7 +311,13 @@ pub async fn boomerang_rate(
         .filter_map(|a| a.boomerang_verdict_id)
         .collect();
     let boomerangs = boomerang_verdict_ids.len() as i64;
+    let history = st
+        .store
+        .correction_history(&tenant)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(BoomerangRate {
+        history: Some(history),
         tenant,
         last,
         window_days,

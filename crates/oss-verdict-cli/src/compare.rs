@@ -52,7 +52,7 @@ fn validate(v: &Value) -> bool {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+fn decode(bytes: &[u8]) -> Result<Value> {
     if bytes.len() as u64 > LIMIT {
         return Err(invalid("more than 16 MiB"));
     }
@@ -62,7 +62,19 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
             "use exact integers between -9007199254740991 and 9007199254740991",
         ));
     }
-    serde_json::from_value(v).map_err(invalid)
+    Ok(v)
+}
+
+// Derived struct deserializers also accept positional arrays. Only the
+// record boundaries require named fields. An input can itself be an array.
+fn records(value: &Value, name: &str) -> Result<()> {
+    if !value
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(Value::is_object))
+    {
+        return Err(invalid(format!("{name} must be an array of objects")));
+    }
+    Ok(())
 }
 
 fn saved(path: &Path) -> Result<Capture> {
@@ -70,7 +82,12 @@ fn saved(path: &Path) -> Result<Capture> {
     std::fs::File::open(path)
         .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| Error::Local(format!("reading {}: {e}", path.display())))?;
-    let c: Capture = decode(&bytes)?;
+    let data = decode(&bytes)?;
+    let cases = data
+        .get("cases")
+        .ok_or_else(|| invalid("expected an object with cases"))?;
+    records(cases, "cases")?;
+    let c: Capture = serde_json::from_value(data).map_err(invalid)?;
     if [&c.artifact, &c.adapter, &c.environment]
         .iter()
         .any(|s| s.trim().is_empty())
@@ -136,7 +153,9 @@ async fn sample(program: &Path, subject: &Path) -> Result<Cases> {
             subject.display()
         )));
     }
-    let samples: Vec<Sample> = decode(&bytes)?;
+    let data = decode(&bytes)?;
+    records(&data, "probe output")?;
+    let samples: Vec<Sample> = serde_json::from_value(data).map_err(invalid)?;
     index(
         samples
             .into_iter()
@@ -306,9 +325,11 @@ impl Comparison {
     }
 
     pub fn text(&self) -> String {
+        let noun = |n| if n == 1 { "input" } else { "inputs" };
         let mut s = format!(
-            "Compared {} inputs. {} changed. {} unresolved.\n",
+            "Compared {} {}. {} changed. {} unresolved.\n",
             self.compared,
+            noun(self.compared),
             self.changed,
             self.unresolved.len()
         );
@@ -316,9 +337,10 @@ impl Comparison {
             let sample = &self.differences[group.example_index];
             let _ = writeln!(
                 s,
-                "\nChanged fields  {}  ({} inputs)\nInput   {}\nBefore  {}\nAfter   {}",
+                "\nChanged fields  {}  ({} {})\nInput   {}\nBefore  {}\nAfter   {}",
                 preview(&group.fields),
                 group.count,
+                noun(group.count),
                 preview(&sample.input),
                 preview(&sample.before),
                 preview(&sample.after)

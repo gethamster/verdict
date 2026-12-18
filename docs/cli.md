@@ -187,7 +187,7 @@ Run only trusted probes against safe test data. The probe can access your files 
 
 ### Use saved observations
 
-Each file contains one capture. For example, save this object as `before.json`.
+Each file contains one capture. Captures, cases and probe samples must be named JSON objects. Arrays are valid as inputs or nested values. For example, save this object as `before.json`.
 
 ```json
 {
@@ -204,7 +204,7 @@ Use the same adapter and environment for the other file. These labels describe t
 
 ### Read the comparison
 
-Inputs match by JSON value. Object key order does not matter. Array order matters. Each input must have two or more identical, nonempty output objects on each side. Otherwise the input is unresolved. A missing field differs from a field with a null value.
+Inputs match by JSON value. Object key order does not matter. Array order matters. Each input must have two or more identical, nonempty output objects on each side. Otherwise the input is unresolved. Stability applies to the entire output object. Exclude incidental timing values from the compared fields. Keep them in separate evidence if needed. A missing field differs from a field with a null value.
 
 The text report shows a short example for up to five groups of changed fields. Changes in the same fields can have different causes. The JSON report includes every changed input with its changed fields. Each group has a zero-based `example_index` in `differences`. The shortest array input comes first for example selection. The length of the JSON breaks ties.
 
@@ -232,9 +232,17 @@ oss-verdict rate --window-days 30
 
 Use the earlier accepted verdict number when you know which work this change corrects. Use one contract and a persistent store. The service must support correction links. A remote caller needs permission to record outcomes.
 
-When the repair passes, Verdict records a boomerang on verdict 12. The citation identifies the verdict for the repair. A failed or undecided run records no correction. The verdict and the link are separate writes. If only the link fails, the CLI reports the accepted verdict number. Repeat the command with the same files to retry the link. The same request cannot record the outcome twice.
+A passing run declares a repair. A failed or undecided run records no link. A declaration alone cannot demonstrate that a defect went away. For that, reproduce the failure on the earlier files and the pass on the new files with the same input, expectation and comparable environments.
 
-The [follow-up report](how-it-works.md#outcomes-and-the-boomerang-rate) separates positive results, corrections and unknown results.
+The verdict and the declaration are separate writes. If the link fails or its response is lost, use the exact verdict numbers in the diagnostic. For example, if verdict 23 declared a repair of verdict 12, retry just that link.
+
+```sh
+oss-verdict outcome 12 boomerang --corrected-by 23
+```
+
+Use the same store or server and tenant. This command never reads the project or runs its checks. Replaying the pair does not create another report. Running `run --fixes` again can judge edited files and declare a different repair. The retry option cannot be combined with `clean`, `--cites` or `--note`.
+
+The [follow-up report](how-it-works.md#outcomes-and-the-boomerang-rate) distinguishes positive results, corrections and unknown outcomes. Its separate history counts correction reports even after a recheck.
 
 ## Comparing two versions of a contract
 
