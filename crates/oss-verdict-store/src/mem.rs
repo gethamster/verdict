@@ -642,21 +642,25 @@ impl Store for MemStore {
         let verdicts = self.verdicts.lock().expect("lock");
         let target = |id| {
             let v = verdicts.iter().find(|v| {
-                v.id == id
-                    && v.verdict.tenant_id == o.tenant_id
-                    && v.verdict.accepted()
-                    && counts(&verdicts, v)
+                v.id == id && v.verdict.tenant_id == o.tenant_id && v.verdict.accepted()
             })?;
             let contract = contracts.iter().find(|c| c.id == v.verdict.contract_id)?;
-            Some((&contract.contract.key.project, &v.verdict.artifact_digest))
+            Some((&contract.contract.key.project, v))
         };
-        match (target(o.verdict_id), target(correction)) {
-            (Some((a, x)), Some((b, y))) if a == b && x != y => {}
+        let (original, repair) = match (target(o.verdict_id), target(correction)) {
+            (Some((a, x)), Some((b, y)))
+                if a == b && x.verdict.artifact_digest != y.verdict.artifact_digest =>
+            {
+                (x, y)
+            }
             _ => return Err(StoreError::Conflict(crate::INVALID_REPAIR.into())),
-        }
+        };
         let mut all = self.outcomes.lock().expect("lock");
         if let Some(row) = all.iter().find(|row| row.outcome.same_repair(&o)) {
             return row.clone().replay_repair(&o);
+        }
+        if !counts(&verdicts, original) || !counts(&verdicts, repair) {
+            return Err(StoreError::Conflict(crate::INVALID_REPAIR.into()));
         }
         let row = StoredOutcome {
             id: all.len() as i64 + 1,

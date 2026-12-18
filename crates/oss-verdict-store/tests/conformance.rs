@@ -1479,7 +1479,8 @@ async fn repairs(s: &S) {
         s.declare_repair(declaration(), fixed.id),
         s.declare_repair(declaration(), fixed.id)
     );
-    assert_eq!(one.unwrap(), two.unwrap());
+    let recorded = one.unwrap();
+    assert_eq!(recorded, two.unwrap());
     assert_eq!(
         s.outcomes_for_verdict(org, original.id)
             .await
@@ -1527,6 +1528,18 @@ async fn repairs(s: &S) {
         .iter()
         .all(|a| a.corrected_at.is_none()));
     let newest = s.insert_verdict(target(c.id, "sha256:last")).await.unwrap();
+    // An older declaration is a fact. Replaying it with a different
+    // request key confirms that fact without recording a second outcome.
+    assert_eq!(
+        s.declare_repair(declaration(), fixed.id).await.unwrap(),
+        recorded
+    );
+    let mut changed = declaration();
+    changed.note = Some("not the original request".into());
+    conflict(
+        s.declare_repair(changed, fixed.id).await,
+        "different metadata after redo",
+    );
     conflict(
         s.declare_repair(declaration(), newest.id).await,
         "superseded original",
@@ -1554,13 +1567,29 @@ async fn repairs(s: &S) {
     );
     rechecked.unwrap();
     let expected = match linked {
-        Ok(_) => 1,
-        Err(StoreError::Conflict(_)) => 0,
+        Ok(row) => {
+            assert_eq!(s.declare_repair(offer(), repair.id).await.unwrap(), row);
+            1
+        }
+        Err(StoreError::Conflict(_)) => {
+            conflict(
+                s.declare_repair(offer(), repair.id).await,
+                "new link after redo",
+            );
+            0
+        }
         Err(e) => panic!("{e}"),
     };
     conflict(
-        s.declare_repair(offer(), repair.id).await,
-        "superseded repair",
+        s.declare_repair(
+            NewOutcome {
+                verdict_id: newest.id,
+                ..declaration()
+            },
+            repair.id,
+        )
+        .await,
+        "new pair cannot point to a superseded repair",
     );
     assert_eq!(
         s.outcomes_for_verdict(org, earlier.id).await.unwrap().len(),

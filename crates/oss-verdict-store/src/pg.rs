@@ -947,13 +947,19 @@ impl Store for PgStore {
             .bind(&o.tenant_id).bind(o.verdict_id).bind(correction)
             .fetch_all(&mut *tx).await.map_err(unavailable)?;
 
-        let eligible: bool = sqlx::query_scalar(&format!(
+        let (eligible, current): (bool, bool) = sqlx::query_as(&format!(
             "SELECT count(*) = 2 AND count(DISTINCT v.artifact_digest) = 2
-                    AND count(DISTINCT c.project_id) = 1
+                    AND count(DISTINCT c.project_id) = 1,
+                    count(CASE WHEN {NEWEST_REVISION} THEN 1 END) = 2
              FROM oss_verdict.verdicts v JOIN oss_verdict.eval_contracts c ON c.id = v.contract_id
-             WHERE v.tenant_id = $1 AND v.id IN ($2,$3) AND v.decision='accept' AND {NEWEST_REVISION}"
-        )).bind(&o.tenant_id).bind(o.verdict_id).bind(correction)
-          .fetch_one(&mut *tx).await.map_err(unavailable)?;
+             WHERE v.tenant_id = $1 AND v.id IN ($2,$3) AND v.decision='accept'"
+        ))
+        .bind(&o.tenant_id)
+        .bind(o.verdict_id)
+        .bind(correction)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         if !eligible {
             return Err(StoreError::Conflict(crate::INVALID_REPAIR.into()));
         }
@@ -963,7 +969,8 @@ impl Store for PgStore {
             .find(|row| row.outcome.same_repair(&o));
         let stored = match existing {
             Some(row) => row.replay_repair(&o)?,
-            None => write_outcome(&mut *tx, o).await?,
+            None if current => write_outcome(&mut *tx, o).await?,
+            None => return Err(StoreError::Conflict(crate::INVALID_REPAIR.into())),
         };
         tx.commit().await.map_err(unavailable)?;
         Ok(stored)

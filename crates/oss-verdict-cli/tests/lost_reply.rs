@@ -342,12 +342,22 @@ async fn a_link_retry_pins_the_original_verdict_even_after_edits() {
             usize::from(delivered)
         );
         outage.store(false, Ordering::SeqCst);
+        if delivered {
+            // A redo changes the current verdict. The caller still needs
+            // confirmation of the original link whose response was lost.
+            assert_eq!(call(&["run", "--redo", "check again"]).await.code, 0);
+        }
         std::fs::write(dir.join("input"), "unrelated edits").unwrap();
         let retry = call(&["outcome", "1", "boomerang", "--corrected-by", "2"]).await;
         assert_eq!(retry.code, 0, "{}", retry.stderr);
         let links = store.outcomes_for_verdict("local", 1).await.unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].outcome.cites.as_deref(), Some("verdict:2"));
-        assert!(store.get_verdict_by_id("local", 3).await.unwrap().is_none());
+        let next_id = if delivered { 4 } else { 3 };
+        assert!(store
+            .get_verdict_by_id("local", next_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

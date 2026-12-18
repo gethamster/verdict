@@ -883,7 +883,8 @@ pub trait Store: Send + Sync + 'static {
     /// `Conflict`, and so is a trace event already recorded anywhere.
     async fn insert_outcome(&self, o: NewOutcome) -> Result<StoredOutcome, StoreError>;
     /// Validate both current verdicts and record the declaration atomically.
-    /// An identical pair is stored at most once, even across request keys.
+    /// An exact replay confirms a past declaration even after a redo.
+    /// A new declaration requires both verdicts to still be current.
     async fn declare_repair(
         &self,
         outcome: NewOutcome,

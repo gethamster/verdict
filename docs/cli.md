@@ -240,7 +240,7 @@ The verdict and the declaration are separate writes. If the link fails or its re
 oss-verdict outcome 12 boomerang --corrected-by 23
 ```
 
-Use the same store or server and tenant. This command never reads the project or runs its checks. Replaying the pair does not create another report. Running `run --fixes` again can judge edited files and declare a different repair. The retry option cannot be combined with `clean`, `--cites` or `--note`.
+Use the same store or server and tenant. This command never reads the project or runs its checks. An identical retry confirms a saved declaration even if a recheck has replaced a verdict. A new link requires both verdicts to be current. Running `run --fixes` again can judge edited files and declare a different repair. The retry option cannot be combined with `clean`, `--cites` or `--note`.
 
 The [follow-up report](how-it-works.md#outcomes-and-the-boomerang-rate) distinguishes positive results, corrections and unknown outcomes. Its separate history counts correction reports even after a recheck.
 
