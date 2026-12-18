@@ -45,6 +45,12 @@ strip = true
 lto = true
 codegen-units = 1
 
+# The compiler loads procedural macros as shared libraries on the build
+# host. Keep their symbol tables intact on macOS. Shipped binaries still
+# use the release settings above.
+[profile.release.build-override]
+strip = "none"
+
 # The profile that 'dist' builds release binaries with: the same as release.
 [profile.dist]
 inherits = "release"
