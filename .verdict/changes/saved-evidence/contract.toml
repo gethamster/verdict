@@ -1,6 +1,6 @@
 project = "oss-verdict"
 thread = "saved-evidence"
-version = 1
+version = 2
 
 [[check]]
 id = "saved-evidence"

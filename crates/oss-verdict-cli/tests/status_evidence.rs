@@ -11,7 +11,7 @@ async fn saved_evidence() {
         let input = json!({"structuredContent":{"sourceChange":{"verdict":data}}});
         std::fs::write(dir.join("status.json"), input.to_string()).unwrap();
         let mut cmd = bin();
-        cmd.current_dir(&dir)
+        cmd.current_dir(&*dir)
             .args(["status", "--input", "status.json", "--format", format]);
         let r = ran(cmd).await;
         assert_eq!(r.code, code, "{}{}", r.stdout, r.stderr);
