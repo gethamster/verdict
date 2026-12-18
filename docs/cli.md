@@ -12,7 +12,7 @@
 | `oss-verdict compare BEFORE AFTER` | [Compare observed behavior](#compare-behavior) or run a trusted probe on each version. |
 | `oss-verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
 | `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
-| `oss-verdict rate` | Shows the Boomerang Rate: how much accepted work came back. `--last N` (1 to 1000) and `--window-days D` (up to 3650) set what it counts. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
+| `oss-verdict rate` | Shows the [Boomerang Rate](#read-the-boomerang-rate) since acceptance. `--last N` (1 to 1000) limits the sample. `--window-days D` (0 to 3650) sets a minimum age. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
 | `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
 | `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
 | `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
@@ -227,7 +227,7 @@ To use a release test only on a release, keep its contract outside the standing 
 
 ```sh
 oss-verdict run --fixes 12
-oss-verdict rate --window-days 30
+oss-verdict rate
 ```
 
 Use the earlier accepted verdict number when you know which work this change corrects. Use one contract and a persistent store. The service must support correction links. A remote caller needs permission to record outcomes.
@@ -242,7 +242,21 @@ oss-verdict outcome 12 boomerang --corrected-by 23
 
 Use the same store or server and tenant. This command never reads the project or runs its checks. An identical retry confirms a saved declaration even if a recheck has replaced a verdict. A new link requires both verdicts to be current. Running `run --fixes` again can judge edited files and declare a different repair. The retry option cannot be combined with `clean`, `--cites` or `--note`.
 
-The [follow-up report](how-it-works.md#outcomes-and-the-boomerang-rate) distinguishes positive results, corrections and unknown outcomes. Its separate history counts correction reports even after a recheck.
+## Read the Boomerang Rate
+
+```sh
+oss-verdict rate
+oss-verdict rate --last 1
+oss-verdict rate --window-days 30
+```
+
+`rate` divides the number of accepted file sets with a reported correction by the number of accepted file sets. It includes the latest 50 by default, even if you just accepted them. Each file set counts once per contract version across environments. The report gives the range of ages since acceptance. With `--last 1` you see the age of the latest file set.
+
+For example, if 2 of 50 came back, 10 had a clean check and 38 had no follow-up, the rate is 4% and coverage is 24%. The 38 unknowns stay unknown as they age. A correction takes precedence over a clean check. The separate history counts all correction reports, including those on replaced verdicts.
+
+Use `--window-days 30` to select the latest file sets at least 30 days old. The [follow-up report](how-it-works.md#follow-up-at-a-specific-age) evaluates evidence at day 30. The rate for those files includes later corrections too.
+
+In `rate --json`, read [`so_far`](server.md#rate-since-acceptance) for the current result. The top-level `rate` still defaults to a seven-day minimum age for compatibility. Use `--window-days 0 --json` for current counts on older servers that omit `so_far`. The CLI also requests zero days for the default text view. Older servers cannot show the timing of individual reports.
 
 ## Comparing two versions of a contract
 

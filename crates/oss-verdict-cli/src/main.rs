@@ -418,11 +418,12 @@ enum Command {
         #[command(flatten)]
         records: Records,
     },
-    /// Show the Boomerang Rate: how much accepted work came back
+    /// Show the share of accepted work with a reported correction so far
     ///
-    /// Of the latest accepted work whose first accept is at least the window
-    /// old, the share with a boomerang. One piece of work is one set of files
-    /// accepted under one contract, in however many environments.
+    /// Count each file set once per contract across environments. Show time
+    /// since acceptance separately from clean checks. Use --window-days
+    /// to compare work of a minimum age. In JSON, so_far covers the latest
+    /// work and the original rate defaults to seven days.
     ///
     /// With --by, instead one row for each model, harness or kind recorded on
     /// the attempts started in the last --since-days days: how many attempts,
@@ -442,10 +443,10 @@ enum Command {
         #[arg(long, value_name = "N", default_value_t = 50, conflicts_with = "by",
               value_parser = clap::value_parser!(u32).range(1..=1000))]
         last: u32,
-        /// How long accepted work is watched, in days
-        #[arg(long, value_name = "DAYS", default_value_t = 7, conflicts_with = "by",
+        /// Minimum age in days. Use 0 for all ages.
+        #[arg(long, value_name = "DAYS", conflicts_with = "by",
               value_parser = clap::value_parser!(u32).range(0..=3650))]
-        window_days: u32,
+        window_days: Option<u32>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -1273,6 +1274,9 @@ async fn run(command: Command) -> Result<i32> {
             let api = Place::choose(records.place.store, records.place.server)?
                 .connect()
                 .await?;
+            // Existing JSON consumers rely on the original seven-day rate.
+            // A zero-day query also works with servers predating so_far.
+            let window_days = window_days.unwrap_or(if json { 7 } else { 0 });
             let path = format!(
                 "/v1/metrics/boomerang-rate?tenant={}&last={last}&window_days={window_days}",
                 oss_verdict_cli::api::segment(&records.tenant)

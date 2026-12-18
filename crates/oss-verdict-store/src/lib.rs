@@ -686,20 +686,21 @@ pub struct StoredOutcome {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// Accepted work that is fully observed, newest first, and the work still
-/// being observed.
+/// Two views of the same current acceptances, newest first.
 ///
 /// One piece of accepted work is one set of files accepted under one
-/// contract version, in however many environments it was accepted. It is
-/// fully observed once its first accept was issued at or before the start of
-/// the observation window, whatever was recorded about it before then, so
-/// work that came back early and work that held are counted alike.
+/// contract version, in however many environments it was accepted. The
+/// age filter is independent of outcomes. Age by itself is never proof
+/// that the files held.
 ///
 /// Only verdicts that count are read: of the revisions for one set of files
 /// in one environment, the newest. A verdict that was redone, and the
 /// outcomes recorded on it, are left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedAccepts {
+    /// Up to the requested limit, regardless of age.
+    pub latest: Vec<ObservedAccept>,
+    /// Up to the same limit, among file sets old enough for the window.
     pub accepts: Vec<ObservedAccept>,
     /// Accepted work still inside its window.
     pub pending: i64,
@@ -899,7 +900,7 @@ pub trait Store: Send + Sync + 'static {
         verdict_id: i64,
     ) -> Result<Vec<StoredOutcome>, StoreError>;
     /// This organization's accepted work (see [`ObservedAccepts`]): the
-    /// newest `limit` pieces whose first accept was issued at or before
+    /// newest `limit` pieces overall and the newest `limit` whose first accept was issued at or before
     /// `observed_before`, newest first by that accept; and how many pieces
     /// are still inside the window, with how many of those already came back.
     async fn observed_accepts(

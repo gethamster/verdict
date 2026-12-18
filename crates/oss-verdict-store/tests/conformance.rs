@@ -1083,6 +1083,12 @@ async fn outcomes(s: &S) {
         .unwrap();
     let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
     let o = s.observed_accepts(org, week_ago, 1).await.unwrap();
+    assert_eq!(o.latest.len(), 1);
+    assert_eq!(o.latest[0].first_verdict_id, later.id);
+    assert_eq!(o.latest[0].clean_at, Some(clean.recorded_at));
+    let zero = s.observed_accepts(org, week_ago, 0).await.unwrap();
+    assert!(zero.latest.is_empty() && zero.accepts.is_empty());
+    assert_eq!((zero.pending, zero.came_back), (2, 1));
     assert_eq!(
         (o.accepts, o.pending, o.came_back),
         (vec![], 2, 1),
@@ -1212,7 +1218,31 @@ async fn outcomes(s: &S) {
     no.decision = "reject".into();
     no.accepted_scope = None;
     s.insert_verdict(no).await.unwrap();
+    let mixed = s.observed_accepts(w, first.issued_at, 1).await.unwrap();
+    assert_eq!(
+        mixed
+            .latest
+            .iter()
+            .map(|a| a.first_verdict_id)
+            .collect::<Vec<_>>(),
+        [other_contract.id]
+    );
+    assert_eq!(
+        mixed
+            .accepts
+            .iter()
+            .map(|a| a.first_verdict_id)
+            .collect::<Vec<_>>(),
+        [first.id]
+    );
     let o = s.observed_accepts(w, first.issued_at, 50).await.unwrap();
+    assert_eq!(
+        o.latest
+            .iter()
+            .map(|a| a.first_verdict_id)
+            .collect::<Vec<_>>(),
+        [other_contract.id, first.id]
+    );
     assert_eq!(
         (
             o.accepts
@@ -1226,6 +1256,7 @@ async fn outcomes(s: &S) {
          contract's work still pending; the reject nowhere"
     );
     let o = s.observed_accepts(w, soon, 50).await.unwrap();
+    assert_eq!(o.latest, o.accepts);
     assert_eq!(
         o.accepts
             .iter()

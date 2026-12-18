@@ -313,8 +313,84 @@ pub fn attempts_by(r: &oss_verdict_server::outcomes::AttemptsBy) -> String {
     s
 }
 
-/// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.
-pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
+fn elapsed(seconds: i64) -> String {
+    let (count, unit) = match seconds {
+        0..=59 => return "under a minute".into(),
+        60..=3599 => (seconds / 60, "minute"),
+        3600..=86399 => (seconds / 3600, "hour"),
+        _ => (seconds / 86400, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+fn ages(range: oss_verdict_server::outcomes::AgeRange) -> String {
+    let first = elapsed(range.min);
+    let last = elapsed(range.max);
+    if first == last {
+        first
+    } else {
+        format!("{first} to {last}")
+    }
+}
+
+fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> String {
+    let mut out = if s.accepted == 1 && last == 1 {
+        String::from("## Since acceptance (latest file set)\n\n")
+    } else if s.accepted == last {
+        format!("## Since acceptance (latest {last} file sets)\n\n")
+    } else {
+        String::from("## Since acceptance\n\n")
+    };
+    let (Some(rate), Some(coverage), Some(age)) = (s.rate, s.coverage, s.age_seconds) else {
+        out.push_str("No accepted work yet.\n");
+        return out;
+    };
+    let _ = writeln!(
+        out,
+        "Boomerang Rate  {:.1}%  ({} of {} with a reported correction)",
+        rate * 100.,
+        s.corrected,
+        s.accepted
+    );
+    let _ = writeln!(out, "Time since acceptance  {}", ages(age));
+    let _ = writeln!(
+        out,
+        "\nWithout a reported correction  {} of {}",
+        s.accepted - s.corrected,
+        s.accepted
+    );
+    let _ = writeln!(
+        out,
+        "Checked clean  {}    Unknown  {}    Follow-up coverage  {:.1}%",
+        s.checked_clean,
+        s.unknown,
+        coverage * 100.
+    );
+    if let Some(span) = s.clean_after_seconds {
+        let _ = writeln!(out, "Last clean check  {} after acceptance", ages(span));
+    }
+    if let Some(span) = s.corrected_after_seconds {
+        let _ = writeln!(
+            out,
+            "First correction report  {} after acceptance",
+            ages(span)
+        );
+    }
+    if coverage == 0.0 {
+        out.push_str("No follow-up evidence. Durability is unknown.\n");
+    }
+    if !s.boomerang_verdict_ids.is_empty() {
+        let ids = s
+            .boomerang_verdict_ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "Verdicts with a correction  {}", ids.join(", "));
+    }
+    out
+}
+
+fn windowed_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
     let rate = r
         .rate
         .map_or_else(|| "none yet".to_owned(), |f| format!("{:.1}%", f * 100.0));
@@ -362,7 +438,22 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
             out.push_str("No accepted work is old enough for this report.\n");
         }
     }
-    if let Some(h) = &r.history {
+    out
+}
+
+/// The Boomerang Rate (`GET /v1/metrics/boomerang-rate`) for people.
+pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String {
+    // Older services have no per-acceptance timing data. The zero-day
+    // request still gives the right counts on those versions.
+    let mut out = match (&r.so_far, r.window_days) {
+        (Some(s), 0) => since_acceptance(s, r.last),
+        _ => windowed_rate(r),
+    };
+    if let Some(h) = r
+        .history
+        .as_ref()
+        .filter(|h| h.reports > 0 || r.window_days > 0)
+    {
         let _ = writeln!(
             out,
             "\nCorrection history (all time, including replaced verdicts)\nReports: {} ({} manual, {} from traces). Distinct accepted verdicts with reports: {}.",
@@ -373,8 +464,7 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
         }
     }
     if !r.traces_linked {
-        out += "\nTrace linking is off for this service. The report includes corrections \
-                recorded by users and other services in this store.\n";
+        out += "\nTrace linking is off here. Reports from other services still count.\n";
     }
     out
 }

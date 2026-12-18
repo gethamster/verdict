@@ -261,3 +261,58 @@ async fn expectations_expose_stale_results_and_noise_stays_unresolved() {
         "missing_or_inconsistent_output"
     );
 }
+
+#[tokio::test]
+async fn rate_shows_new_work_immediately_without_promoting_silence() {
+    let dir = temp("recent");
+    let server = serve(mem_app()).await;
+    let run = |cmd: &'static str| [cmd, "--server", server.as_str()];
+    fs::write(dir.join(FILE), checks_text(&[("ready", "true")])).unwrap();
+    let report = invoke(&dir, &run("rate"), 0).await;
+    assert!(report.contains("No accepted work yet") && !report.contains("0.0%"));
+    invoke(&dir, &run("freeze"), 0).await;
+    fs::write(dir.join("version"), "a").unwrap();
+    invoke(&dir, &run("run"), 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("Since acceptance")
+            && r.contains("0 of 1")
+            && r.contains("Durability is unknown"),
+        "{r}"
+    );
+    assert!(!r.contains("Too recent") && !r.contains("Correction history"));
+    invoke(&dir, &["outcome", "1", "clean", "--server", &server], 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("Last clean check") && r.contains("under a minute after acceptance"),
+        "{r}"
+    );
+    fs::write(dir.join("version"), "b").unwrap();
+    invoke(&dir, &["run", "--fixes", "1", "--server", &server], 0).await;
+    let r = invoke(&dir, &run("rate"), 0).await;
+    assert!(
+        r.contains("1 of 2")
+            && r.contains("First correction report")
+            && r.contains("Correction history")
+            && !r.contains("Last clean check"),
+        "{r}"
+    );
+    let latest = invoke(&dir, &["rate", "--last", "1", "--server", &server], 0).await;
+    assert!(latest.contains("latest file set") && latest.contains("0 of 1"));
+    let a = invoke(
+        &dir,
+        &["rate", "--window-days", "7", "--server", &server],
+        0,
+    )
+    .await;
+    assert!(a.contains("Too recent") && a.contains("No accepted work is old enough"));
+    let r = invoke(&dir, &["rate", "--json", "--server", &server], 0).await;
+    let mut json: Value = serde_json::from_str(&r).unwrap();
+    assert_eq!(json["so_far"]["rate"], 0.5);
+    assert_eq!(json["window_days"], 7);
+    assert_eq!(json["pending"], 2);
+    assert!(json["rate"].is_null());
+    json.as_object_mut().unwrap().remove("so_far");
+    let old = serde_json::from_value(json).unwrap();
+    assert!(oss_verdict_cli::render::boomerang_rate(&old).contains("Too recent"));
+}

@@ -763,6 +763,9 @@ impl Store for MemStore {
         work.sort_by_key(|a| std::cmp::Reverse((a.first_at, a.first_verdict_id)));
         let mut out = ObservedAccepts::default();
         for a in work {
+            if out.latest.len() < limit as usize {
+                out.latest.push(a);
+            }
             if a.first_at > observed_before {
                 out.pending += 1;
                 out.came_back += i64::from(a.boomerang_verdict_id.is_some());

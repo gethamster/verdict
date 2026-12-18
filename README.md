@@ -162,7 +162,17 @@ After   {"expected":"b","matches_catalog":false}
 
 ## Check a repair
 
-Use [`run --fixes 12`](docs/cli.md#record-a-repair) to declare a repair of accepted verdict 12. To demonstrate the fix, show the same check failing on the earlier files and passing on the new ones. Use `oss-verdict rate --window-days 30` to see how many accepted changes have follow-up evidence. Missing evidence stays unknown. Rechecking files can change the current verdict. The history still counts earlier reports.
+Use [`run --fixes 12`](docs/cli.md#record-a-repair) to declare a repair of accepted verdict 12. To demonstrate the fix, show the same check failing on the earlier files and passing on the new ones. Rechecking files can change the current verdict. The history still counts earlier reports.
+
+## See what came back
+
+```sh
+oss-verdict rate                    # Show reported corrections since acceptance
+oss-verdict rate --last 1           # Inspect the latest accepted file set
+oss-verdict rate --window-days 30   # Compare work at least 30 days old
+```
+
+You can check the [Boomerang Rate](docs/cli.md#read-the-boomerang-rate) as soon as Verdict accepts work. The report separates time since acceptance from the last clean check. If a person checked the files on day two and you read the report on day nine, the check still says day two. Without a follow-up report, the outcome stays unknown.
 
 ## With Claude Code and other agents
 
