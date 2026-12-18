@@ -29,7 +29,7 @@ scripts/verify-contract.sh                             # contract/ matches MANIF
 DATABASE_URL=postgres://... cargo test --workspace -- --ignored --skip fixture_round_trip_through_collector   # Postgres-backed tests
 ```
 
-The contracts for past changes live in `.oss-verdict/changes/`, one folder per change with its scenario scripts beside it; the helpers they share are in `.oss-verdict/lib/`. `oss-verdict freeze --all` and then `oss-verdict run --all` judge a change against the standing contract and all of them ([change contracts](docs/cli.md#change-contracts)). A merged contract, or a file its checks list, is changed only by giving the contract a higher `version`.
+The contracts for past changes live in `.verdict/changes/`, one folder per change with its scenario scripts beside it; the helpers they share are in `.verdict/lib/`. `oss-verdict freeze --all` and then `oss-verdict run --all` judge a change against the standing contract and all of them ([change contracts](docs/cli.md#change-contracts)). A merged contract, or a file its checks list, is changed only by giving the contract a higher `version`.
 
 Before opening a pull request, run `dagger call check`. It runs all of the above, the ClickHouse round trip and a Windows lint in containers, with nothing to install but Dagger and Docker ([how](docs/ci-and-gates.md#this-repositorys-own-checks)).
 
@@ -50,4 +50,4 @@ Releases are the maintainer's: don't tag or publish anything. `dagger call build
 
 ## Agent skills
 See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`, `release`.
-These are for working on this repository. `skills/oss-verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.
+These are for working on this repository. `skills/verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.

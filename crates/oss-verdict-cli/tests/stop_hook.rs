@@ -40,7 +40,7 @@ fn marked_block(text: &str, name: &str) -> String {
 fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, String) {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let link = bin_dir.join(format!("oss-verdict{}", std::env::consts::EXE_SUFFIX));
+    let link = bin_dir.join(format!("verdict{}", std::env::consts::EXE_SUFFIX));
     if !link.exists() {
         #[cfg(unix)]
         std::os::unix::fs::symlink(BIN, &link).unwrap();
@@ -107,9 +107,9 @@ fn claude_code_stop_hook_works() {
     // A project whose one obligation holds while answer.txt says yes.
     let project = tempfile::tempdir().unwrap();
     let p = project.path();
-    std::fs::create_dir_all(p.join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(p.join(".verdict")).unwrap();
     std::fs::write(
-        p.join(".oss-verdict/contract.toml"),
+        p.join(".verdict/contract.toml"),
         r#"project = "p"
 thread = "t"
 version = 1
@@ -127,8 +127,20 @@ check = "answer"
     )
     .unwrap();
     std::fs::write(p.join("answer.txt"), "yes\n").unwrap();
+    // The project passes, but a separate contract requires a receipt.
+    let change = p.join(".verdict/changes/receipt");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(
+        change.join("contract.toml"),
+        read(&p.join(".verdict/contract.toml"))
+            .replace("thread = \"t\"", "thread = \"receipt\"")
+            .replace("answer.txt", "receipt.txt")
+            .replace("says-yes", "has-receipt"),
+    )
+    .unwrap();
+    std::fs::write(p.join("receipt.txt"), "no\n").unwrap();
     let freeze = Command::new(BIN)
-        .arg("freeze")
+        .args(["freeze", "--all"])
         .current_dir(p)
         .env_clear()
         .envs(system_env())
@@ -143,6 +155,10 @@ check = "answer"
         String::from_utf8_lossy(&freeze.stderr)
     );
 
+    let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
+    assert_eq!(code, 2, "a failed change contract blocks: {err}");
+    assert!(err.contains("has-receipt"), "{err}");
+    std::fs::write(p.join("receipt.txt"), "yes\n").unwrap();
     let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
     assert_eq!(code, 0, "an accept lets Claude stop: {err}");
 
@@ -161,8 +177,8 @@ check = "answer"
     // An error is a notice, never a block: here, a contract edited without
     // a new version.
     std::fs::write(
-        p.join(".oss-verdict/contract.toml"),
-        read(&p.join(".oss-verdict/contract.toml")).replace("says yes.", "says yes!"),
+        p.join(".verdict/contract.toml"),
+        read(&p.join(".verdict/contract.toml")).replace("says yes.", "says yes!"),
     )
     .unwrap();
     let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);

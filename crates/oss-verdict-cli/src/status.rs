@@ -324,7 +324,7 @@ impl Status {
     pub fn no_contract() -> Self {
         Self::empty(
             Verdict::NoContract,
-            "Use oss-verdict init to make a contract.".into(),
+            "Use verdict init to make a contract.".into(),
         )
     }
 
@@ -346,14 +346,28 @@ impl Status {
         cache: Option<&Path>,
         tracked: Option<&TrackedList>,
     ) -> Result<Self> {
+        Self::local_cached(api, p, env, cache, tracked, &mut None).await
+    }
+
+    pub(crate) async fn local_cached(
+        api: &Api,
+        p: &Project,
+        env: &str,
+        cache: Option<&Path>,
+        tracked: Option<&TrackedList>,
+        snapshot: &mut Option<crate::artifact::Artifact>,
+    ) -> Result<Self> {
         let Some(frozen) = flow::get_contract(api, p).await? else {
             let next = if crate::init::has_placeholder(&p.contract) {
                 format!(
-                    "Set the test command in {}. Then use oss-verdict freeze.",
+                    "Set the test command in {}. Then use verdict freeze.",
                     p.file
                 )
             } else {
-                "Examine the contract. Then use oss-verdict freeze.".into()
+                format!(
+                    "Examine the contract. Then use {} freeze.",
+                    crate::command::name()
+                )
             };
             let mut status = Self::empty(Verdict::NoContract, next);
             status.contract = Some(Contract {
@@ -366,7 +380,7 @@ impl Status {
         };
         let mut s = Self::empty(
             Verdict::NotRun,
-            format!("No verdict for these files in {env}. Use oss-verdict run."),
+            format!("No verdict for these files in {env}. Use verdict run."),
         );
         let author = &frozen.0.contract.author_model;
         s.contract = Some(Contract {
@@ -380,7 +394,14 @@ impl Status {
             s.summary = "The contract or a file it lists differs from the frozen version.".into();
             return Ok(s);
         }
-        let artifact = flow::digest(p, Source::Auto, cache, tracked).await?;
+        let artifact = match snapshot {
+            Some(a) => a.clone(),
+            None => {
+                let a = flow::digest(p, Source::Auto, cache, tracked).await?;
+                *snapshot = Some(a.clone());
+                a
+            }
+        };
         if let Some(report) = flow::show_frozen(api, p, artifact, env, frozen).await? {
             s.has_failure_output = report.failure_output().next().is_some();
             s.verdict = match report.decision {

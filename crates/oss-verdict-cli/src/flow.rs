@@ -1,4 +1,4 @@
-//! `oss-verdict freeze`, `run` and `show`.
+//! `verdict freeze`, `run` and `show`.
 //!
 //! Freezing and judging are separate. `freeze` freezes a contract file before
 //! the work. `run` judges the current files against the frozen contract with
@@ -546,17 +546,18 @@ async fn frozen(api: &Api, p: &Project, freeze_first: bool) -> Result<(StoredCon
     }
     let (stored, raw) = get_contract(api, p).await?.ok_or_else(|| {
         Error::Usage(format!(
-            "{} is not frozen in {}. Freeze it before the work with `oss-verdict freeze` (with \
+            "{} is not frozen in {}. Freeze it before the work with `{} freeze` (with \
              the same --store or --server), so the files are judged against a contract \
              written beforehand.",
             p.label(),
-            api.label()
+            api.label(),
+            crate::command::name()
         ))
     })?;
     if !p.matches(&stored)? {
         return Err(Error::Usage(format!(
             "{} differs from the frozen {}. Restore it, or bump `version` and run \
-             `oss-verdict freeze` for the new contract.",
+             `verdict freeze` for the new contract.",
             p.file,
             p.label()
         )));
@@ -670,7 +671,7 @@ pub async fn run_repair(api: &Api, p: &Project, opts: &Options, earlier: i64) ->
     });
     if let Err(e) = written {
         eprintln!("Verdict {correction} accepted the files. The link to verdict {earlier} is unconfirmed.");
-        eprintln!("Retry only the link with the same store or server and tenant: oss-verdict outcome {earlier} boomerang --corrected-by {correction}");
+        eprintln!("Retry only the link with the same store or server and tenant: verdict outcome {earlier} boomerang --corrected-by {correction}");
         return Err(e);
     }
     if opts.echo {
@@ -684,7 +685,7 @@ pub async fn run(api: &Api, p: &Project, opts: &Options) -> Result<Report> {
     let ready = frozen(api, p, opts.freeze).await?;
     let artifact = files(p, opts).await?;
     if opts.echo && !artifact.ignored().is_empty() {
-        eprintln!("oss-verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
+        eprintln!("verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
     }
     judge(api, p, opts, ready, artifact).await
 }
@@ -759,7 +760,7 @@ async fn judge(
         if let Some(t) = &opts.trace_thread {
             r.notes.push(format!(
                 "trace thread {t} was not recorded: the verdict was made by an earlier run. \
-                 If this work comes back, record it with `oss-verdict outcome {} boomerang`",
+                 If this work comes back, record it with `verdict outcome {} boomerang`",
                 r.record["id"]
             ));
         }
@@ -822,7 +823,15 @@ async fn judge(
         .map(|o| o.evidence_requirement.producer.as_str())
         .collect();
     if opts.echo && !reused.is_empty() {
-        check::show(format!("oss-verdict: {}\n", reuse_line(&named, &reused)).into_bytes()).await;
+        check::show(
+            format!(
+                "{}: {}\n",
+                crate::command::name(),
+                reuse_line(&named, &reused)
+            )
+            .into_bytes(),
+        )
+        .await;
     }
     // Evidence and limitations keep the contract's order; only the starts
     // are reordered, and only for checks that may run at once.
@@ -1447,7 +1456,7 @@ pub async fn run_all(
     }
     let artifact = files(first, opts).await?;
     if opts.echo && !artifact.ignored().is_empty() {
-        eprintln!("oss-verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
+        eprintln!("verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
     }
     let mut codes = Vec::with_capacity(projects.len());
     let mut stopped = false;
@@ -1456,7 +1465,7 @@ pub async fn run_all(
             Ended::NotJudged
         } else {
             if opts.echo {
-                eprintln!("oss-verdict: judging {}", p.label());
+                eprintln!("{}: judging {}", crate::command::name(), p.label());
             }
             match judge(api, p, opts, ready, artifact.clone()).await {
                 Ok(report) => Ended::Judged(Box::new(report)),

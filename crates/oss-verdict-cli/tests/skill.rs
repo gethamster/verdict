@@ -1,14 +1,11 @@
 //! The agent skill ships with the binary and works: `oss-verdict skill`
-//! prints skills/oss-verdict/SKILL.md, and the contract the skill tells an
+//! prints skills/verdict/SKILL.md, and the contract the skill tells an
 //! agent to write freezes.
 
 use oss_verdict_cli::{EXIT_ACCEPT, EXIT_ERROR, SKILL};
 use std::process::Command;
 
-const FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../skills/oss-verdict/SKILL.md"
-);
+const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/verdict/SKILL.md");
 
 #[test]
 fn printed_skill_is_the_file() {
@@ -24,7 +21,7 @@ fn printed_skill_is_the_file() {
     assert!(
         file.starts_with(
             "---
-name: oss-verdict
+name: verdict
 "
         ),
         "front matter"
@@ -35,9 +32,9 @@ name: oss-verdict
 fn top_level_limitations_is_refused() {
     // The skill puts limitations on an obligation because this is refused.
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".verdict")).unwrap();
     std::fs::write(
-        dir.path().join(".oss-verdict/contract.toml"),
+        dir.path().join(".verdict/contract.toml"),
         "project = \"p\"\nthread = \"t\"\nversion = 1\nlimitations = \"x\"\n\n[[check]]\nid = \"c\"\nrun = \"true\"\n\n[[obligation]]\nid = \"o\"\nclaim = \"c\"\nfalsifier = \"f\"\ncheck = \"c\"\n",
     )
     .unwrap();
@@ -80,7 +77,7 @@ fn skill_example_freezes_after_init() {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
-    let file = dir.path().join(".oss-verdict/contract.toml");
+    let file = dir.path().join(".verdict/contract.toml");
     let written = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("{written}\n{example}")).unwrap();
     let freeze = run(&["freeze", "--store", "memory"]);

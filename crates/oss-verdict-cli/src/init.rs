@@ -6,6 +6,7 @@
 
 use crate::contract::FILE;
 use crate::{Error, Result};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,17 +145,14 @@ check = "tests"
 /// Write the starter contract into `dir`, never over an existing one. Returns
 /// what to tell the user.
 pub fn write(dir: &Path) -> Result<String> {
-    let path = dir.join(FILE);
-    if path.exists() {
-        return Err(Error::Usage(format!(
-            "{} already exists. To change a frozen contract, increase its version number.",
-            path.display()
-        )));
+    let existing = crate::contract::standing(dir)?;
+    if existing != FILE {
+        return Err(Error::Usage(
+            "A project contract folder already exists. Inspect it before you make changes.".into(),
+        ));
     }
-    let kind = Kind::detect(dir);
-    let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
-    std::fs::create_dir_all(path.parent().expect("FILE has a parent")).map_err(io)?;
-    std::fs::write(&path, template(kind, &project_name(dir))).map_err(io)?;
+    let path = dir.join(FILE);
+    let mut kind = Kind::detect(dir);
     let mut command = kind.check().0.to_owned();
     let mut manager = None;
     let mut typecheck = None;
@@ -173,40 +171,51 @@ pub fn write(dir: &Path) -> Result<String> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let scripts = package.get("scripts");
-        command = if scripts
-            .and_then(|s| s.get("test"))
-            .and_then(|s| s.as_str())
-            .is_some()
-        {
-            format!("{pm} run test")
-        } else if pm == "bun" {
-            "bun test".into()
-        } else {
-            format!("{pm} test")
-        };
-        if scripts
-            .and_then(|s| s.get("typecheck"))
-            .and_then(|s| s.as_str())
-            .is_some()
-        {
+        let script = |name: &str| package.get("scripts")?.get(name)?.as_str();
+        // An empty npm script can exit 0 without running a single test.
+        match script("test") {
+            Some(test) if test.trim().is_empty() => kind = Kind::Other,
+            Some(_) => command = format!("{pm} run test"),
+            None if pm == "bun" => command = "bun test".into(),
+            None => command = format!("{pm} test"),
+        }
+        if script("typecheck").is_some_and(|s| !s.trim().is_empty()) {
             typecheck = Some(format!("{pm} run typecheck"));
         }
         manager = Some(pm);
-        let mut text = template(kind, &project_name(dir)).replace("npm test", &command);
+    }
+    let mut text = template(kind, &project_name(dir));
+    if kind == Kind::Node {
+        text = text.replace("npm test", &command);
         if let Some(check) = &typecheck {
             text.push_str(&format!("\n[[check]]\nid = \"typecheck\"\nrun = \"{check}\"\n\n[[obligation]]\nid = \"typecheck-passes\"\nclaim = \"The typecheck passes.\"\nfalsifier = \"the typecheck fails\"\ncheck = \"typecheck\"\n"));
         }
-        std::fs::write(&path, text).map_err(io)?;
     }
-    let ignore = path.parent().unwrap().join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(
-            &ignore,
-            "# Local stores, if configured inside this directory\n/*.db\n/*.db-*\n",
-        )
-        .map_err(io)?;
-    }
+
+    // Exclusive creation also refuses dangling links and concurrent writers.
+    let io = |e: std::io::Error| Error::Local(format!("{}: {e}", path.display()));
+    let folder = path.parent().expect("FILE has a parent");
+    std::fs::create_dir_all(folder).map_err(io)?;
+    let mut file = std::fs::File::create_new(&path).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            Error::Usage(format!(
+                "{} already exists. To change a frozen contract, increase its version number.",
+                path.display()
+            ))
+        } else {
+            io(e)
+        }
+    })?;
+    file.write_all(text.as_bytes()).map_err(io)?;
+    let ignore = folder.join(".gitignore");
+    let result = match std::fs::File::create_new(&ignore) {
+        Ok(mut file) => {
+            file.write_all(b"# Local stores, if configured inside this directory\n/*.db\n/*.db-*\n")
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| Error::Local(format!("{}: {e}", ignore.display())))?;
     let shown = shown(&path);
     let message = match kind {
         Kind::Other => format!("Set the test command in {shown}. The check fails until you do."),
@@ -214,7 +223,7 @@ pub fn write(dir: &Path) -> Result<String> {
             "New file {shown} for {}. The check runs `{command}`.{}",
             manager.map_or_else(
                 || kind.describe().to_owned(),
-                |pm| format!("a {pm} project")
+                |pm| format!("a Node.js project that uses {pm}")
             ),
             if kind.has_tests().is_some() {
                 " The contract requires at least one test."
@@ -224,7 +233,8 @@ pub fn write(dir: &Path) -> Result<String> {
         ),
     };
     Ok(format!(
-        "{message}\nExamine the contract. Then use oss-verdict freeze."
+        "{message}\nExamine the contract. Then use {} freeze.",
+        crate::command::name()
     ))
 }
 

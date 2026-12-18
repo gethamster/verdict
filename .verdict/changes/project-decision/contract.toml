@@ -1,0 +1,29 @@
+project = "oss-verdict"
+thread = "project-decision"
+version = 2
+
+[[check]]
+id = "project"
+run = "cargo test --locked -p verdict --test project project_decision -- --exact"
+expect = "test project_decision ... ok"
+files = ["crates/verdict/tests/project.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "project"
+claim = "The public command checks the project and every change by default. An explicit selection can inspect one contract."
+falsifier = "A project pass masks a rejection, an unfrozen change is skipped, or the text, exit code and JSON disagree."
+check = "project"
+
+[[check]]
+id = "delivery-records"
+run = "cargo test --locked -p oss-verdict-cli --test delivery_format records_match_selected_contracts -- --exact"
+expect = "test records_match_selected_contracts ... ok"
+files = ["crates/oss-verdict-cli/tests/delivery_format.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "delivery-records"
+claim = "Existing automation receives one summary and one complete stored JSON report for each contract in either supported folder."
+falsifier = "A rejection disappears, a record differs from the selected contract, or the two reports describe different files."
+check = "delivery-records"

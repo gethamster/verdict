@@ -1,0 +1,217 @@
+# Running out of memory must not become a verdict. In size-limited Linux
+# containers (cgroup v2): when the kernel OOM-kills a check's child and
+# something turns that into an ordinary exit code (cargo test 101, make 2, a
+# Python subprocess.call wrapper 247, `|| exit 1`), the check would be
+# recorded as a fail; when a pipe hides it (`alloc | cat`, no expect), as a
+# pass. A check stopped by SIGKILL itself is already "could not run".
+#
+# Two changes, both on `oss-verdict run`:
+#  1. On Linux, run reads the OOM kill counter of its own cgroup before the
+#     first check starts and again after the last check ends (after
+#     fail-fast stopped the others), before reading the files again and
+#     before recording anything. If it rose, whatever the checks' results,
+#     the run exits 3, records nothing (no attempt, evidence or verdict),
+#     and prints one line saying the machine ran out of memory while the
+#     checks ran and how many processes were killed. The counter: cgroup v2
+#     memory.events `oom_kill` of the cgroup /proc/self/cgroup names, under
+#     the cgroup2 mount found in /proc/self/mountinfo; else cgroup v1
+#     memory.oom_control `oom_kill`; else /proc/vmstat `oom_kill`, only when
+#     the process is in the root cgroup with no memory.events. When none is
+#     readable (macOS, Windows, unusual setups) nothing changes, and the
+#     docs say the detection is Linux-only.
+#  2. With neither --jobs nor $OSS_VERDICT_JOBS, the default number of jobs
+#     is max(1, min(CPUs, floor(memory / 2 GiB))): CPUs from
+#     available_parallelism; memory the lowest of the cgroup v2 memory.max
+#     values on the run's cgroup and its parents ("max" ignored), the cgroup
+#     v1 limit, and physical memory (the only one on macOS and Windows). An
+#     explicit --jobs or $OSS_VERDICT_JOBS is used as given.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds. The Linux scenarios
+# (linux.sh, box.sh) build the repository's CLI for Linux in
+# rust:1.85.1-bookworm and run it in containers made for the run (ovoom-*),
+# limited in CPUs and memory with swap off, as a non-root user, without
+# network; each box.sh run records the cgroup's memory.events and
+# /proc/vmstat counters around the CLI, so a scenario is judged only when
+# the OOM kill it is about really happened (expect.py; otherwise the check
+# exits 127). macos-unchanged and documented run on this machine (see
+# ../../lib/lib.sh). The wording of what run prints is free except where a
+# claim says what a line must hold.
+#
+# Out of scope: cgroup v1 and the /proc/vmstat fallback, which Docker's
+# cgroup v2 VM cannot show; a memory limit on a parent cgroup below the
+# run's own (it needs root in the VM); Windows; what the error says when a
+# check is itself OOM-killed (SIGKILL, exit 137), which stays exit 3 with
+# nothing recorded.
+#
+# Version 2 is version 1 moved into the repository, and said in the terms of
+# the contracts that came after it. The scenarios find the repository from
+# their own path. Checks now run one at a time unless the contract says
+# `parallel = true` (the parallel-opt-in contract), so the scenario projects
+# whose checks must run at once say it: default-jobs, parallel-pair,
+# oom-fail-fast and the first case of macos-unchanged. A kill with checks at
+# once is now followed by a second attempt, one at a time (the scheduling
+# contract's retry-oom), so: the out-of-memory line no longer has to
+# suggest --jobs 1; oom-fail-fast expects that second attempt, with one kill
+# per attempt; and parallel-pair keeps its default run only, since its
+# --jobs 2 run now accepts (retry-oom judges it).
+# The container scenarios hold the docker lock and the timed run of
+# macos-unchanged the timing lock, and every scenario has a scratch folder
+# of its own, so they may run at once.
+project = "oss-verdict"
+thread = "oom-safe"
+version = 3
+parallel = true
+
+[[check]]
+id = "oom-cargo"
+run = "./.verdict/changes/oom-safe/oom-cargo.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/oom-cargo.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "oom-wrappers"
+run = "./.verdict/changes/oom-safe/oom-wrappers.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/oom-wrappers.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "oom-false-accept"
+run = "./.verdict/changes/oom-safe/oom-false-accept.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/oom-false-accept.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "oom-fail-fast"
+run = "./.verdict/changes/oom-safe/oom-fail-fast.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/oom-fail-fast.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "no-false-positive"
+run = "./.verdict/changes/oom-safe/no-false-positive.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/no-false-positive.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "default-jobs"
+run = "./.verdict/changes/oom-safe/default-jobs.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/default-jobs.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/changes/oom-safe/at-once.py", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "parallel-pair"
+run = "./.verdict/changes/oom-safe/parallel-pair.sh"
+expect = "PASS"
+timeout_secs = 7200
+files = [".verdict/changes/oom-safe/parallel-pair.sh", ".verdict/changes/oom-safe/linux.sh", ".verdict/changes/oom-safe/box.sh", ".verdict/changes/oom-safe/expect.py", ".verdict/changes/oom-safe/rec.py", ".verdict/changes/oom-safe/await.sh", ".verdict/changes/oom-safe/box-stamp.sh", ".verdict/changes/oom-safe/alloc.c", ".verdict/changes/oom-safe/probe.rs", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "macos-unchanged"
+run = "./.verdict/changes/oom-safe/macos-unchanged.sh"
+expect = "PASS"
+timeout_secs = 3600
+files = [".verdict/changes/oom-safe/macos-unchanged.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py", ".verdict/lib/stamp.sh", ".verdict/lib/peak.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/oom-safe"]
+
+[[check]]
+id = "documented"
+run = "./.verdict/changes/oom-safe/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".verdict/changes/oom-safe/documented.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/lib", ".verdict/changes/oom-safe/documented.sh"]
+
+[[obligation]]
+id = "oom-cargo"
+claim = "A cargo check whose test binary the kernel OOM-kills makes the run could not run. In a container limited to 1 CPU and 1 GiB, a crate's one test fills 1100 MiB (its tests built before the run), so the check `cargo test --offline` has its test binary OOM-killed and exits 101, beside a check `true`. The run exits 3; the SQLite store holds no attempt, evidence, verdict, verdict obligation or check run, and `show` finds no verdict (exit 2); and the last stderr line that holds `memory` or `OOM` (any case) and a count gives, as the whole number nearest a word starting with `kill` or `process`, the number of OOM kills in the run's cgroup during the run (memory.events oom_kill after minus before)."
+falsifier = "The run exits other than 3 (1, a reject, before this change), records anything, show finds a verdict, or no stderr line says the machine ran out of memory with the right count."
+check = "oom-cargo"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Needs Docker with a cgroup v2 VM, the rust:1.85.1-bookworm image (pulled if missing) and network the first time, to fetch crates for the Linux build (cached in target/linux-sched/ of the repository). Without them, when Docker does not apply the limits, when the VM lacks the memory room for 20 minutes, or when no OOM kill happens in the run, the check exits 127 (could not run), which stops the whole run. Each container has a name made for the run, is started with --rm and removed by that name; nothing else in Docker is touched. A synthetic crate stands in for a real test suite, so the kill is certain."
+
+[[obligation]]
+id = "oom-wrappers"
+claim = "A wrapper that turns an OOM kill into an ordinary exit code makes the run could not run. In one container limited to 1 CPU and 1 GiB, three runs one after another, each with one check whose child /alloc asks for 1100 MiB and is OOM-killed: `make test` (make exits 2), `python3 wrap.py` returning subprocess.call's code (247), and `/alloc 1100 3 || exit 1` (1). Each run exits 3, records nothing (as in oom-cargo) and gives the out-of-memory line, whose count is that run's own number of kills (1), not the container's running total (which reaches 3)."
+falsifier = "Any of the three runs exits other than 3 (1, a reject, before this change), records anything, or lacks the out-of-memory line with that run's count."
+check = "oom-wrappers"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed, 127 without it or when a run has no OOM kill."
+
+[[obligation]]
+id = "oom-false-accept"
+claim = "An OOM kill hidden by a pipe makes the run could not run, not a pass. In a container limited to 1 CPU and 1 GiB: (1) the check `/alloc 1100 3 | cat` with no expect, where sh exits 0; (2) `/alloc 1100 3 | cat; /alloc 1100 3 | cat` (two kills) behind an optional obligation, beside a mandatory check that passes, run with -q; (3) the check of (1) followed by writing made.txt into the judged files; and, in a container started with --cgroupns host, whose /proc/self/cgroup names /docker/<id> and whose /sys/fs/cgroup root has no memory.events, (4) the check of (1). Each run exits 3, records nothing (as in oom-cargo) and gives the out-of-memory line with its own count (2 in case 2, also under -q); in case 3 that line is given although the checks changed the files, since the counter is read before the files are read again."
+falsifier = "Any run exits other than 3 (before this change cases 1, 2 and 4 accepted with exit 0, and case 3 gave exit 3 only for the changed files), records anything, or lacks the out-of-memory line with the right count."
+check = "oom-false-accept"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed, 127 without it or when a run has fewer OOM kills than it needs. Case 4 shows the counter is found on the cgroup's path, not read at a fixed /sys/fs/cgroup/memory.events."
+
+[[obligation]]
+id = "oom-fail-fast"
+claim = "With --fail-fast the OOM check still wins. In a container limited to 1 CPU and 1 GiB, with --fail-fast --jobs 2, under contracts that say parallel = true: (1) the mandatory check `make test` fails because its child (1100 MiB) is OOM-killed, beside a mandatory `sleep 20`; (2) an optional check's child is OOM-killed (`/alloc 1100 3 | cat; sleep 20`) and then a mandatory check fails on its own after 2 s (`sleep 2; exit 1`). In both, fail-fast stops the other check; the kill came with checks at once, so the checks run again one at a time, with fail-fast, and memory runs out again (at least two kills, one per attempt). Each run exits 3, records nothing (as in oom-cargo) and gives the out-of-memory line with the last attempt's count (1). The 20 s check marks its start and its end: in (1) it starts once and never ends (the first attempt stops it; in the second `make test`, first in the contract, fails again before it starts); in (2) it starts twice and ends once (the first attempt stops it; the second runs it to its end before the mandatory check fails)."
+falsifier = "Either run exits other than 3 (1, a reject recording the failed check's evidence, before this change), records anything, lacks the out-of-memory line, or the 20 s check starts or ends another number of times (a check fail-fast did not stop ends once more)."
+check = "oom-fail-fast"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed, 127 without it or when a run has fewer than two OOM kills."
+
+[[obligation]]
+id = "no-false-positive"
+claim = "On Linux a run without an OOM kill in its own cgroup records as before, with no line saying out of memory or OOM. In a container limited to 1 CPU and 1 GiB: (1) after an allocation was OOM-killed in that container before the run (the counter is above 0 at the start), a run with a passing and an ordinary failing check (`exit 1`), both mandatory, rejects (exit 1), recording one attempt, a pass, a fail and one verdict, reject; (2) a check that writes (flushed) and reads a 600 MiB file and then holds 600 MiB, so the cgroup hits its limit (memory.events max rises) and the kernel reclaims cache with no kill, accepts (exit 0) and is recorded. And (3) while a second container, limited to 256 MiB, has three allocations OOM-killed, a run in a 1 CPU, 1 GiB container whose check waits for that to finish, beside an optional failing check, accepts (exit 0) and records a pass and a fail; those kills show in its /proc/vmstat oom_kill (VM-wide), not in its own cgroup's memory.events."
+falsifier = "A run exits other than above, records something other than above, or prints a line saying out of memory or OOM: for example because the counter was read once and compared with 0, because memory.events max (not oom_kill) was read, or because /proc/vmstat counted another container's kills."
+check = "no-false-positive"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed. Exits 127 when a kill the scenario needs did not happen (before the run in 1, in the second container or in /proc/vmstat in 3), when a run had a kill in its own cgroup, or when the cgroup did not hit its limit in 2."
+
+[[obligation]]
+id = "default-jobs"
+claim = "With neither --jobs nor $OSS_VERDICT_JOBS, run runs at most max(1, min(CPUs, floor(memory / 2 GiB))) checks at once, where CPUs is what available_parallelism says and memory is the lowest of the cgroup v2 memory.max values on its cgroup and parents, the cgroup v1 limit and physical memory; an explicit --jobs or $OSS_VERDICT_JOBS is used as given. Measured, under a contract that says parallel = true, as the most of eight 3 s checks that ran at once, each run accepting, in containers limited to: 1 CPU 1 GiB -> 1; 1 CPU 2 GiB -> 1; 2 CPUs 2 GiB -> 1; 2 CPUs 4 GiB -> 2; 4 CPUs 8 GiB -> 4; 8 CPUs 7 GiB -> 3; 8 CPUs 32 GiB -> min(8, floor(MemTotal / 2 GiB)) (6 on a 12 GiB VM, since the limit is above the VM's memory); 2 CPUs 2 GiB with --cgroupns host -> 1. Each default is also what the container's own available_parallelism, memory.max and MemTotal give. 2 CPUs 2 GiB with --jobs 2 -> 2 and with $OSS_VERDICT_JOBS=3 -> 3; 8 CPUs 7 GiB with --jobs 8 -> 8 and with $OSS_VERDICT_JOBS=5 -> 5."
+falsifier = "In any container the most checks at once differs from the number above (as many as CPUs before this change: 2 at 2 CPUs 2 GiB, 8 at 8 CPUs 7 GiB and 32 GiB), a run does not accept, or an explicit setting is not used as given."
+check = "default-jobs"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed, and a VM with at least 8 CPUs; 127 otherwise. The 8 CPU 32 GiB size cannot be judged at 8 on a smaller VM, so physical memory decides it there. The concurrency is read from the checks' own start and end times, not from the header."
+
+[[obligation]]
+id = "parallel-pair"
+claim = "Checks that each fit alone pass by default on a small machine. In a container limited to 2 CPUs and 2 GiB, under a contract that says parallel = true, a crate's `cargo test --offline` (its test fills 1200 MiB for 3 s) and `make test` (1200 MiB for 3 s): with neither --jobs nor $OSS_VERDICT_JOBS, the default is 1, so they run one after the other, with no OOM kill, and the run accepts (exit 0), recording a pass for each with jobs 1, and no line says out of memory or OOM."
+falsifier = "The default run does not accept with two passes at jobs 1 (before this change both ran at once, one was killed and it rejected)."
+check = "parallel-pair"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "As oom-cargo: Docker needed; 127 when the run has an OOM kill, since it then ran the checks again one at a time. What --jobs 2 does with this pair is the scheduling contract's retry-oom."
+
+[[obligation]]
+id = "macos-unchanged"
+claim = "On macOS, outside any container, run behaves as before. On this Mac: (1) with neither --jobs nor $OSS_VERDICT_JOBS, of N + 2 checks that each sleep 4 s under a contract that says parallel = true, at most and at least N = max(1, min(CPUs, floor(physical memory / 2 GiB))) run at once and the run accepts; (2) a passing and an ordinary failing mandatory check, without -q, reject (exit 1), recording one attempt, a pass, a fail and one verdict, reject, with no stderr line saying out of memory or OOM; (3) a check that kills itself with SIGKILL could not run: exit 3, the error names it, nothing recorded, show finds no verdict; (4) -q on a run that accepts prints nothing on stderr."
+falsifier = "Any of the four differs: a different number at once, another exit code, other records, an out-of-memory line, or anything on stderr under -q."
+check = "macos-unchanged"
+kind = "preservation"
+origin = "maintainer_request"
+limitations = "Exits 127 on any OS but macOS. On a Mac with less than 2 GiB per CPU, N is below the number of CPUs."
+
+[[obligation]]
+id = "documented"
+claim = "Both changes are documented: in `oss-verdict run --help`, the --jobs option's text mentions memory; in docs/cli.md, the paragraph giving the default of `--jobs N` mentions memory, and a paragraph says the run stops when the machine runs out of memory (`out of memory` or `OOM`) and that this is detected on Linux only (`Linux` in the same paragraph); and in skills/oss-verdict/SKILL.md, the line on exit 3 mentions memory among its causes."
+falsifier = "Any of the four texts lacks what is named."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"
+limitations = "Only the presence of the words is checked; what the text says is for review."

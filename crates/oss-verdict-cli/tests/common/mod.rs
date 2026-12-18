@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-/// A fresh private directory with an empty `.oss-verdict/`, removed when
+/// A fresh private directory with an empty `.verdict/`, removed when
 /// dropped.
 pub struct Dir(tempfile::TempDir);
 
@@ -32,7 +32,7 @@ pub fn temp(tag: &str) -> Dir {
         "{} is inside a git repository; set TMPDIR to a folder outside any",
         real.display()
     );
-    std::fs::create_dir_all(d.path().join(".oss-verdict")).unwrap();
+    std::fs::create_dir_all(d.path().join(".verdict")).unwrap();
     Dir(d)
 }
 

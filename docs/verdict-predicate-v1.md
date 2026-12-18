@@ -1,6 +1,6 @@
 # Verdict predicate, v1
 
-`oss-verdict run --format in-toto` and `oss-verdict show --format in-toto` print a verdict as an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md). The statement says: these files were judged against this frozen contract, and here is the decision with the evidence it weighed.
+`verdict run --format in-toto` and `verdict show --format in-toto` print a verdict as an [in-toto Statement v1](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md). The statement says: these files were judged against this frozen contract, and here is the decision with the evidence it weighed.
 
 ```json
 {
@@ -21,7 +21,7 @@ One entry. `name` is the contract's project. `digest` has one key, `ossVerdictMa
 
 The files are everything under the judged root: the top of the git work tree holding the project, else the project directory. Every regular file and symlink and every empty folder is an entry; nothing git converts, filters or caches plays a part. Left out are each repository's own `.git`, untracked files git ignores (asked of the judged repository and of each one nested in it; where git has no index, the files a [tracked list](cli.md#trees-without-a-git-index) names are not left out), and pipes, sockets and devices; a name that is not UTF-8 and not ignored is refused. The verdict's `limitations` name all of these but the `.git` folders, and also empty folders git doesn't track and submodules not checked out. A verdict from a fresh CI clone has none, unless the commit has submodules or CI checks out Git LFS pointers. After the checks the CLI reads the files again and compares them with what it hashed, so the subject is the files the checks ran on, unless a check changed a file and put it back before it ended.
 
-`oss-verdict show --commit REV` takes the same digest of a commit: it checks REV out into a private temporary folder as `git clone` on that machine would write it (the machine's global and system git config and the commit's own attributes, never the repository's own config), and digests that. So a gate finds CI's verdict for a commit when both check out files the same way: the same OS family and line-ending settings, and, in a repository with Git LFS files, the same smudging.
+`verdict show --commit REV` takes the same digest of a commit: it checks REV out into a private temporary folder as `git clone` on that machine would write it (the machine's global and system git config and the commit's own attributes, never the repository's own config), and digests that. So a gate finds CI's verdict for a commit when both check out files the same way: the same OS family and line-ending settings, and, in a repository with Git LFS files, the same smudging.
 
 ### Recompute the subject
 

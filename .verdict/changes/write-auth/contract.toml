@@ -1,0 +1,652 @@
+# Authentication on oss-verdict-server and in the CLI that talks to it:
+#  1. The server starts only with a list of credentials
+#     (OSS_VERDICT_CREDENTIALS: caller, organization, the SHA-256 of a token,
+#     the operations it may use and, optionally, the environments it may
+#     write for) or with OSS_VERDICT_AUTH=none, said out loud. A list that is
+#     empty, malformed or ambiguous stops it.
+#  2. Every route but /health needs a known token: 401 without one, 403 for
+#     an operation, organization or environment the credential does not
+#     have. Records carry the credential's caller, never a principal the
+#     request names, and Idempotency-Keys are per credential.
+#  3. The CLI sends $OSS_VERDICT_TOKEN, asks /v1/whoami before it runs any
+#     check, refuses with exit 3 and one line what the credential cannot do,
+#     and never shows the token or hands it to a check.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh
+# and auth.sh, the helpers these scenarios share).
+#
+# Version 3 is version 2 moved into the repository: the scenarios find the
+# repository from their own path and share lib.sh's server, tokens and
+# scratch folder, and auth-none-loopback reads the sockets of the server it
+# started instead of requiring port 8080 to be free of every other program.
+# The scenarios use their own scratch folders, stores and ports, so they may
+# run at once; only auth-none-loopback uses the server's default address.
+project = "oss-verdict"
+thread = "write-auth"
+version = 4
+parallel = true
+
+[[check]]
+id = "startup-empty"
+run = "./.verdict/changes/write-auth/startup-empty.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-empty.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-malformed"
+run = "./.verdict/changes/write-auth/startup-malformed.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-malformed.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-bad-hash"
+run = "./.verdict/changes/write-auth/startup-bad-hash.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-bad-hash.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-empty-string-hash"
+run = "./.verdict/changes/write-auth/startup-empty-string-hash.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-empty-string-hash.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-duplicate"
+run = "./.verdict/changes/write-auth/startup-duplicate.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-duplicate.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-unknown-op"
+run = "./.verdict/changes/write-auth/startup-unknown-op.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-unknown-op.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "startup-no-config"
+run = "./.verdict/changes/write-auth/startup-no-config.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/startup-no-config.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "auth-none"
+run = "./.verdict/changes/write-auth/auth-none.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/auth-none.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "health-open"
+run = "./.verdict/changes/write-auth/health-open.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/health-open.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "unauth-writes"
+run = "./.verdict/changes/write-auth/unauth-writes.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/unauth-writes.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "unauth-reads"
+run = "./.verdict/changes/write-auth/unauth-reads.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/unauth-reads.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "forbidden-writes"
+run = "./.verdict/changes/write-auth/forbidden-writes.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/forbidden-writes.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "forged-principal"
+run = "./.verdict/changes/write-auth/forged-principal.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/forged-principal.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-principal"
+run = "./.verdict/changes/write-auth/cli-principal.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-principal.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-e2e"
+run = "./.verdict/changes/write-auth/cli-e2e.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-e2e.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-outcome-rate"
+run = "./.verdict/changes/write-auth/cli-outcome-rate.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-outcome-rate.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-no-token"
+run = "./.verdict/changes/write-auth/cli-no-token.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-no-token.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-unknown-token"
+run = "./.verdict/changes/write-auth/cli-unknown-token.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-unknown-token.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-read-only"
+run = "./.verdict/changes/write-auth/cli-read-only.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-read-only.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "token-not-leaked"
+run = "./.verdict/changes/write-auth/token-not-leaked.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/token-not-leaked.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "check-env-server"
+run = "./.verdict/changes/write-auth/check-env-server.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/check-env-server.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "check-env-local"
+run = "./.verdict/changes/write-auth/check-env-local.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/check-env-local.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "local-stores"
+run = "./.verdict/changes/write-auth/local-stores.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/local-stores.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "token-shape-v2"
+run = "./.verdict/changes/write-auth/token-shape-v2.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/token-shape-v2.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/changes/write-auth/fake.py", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "forbidden-reads-v2"
+run = "./.verdict/changes/write-auth/forbidden-reads-v2.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/forbidden-reads-v2.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "env-bound-writes"
+run = "./.verdict/changes/write-auth/env-bound-writes.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/env-bound-writes.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "whoami"
+run = "./.verdict/changes/write-auth/whoami.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/whoami.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "idem-per-credential"
+run = "./.verdict/changes/write-auth/idem-per-credential.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/idem-per-credential.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "auth-none-issuer"
+run = "./.verdict/changes/write-auth/auth-none-issuer.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/auth-none-issuer.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "auth-none-loopback"
+run = "./.verdict/changes/write-auth/auth-none-loopback.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/auth-none-loopback.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-preflight-ops"
+run = "./.verdict/changes/write-auth/cli-preflight-ops.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-preflight-ops.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-no-stale-evidence"
+run = "./.verdict/changes/write-auth/cli-no-stale-evidence.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-no-stale-evidence.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-preflight-env"
+run = "./.verdict/changes/write-auth/cli-preflight-env.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-preflight-env.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-freeze-preflight"
+run = "./.verdict/changes/write-auth/cli-freeze-preflight.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-freeze-preflight.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-other-tenant"
+run = "./.verdict/changes/write-auth/cli-other-tenant.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-other-tenant.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "show-issued-by"
+run = "./.verdict/changes/write-auth/show-issued-by.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/show-issued-by.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "forged-accept"
+run = "./.verdict/changes/write-auth/forged-accept.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/forged-accept.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-server-userinfo"
+run = "./.verdict/changes/write-auth/cli-server-userinfo.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-server-userinfo.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/changes/write-auth/fake.py", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[check]]
+id = "cli-token-echo"
+run = "./.verdict/changes/write-auth/cli-token-echo.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/write-auth/cli-token-echo.sh", ".verdict/changes/write-auth/auth.sh", ".verdict/changes/write-auth/fake.py", ".verdict/lib/lib.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/write-auth"]
+
+[[obligation]]
+id = "startup-refuses-empty-list"
+claim = "An empty OSS_VERDICT_CREDENTIALS array stops the server: it exits non-zero with a message naming the variable and saying the list is empty, and never listens."
+falsifier = "The server starts with an empty list, exits 0, or says nothing about the variable."
+check = "startup-empty"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-malformed-entry"
+claim = "A credential list that is not a JSON array of complete entries (not JSON, an object, a non-object entry, a missing caller_id, tenant_id or token_sha256, allowed_operations not a list) stops the server with a message naming the variable and any missing field, and never repeats a token pasted as an entry."
+falsifier = "The server starts with such a list, the message names neither the variable nor the missing field, or it repeats the pasted token."
+check = "startup-malformed"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-bad-hash"
+claim = "A token_sha256 that is not 64 hex characters (63, 65, a non-hex character, empty, a pasted token) stops the server with a message naming token_sha256 that never repeats a pasted token."
+falsifier = "The server starts with such a hash, the message does not name token_sha256, or it repeats the pasted token."
+check = "startup-bad-hash"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-empty-string-hash"
+claim = "A token_sha256 equal to the SHA-256 of the empty string stops the server with a message saying so, alone or after a valid entry."
+falsifier = "The server starts with it, or the message does not say it is the empty string's hash."
+check = "startup-empty-string-hash"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-duplicate-hash"
+claim = "Two credentials with the same token_sha256 stop the server with a message saying the hash is repeated, in one organization or across two."
+falsifier = "The server starts with a repeated hash, or the message does not say so."
+check = "startup-duplicate"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-unknown-operation"
+claim = "An operation outside read, contract:freeze, attempt:write, evidence:write, verdict:issue and outcome:write stops the server with a message naming it."
+falsifier = "The server starts with an unknown operation, or the message does not name it."
+check = "startup-unknown-op"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "startup-refuses-no-config"
+claim = "With neither OSS_VERDICT_CREDENTIALS nor OSS_VERDICT_AUTH=none (unset, empty or another value), the server refuses to start and names the setting to make."
+falsifier = "The server starts with no authentication configured."
+check = "startup-no-config"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "auth-none-is-explicit-and-warned"
+claim = "OSS_VERDICT_AUTH=none starts the server with no authentication: writes, reads and the CLI's freeze, run and show work with no token, and the server logs a warning that it is unauthenticated."
+falsifier = "A tokenless request or CLI command fails under OSS_VERDICT_AUTH=none, or no warning is logged."
+check = "auth-none"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "health-needs-no-token"
+claim = "/health answers 200 with no token on a server that answers 401 to tokenless requests elsewhere."
+falsifier = "/health needs a token, or the server does not authenticate other routes."
+check = "health-open"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "writes-need-a-known-token"
+claim = "Every write route (contracts, attempts, evidence, verdicts, outcomes) answers 401 with the JSON error envelope for no token, an unknown token, Basic credentials, a token without the Bearer scheme or an empty Bearer; nothing is stored; and replaying a stored write under its Idempotency-Key without a valid token is a 401, not a 200 replay."
+falsifier = "Any such write is not a 401 with the envelope, is stored, or a tokenless replay answers 200."
+check = "unauth-writes"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "reads-need-a-known-token"
+claim = "Every read route but /health (contracts, attempts, evidence, verdicts by key and by decision, outcomes, the Boomerang Rate, trace status and threads) answers 401 with the JSON error envelope and none of the record for no token, an unknown token, Basic credentials or a token without the Bearer scheme."
+falsifier = "Any such read is not a 401 with the envelope, or the refusal carries the record."
+check = "unauth-reads"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "writes-need-the-operation-and-tenant"
+claim = "A known token gets 403 with the JSON error envelope on a write it may not make (lacking that route's operation, read-only, or another organization's all-operations token), nothing is stored, and replaying a stored write under its key with such a token is a 403."
+falsifier = "Any such write is not a 403 with the envelope, is stored, or the replay answers 200."
+check = "forbidden-writes"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "principal-not-forgeable"
+claim = "An attempt, evidence, verdict or outcome that names its own principal is refused (400, 403 or 422, nothing stored) or recorded with the credential's caller_id, never with the principal it named."
+falsifier = "Any such record is stored with the request's principal, or without the caller_id."
+check = "forged-principal"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-records-carry-the-caller"
+claim = "The attempt, evidence, verdict and outcome the CLI writes over --server carry the credential's caller_id as their principal, not the CLI's own local/oss-verdict-cli."
+falsifier = "Any of them carries the CLI's principal, or lacks the caller_id."
+check = "cli-principal"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-end-to-end-with-token"
+claim = "With $OSS_VERDICT_TOKEN set, freeze exits 0, run accepts (0), and show and show --commit HEAD find the verdict (0) on a server that authenticates, with --server or $OSS_VERDICT_SERVER, and the records are on the server."
+falsifier = "Any of these commands fails with a valid token, or the server does not authenticate."
+check = "cli-e2e"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-outcome-and-rate-send-the-token"
+claim = "outcome records an outcome with an outcome:write token and rate reads the Boomerang Rate with a read token, on a server that authenticates."
+falsifier = "Either command fails with a token that has its operation."
+check = "cli-outcome-rate"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-no-token-exit-3"
+claim = "Against a server that authenticates, freeze, run, show, outcome and rate with $OSS_VERDICT_TOKEN unset or empty exit 3 (never 4) with one line saying the token is missing, and freeze stores nothing."
+falsifier = "Any exits other than 3, prints more than one line, does not say the token is missing, or a freeze is stored."
+check = "cli-no-token"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-unknown-token-exit-3"
+claim = "Against a server that authenticates, freeze, run, show, outcome and rate with a token nobody holds exit 3 (never 4) with one line saying the token is unknown, and freeze stores nothing."
+falsifier = "Any exits other than 3, prints more than one line, does not say the token is unknown, or a freeze is stored."
+check = "cli-unknown-token"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "cli-read-only-token"
+claim = "With a read-only token, freeze exits 3 with one line naming contract:freeze and stores nothing; run on unjudged files exits 3 naming the write operation it lacks and stores no evidence; outcome exits 3 naming outcome:write; show exits 0; another organization's token makes show exit 3."
+falsifier = "Any of these exits otherwise, a line does not name the operation, or the refused writes are stored."
+check = "cli-read-only"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "token-never-shown"
+claim = "No token, nor 24 characters of one, appears in the server log at trace level, in any response body or header, or in anything the CLI prints, on success or refusal, for known, read-only, other-organization, write-only and unknown tokens."
+falsifier = "A token or 24 characters of one appear in any of them."
+check = "token-not-leaked"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "token-kept-from-server-checks"
+claim = "A check the CLI runs with --server never sees the token: $OSS_VERDICT_TOKEN is unset in its environment and the token's value is in no variable, and the run accepts."
+falsifier = "The check sees $OSS_VERDICT_TOKEN or the token's value in its environment."
+check = "check-env-server"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "token-kept-from-local-checks"
+claim = "With $OSS_VERDICT_TOKEN set, a check the CLI runs over --store memory, a sqlite:// file or the default local SQLite never sees it either, and each run accepts."
+falsifier = "The check sees $OSS_VERDICT_TOKEN or the token's value in its environment."
+check = "check-env-local"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "local-stores-need-no-token"
+claim = "In-process stores never need or use a token: with no token and with a malformed one set, --store memory, a sqlite:// file and the default local SQLite freeze, run, show, record outcomes and read the rate as before."
+falsifier = "Any of these fails, with or without a malformed token set."
+check = "local-stores"
+mandatory = true
+origin = "maintainer_request"
+
+[[obligation]]
+id = "token-shape-enforced"
+claim = "Tokens start with ovt_ and are 32 to 4096 bytes with no surrounding whitespace: 32- and 4096-byte ovt_ tokens work; 31- and 4097-byte ones, ones without ovt_ (none, ovt-, OVT_) and one with leading whitespace get 401 though their hashes are configured. The CLI refuses a malformed $OSS_VERDICT_TOKEN itself (exit 3, one line, no request sent). A 64-character pasted token in token_sha256 stops the server without being repeated."
+falsifier = "A malformed token is accepted, a well-formed one refused, the CLI sends a request with a malformed token or exits other than 3 on more than one line, or the server starts with the pasted token or repeats it."
+check = "token-shape-v2"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "reads-need-their-operation"
+claim = "Tenant-scoped reads need read for that organization (a writes-only token, another organization's token and a traces:read-only token get 403 with the envelope and none of the record; the read-only token gets it). Trace routes need traces:read: read alone, and every v1 operation together, get 403 there, and a traces:read token gets through."
+falsifier = "Such a read is not a 403 with the envelope, carries the record, read reaches a trace route, or traces:read is refused one."
+check = "forbidden-reads-v2"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "writes-bound-to-environments"
+claim = "A credential with environments writes attempts, evidence and verdicts only for those environment_ids: another is a 403 with the envelope and nothing stored; a listed one (first or second) works, and a credential without environments may use any."
+falsifier = "A bound credential writes for another environment, or is refused a listed one, or an unbound credential is refused."
+check = "env-bound-writes"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "whoami-describes-the-credential"
+claim = "GET /v1/whoami with a valid token, whatever its operations, returns its caller_id, tenant_id, allowed_operations and environments (null when unbound) and never the token; with no, an unknown or a Basic token it is a 401 with the envelope."
+falsifier = "whoami needs an operation, describes another credential, carries the token, or answers without a valid token."
+check = "whoami"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "idempotency-per-credential"
+claim = "Two credentials with the same caller_id in one organization never replay or collide with each other's Idempotency-Keys (both identical outcomes are stored, a different attempt under the same key is stored), while each still replays its own."
+falsifier = "One credential gets the other's replay or a key collision, or loses its own replay."
+check = "idem-per-credential"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "auth-none-reserves-issuer"
+claim = "Under OSS_VERDICT_AUTH=none, an attempt, evidence, verdict or outcome claiming principal_issuer oss-verdict is refused with 400 and the envelope and nothing is stored; another issuer is stored as before."
+falsifier = "A write claiming issuer oss-verdict is stored or answered otherwise, or another issuer is refused."
+check = "auth-none-issuer"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "auth-none-loopback-default"
+claim = "With OSS_VERDICT_AUTH=none and no OSS_VERDICT_ADDR, the server listens on 127.0.0.1 only."
+falsifier = "It listens on any other address."
+check = "auth-none-loopback"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-preflight-operations"
+claim = "run asks /v1/whoami first and refuses a token lacking verdict:issue, evidence:write, attempt:write or read (and a read-only token) with exit 3 and one line naming the operation and \"Nothing was recorded.\", before any check runs and with no evidence stored; the all-operations token runs the check and accepts."
+falsifier = "Such a run exits otherwise, the line lacks the operation or the sentence, the check runs, or evidence is stored."
+check = "cli-preflight-ops"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-refused-run-records-nothing"
+claim = "A run refused for lacking verdict:issue while the check fails leaves nothing behind: once the check passes on the same files, the full token's run accepts."
+falsifier = "The later run rejects or does not accept, because the refused run recorded evidence."
+check = "cli-no-stale-evidence"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-preflight-environment"
+claim = "A run in an environment the credential is not bound to, from --env or $OSS_VERDICT_ENV, exits 3 with one line naming the environment and \"Nothing was recorded.\", before any check and with no evidence stored; freeze and a run in the bound environment work."
+falsifier = "Such a run exits otherwise, runs the check, stores evidence, or the bound run fails."
+check = "cli-preflight-env"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-freeze-needs-read-and-freeze"
+claim = "freeze needs read and contract:freeze: lacking either (writes-only, no-freeze or read-only tokens) it exits 3 with one line naming the operation and \"Nothing was recorded.\" and freezes nothing; with both it freezes."
+falsifier = "Such a freeze exits otherwise, the line lacks the operation or the sentence, or the contract is frozen."
+check = "cli-freeze-preflight"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-other-organization-message"
+claim = "Another organization's token makes freeze, run, show, outcome and rate exit 3 with one line naming the organization the CLI sent and --tenant or $OSS_VERDICT_TENANT (freeze and run also \"Nothing was recorded.\", with no check run), whether the organization came from --tenant or $OSS_VERDICT_TENANT; in its own organization it works."
+falsifier = "Any exits otherwise or the line lacks the organization, the way to change it, or the sentence."
+check = "cli-other-tenant"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "show-issued-by"
+claim = "An authenticated server records verdicts with issuer oss-verdict and subject caller_id. show --issued-by CALLER (or $OSS_VERDICT_ISSUED_BY) exits 0 for that caller's verdict, for the files and for --commit HEAD, and 2 with \"no verdict issued by OTHER for these files\" for any other caller and for verdicts made in an in-process store."
+falsifier = "The principal is otherwise, show matches another caller or a local verdict, or misses the caller's own."
+check = "show-issued-by"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "forged-accept-fails"
+claim = "On a commit whose check fails, an agent-bound credential and one lacking verdict:issue cannot issue a ci-linux verdict over raw HTTP; the gate's show --commit HEAD --issued-by ci --env ci-linux does not exit 0, the honest ci run rejects (1) and the gate shows that reject (1); on a later passing commit the honest run and the gate exit 0."
+falsifier = "Either attacker issues the verdict, the gate exits 0 for the failing commit, the honest run does not reject, or honest work is not accepted."
+check = "forged-accept"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-refuses-server-userinfo"
+claim = "A server URL with userinfo (user and password, user only, password only), from --server or $OSS_VERDICT_SERVER, makes freeze, run, show and rate exit 3 with one line, sends no request, and never prints the password."
+falsifier = "Any such command exits otherwise, sends a request, or prints the password."
+check = "cli-server-userinfo"
+mandatory = true
+origin = "review_finding"
+
+[[obligation]]
+id = "cli-never-prints-echoed-token"
+claim = "Against services that echo the Authorization header in an error's message and request_id (403, 400, 500), freeze, run, show, outcome and rate never exit 0 and never print the token or 24 characters of it."
+falsifier = "Any exits 0, or the token or 24 characters of it appear in the CLI's output."
+check = "cli-token-echo"
+mandatory = true
+origin = "review_finding"

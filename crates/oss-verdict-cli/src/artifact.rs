@@ -768,8 +768,19 @@ pub fn file_in_tree(dir: &Path, tree: &str, rev: &str, path: &Path) -> Result<St
 /// text)`, read from git's objects, so the work tree is not touched. `rev`
 /// names the commit in errors.
 pub fn contracts_in_tree(dir: &Path, tree: &str, rev: &str) -> Result<Vec<(String, String)>> {
+    contract_paths_in_tree(dir, tree)?
+        .into_iter()
+        .map(|path| {
+            let text = file_in_tree(dir, tree, rev, Path::new(&path))?;
+            Ok((path, text))
+        })
+        .collect()
+}
+
+pub fn contract_paths_in_tree(dir: &Path, tree: &str) -> Result<Vec<String>> {
     let prefix = git_out(dir, &["rev-parse", "--show-prefix"])?;
-    let under = format!("{prefix}.oss-verdict");
+    let under = format!("{prefix}{}", crate::contract::ROOT);
+    let old = format!("{prefix}{}", crate::contract::OLD_ROOT);
     let args = [
         "ls-tree",
         "-r",
@@ -779,19 +790,15 @@ pub fn contracts_in_tree(dir: &Path, tree: &str, rev: &str) -> Result<Vec<(Strin
         tree,
         "--",
         &under,
+        &old,
     ];
     let listed = finish(run_git(dir, &args)?, &args)?;
-    let mut contracts = Vec::new();
-    for full in listed.split('\0') {
-        let Some(path) = full.strip_prefix(prefix.as_str()) else {
-            continue;
-        };
-        if crate::contract::is_contract_path(path) {
-            let text = file_in_tree(dir, tree, rev, Path::new(path))?;
-            contracts.push((path.to_owned(), text));
-        }
-    }
-    Ok(contracts)
+    Ok(listed
+        .split('\0')
+        .filter_map(|name| name.strip_prefix(prefix.as_str()))
+        .filter(|path| crate::contract::is_contract_path(path))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The folder whose files make up the artifact: the top of the git work tree

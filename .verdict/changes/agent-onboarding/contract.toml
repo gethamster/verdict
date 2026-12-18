@@ -1,0 +1,81 @@
+project = "oss-verdict"
+thread = "agent-onboarding"
+version = 4
+
+[[check]]
+id = "empty_test"
+run = "cargo test --locked -p oss-verdict-cli --test onboarding empty_test -- --exact"
+expect = "test empty_test ... ok"
+files = ["crates/oss-verdict-cli/tests/onboarding.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "empty_test"
+claim = "A blank Node test script requires a real test command before the starter contract can pass."
+falsifier = "An empty or whitespace-only test script yields an acceptance or no warning."
+check = "empty_test"
+
+[[check]]
+id = "existing_paths"
+run = "cargo test --locked -p oss-verdict-cli --test onboarding existing_paths -- --exact"
+expect = "test existing_paths ... ok"
+files = ["crates/oss-verdict-cli/tests/onboarding.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "existing_paths"
+claim = "Initialization preserves existing files and refuses to write through dangling links."
+falsifier = "A new file appears at the destination of a dangling link or the existing contract changes."
+check = "existing_paths"
+
+[[check]]
+id = "selection"
+run = "cargo test --locked -p oss-verdict-cli --test onboarding selection -- --exact"
+expect = "test selection ... ok"
+files = ["crates/oss-verdict-cli/tests/onboarding.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "selection"
+claim = "Default commands identify excluded change contracts. All-contract runs include their failures."
+falsifier = "The default silently omits a contract, JSON contains prose, or an all-contract run accepts a failure."
+check = "selection"
+
+[[check]]
+id = "transitions"
+run = "cargo test --locked -p oss-verdict-cli --test onboarding transitions -- --exact"
+expect = "test transitions ... ok"
+files = ["crates/oss-verdict-cli/tests/onboarding.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "transitions"
+claim = "When two distinct results change in the same field, the short comparison shows both results."
+falsifier = "The text hides a transition or the JSON loses cases or changes its field groups."
+check = "transitions"
+
+[[check]]
+id = "stop-hook"
+run = "cargo test --locked -p oss-verdict-cli --test stop_hook claude_code_stop_hook_works -- --exact"
+expect = "test claude_code_stop_hook_works ... ok"
+files = ["crates/oss-verdict-cli/tests/stop_hook.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "stop-hook"
+claim = "The documented Stop hook blocks once if the project passes but a change contract rejects the same files."
+falsifier = "The hook lets the agent stop on the first attempt or omits the failed requirement."
+check = "stop-hook"
+
+[[check]]
+id = "quickstart"
+run = "cargo test --locked -p oss-verdict-cli --test cli readme_quickstart_runs_verbatim -- --exact"
+expect = "test readme_quickstart_runs_verbatim ... ok"
+files = ["crates/oss-verdict-cli/tests/cli.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "quickstart"
+claim = "The README quick start runs verbatim in a fresh Git project with tests."
+falsifier = "The commands fail or do not end with an acceptance."
+check = "quickstart"

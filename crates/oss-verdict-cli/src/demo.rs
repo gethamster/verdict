@@ -43,7 +43,7 @@ pub async fn run(out: &mut impl Write) -> Result<()> {
 
 async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     let io = |e: std::io::Error| Error::Local(format!("demo: {e}"));
-    std::fs::create_dir_all(dir.join(".oss-verdict")).map_err(io)?;
+    std::fs::create_dir_all(dir.join(".verdict")).map_err(io)?;
     std::fs::write(
         dir.join("hello.sh"),
         format!("#!/bin/sh\necho \"{HELLO}\"\n"),
@@ -84,12 +84,13 @@ async fn in_dir(dir: &Path, out: &mut impl Write) -> Result<()> {
     .map_err(io)?;
     let bad = flow::run(&api, &p, &opts).await?;
     for (report, actual) in [(&good, HELLO), (&bad, BROKEN)] {
+        let name = crate::command::name();
         let result = report.decision.as_str().to_uppercase();
         let state = report.judged[0].state.as_str();
 
-        say(&format!("## oss-verdict: {result}\n\n| Check | State | Output |\n|---|---|---|\n| greeting | {state} | \"{actual}\" |\n"))?;
+        say(&format!("## {name}: {result}\n\n| Check | State | Output |\n|---|---|---|\n| greeting | {state} | \"{actual}\" |\n"))?;
     }
-    say("The second output has no comma.\nTo start in your project, run oss-verdict init.")?;
+    say("The second output has no comma.\nTo start in your project, run verdict init.")?;
     match (good.decision, bad.decision) {
         (Decision::Accept, Decision::Reject) => Ok(()),
         (g, b) => Err(Error::Local(format!(

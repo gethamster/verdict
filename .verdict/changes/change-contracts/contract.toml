@@ -1,0 +1,86 @@
+# A project keeps one standing contract and a contract per change, and a
+# change cannot edit what judges it:
+#  1. The files a check lists in `files` are frozen with the contract; a run
+#     refuses when one differs.
+#  2. `freeze --all` and `run --all` take the standing contract and every
+#     .verdict/changes/<name>/contract.toml.
+#  3. `run --all --base REV` requires every contract REV holds to still be
+#     judged, unchanged or with a higher version.
+#
+# One obligation per behavior, each with its own scenario script beside this
+# file, which prints PASS only when the behavior holds (see ../../lib/lib.sh).
+#
+# Version 3 is version 2 moved into the repository: the scenarios find the
+# repository from their own path, and pinned-files holds the digest the CLI
+# of b16e210 (the commit before the change) froze its fixed contract to,
+# instead of running a kept binary.
+# The scenarios use their own scratch folders and stores, so they may run at
+# once.
+project = "oss-verdict"
+thread = "change-contracts"
+version = 4
+parallel = true
+
+[[check]]
+id = "pinned-files"
+run = "./.verdict/changes/change-contracts/pinned-files.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/change-contracts/pinned-files.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/change-contracts"]
+
+[[check]]
+id = "run-all"
+run = "./.verdict/changes/change-contracts/run-all.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/change-contracts/run-all.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/change-contracts"]
+
+[[check]]
+id = "base"
+run = "./.verdict/changes/change-contracts/base.sh"
+expect = "PASS"
+timeout_secs = 1800
+files = [".verdict/changes/change-contracts/base.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".verdict/lib", ".verdict/changes/change-contracts"]
+
+[[check]]
+id = "documented"
+run = "./.verdict/changes/change-contracts/documented.sh"
+expect = "PASS"
+timeout_secs = 600
+files = [".verdict/changes/change-contracts/documented.sh"]
+inputs = ["docs/cli.md", "docs/ci-and-gates.md", "docs/how-it-works.md", ".verdict/changes/change-contracts/documented.sh"]
+
+[[obligation]]
+id = "pinned-files"
+claim = "The files a check lists are frozen with the contract, and a run refuses when one differs. With check a running `sh scripts/s.sh` and files = [\"scripts/s.sh\"]: the run accepts; after s.sh is edited, or deleted, the run exits 3 naming scripts/s.sh, runs no check and stores nothing; after the version is bumped and frozen with the edited file, the run accepts. Freezing a contract that lists a missing file, a path above the project, or an absolute path exits 3. A fixed contract without files freezes to the digest the CLI at b16e210, before files existed, froze it to (a constant in the scenario)."
+falsifier = "An edited or missing listed file still runs or records, a bad path freezes, or the digest of a contract without files changes (main: `files` is not known)."
+check = "pinned-files"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "run-all"
+claim = "`freeze --all` freezes the standing contract and every .verdict/changes/<name>/contract.toml, and `run --all` judges them all, the standing one first: stdout has one line per contract naming it (p/main v1, p/one v1, p/two v1) with its decision; exit 0 when all accept, 1 when one rejects; with --fail-fast it stops at the first that does not accept, so later contracts' checks never run and get no verdict; before anything is frozen it exits 3 without running a check; and a plain run judges only the standing contract."
+falsifier = "A contract is skipped, the lines or exits differ, fail-fast runs a later contract, or a plain run judges a change contract (main: --all is not an option)."
+check = "run-all"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "base"
+claim = "`run --all --base REV` still judges every contract REV holds: with a change contract deleted, or edited without a higher version, it exits 3 before any check runs (naming the deleted one); with a new change contract added and frozen, or an existing one bumped to a higher frozen version, it accepts; a REV that does not exist exits 3. Without --base a deleted contract is not noticed."
+falsifier = "A dropped or weakened contract is accepted with --base, an added or properly bumped one is refused, or a check runs before the refusal."
+check = "base"
+kind = "outcome"
+origin = "maintainer_request"
+
+[[obligation]]
+id = "documented"
+claim = "docs/cli.md says a check's files are frozen with the contract and describes --all with .verdict/changes; the docs describe --base; and they say a decision_ref may be a UUID."
+falsifier = "A paragraph is missing."
+check = "documented"
+kind = "outcome"
+origin = "maintainer_request"
