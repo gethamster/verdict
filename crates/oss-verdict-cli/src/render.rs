@@ -369,7 +369,11 @@ fn since_acceptance(s: &oss_verdict_server::outcomes::SoFar, last: i64) -> Strin
         }
     } else {
         let count = s.accepted - s.corrected;
-        let sample = if s.accepted == last { "latest " } else { "" };
+        let sample = if s.accepted == last {
+            "the latest "
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
             "No correction report    {}  ({count} of {sample}{})",
@@ -465,7 +469,7 @@ pub fn boomerang_rate(r: &oss_verdict_server::outcomes::BoomerangRate) -> String
     if let Some(h) = r.history.as_ref().filter(|h| h.reports > ids.len() as i64) {
         let _ = writeln!(
             out,
-            "All correction reports  {}    Verdicts  {}",
+            "All files, all time     Reports  {}    Verdicts  {}",
             h.reports, h.corrected_acceptances
         );
     }

@@ -188,6 +188,7 @@ async fn a_failed_optional_check_does_not_overrule_the_verdict() {
     cli(&d, &["run", "--store", &db], 0).await;
     let text = cli(&d, &["status", "--store", &db], 0).await;
     assert!(text.contains("Passed\nAll mandatory obligations passed."));
+    assert!(text.contains("1 optional obligation failed."));
     assert!(text.contains("FAILED (1)") && text.contains("(optional)"));
     let s = cli(&d, &["status", "--store", &db, "--format", "json"], 0).await;
     std::fs::write(d.join("saved.json"), s).unwrap();

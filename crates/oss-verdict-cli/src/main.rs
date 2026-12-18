@@ -25,16 +25,10 @@ First steps
 
 {all-args}{after-help}";
 
-const EXIT_CODES: &str = "\
-Exit codes: 0 accept, 1 reject, 2 undecided, 3 error, 4 unavailable (retry).";
-
-const EXTENDS_EXIT_CODES: &str = "\
-Exit codes: 0 NEW extends OLD, 1 it does not, 3 error (a file that cannot be \
-read or is not a contract, or two contracts for different projects or threads).";
-
-const TRACE_EXIT_CODES: &str = "\
-Exit codes: 0 the thread has traces, 2 it has none, 3 error (including a store \
-that keeps no traces), 4 unavailable (retry).";
+const EXIT_CODES: &str =
+    "Exit codes\n  0  Accept\n  1  Reject\n  2  No decision\n  3  Error\n  4  Store unavailable";
+const EXTENDS_EXIT_CODES: &str = "Exit codes\n  0  NEW extends OLD\n  1  NEW does not extend OLD\n  3  Invalid input or incompatible contracts";
+const TRACE_EXIT_CODES: &str = "Exit codes\n  0  Traces found\n  2  No traces for this thread\n  3  Error\n  4  Service unavailable";
 
 /// Compare the files with the contract. See the result for each requirement.
 #[derive(Parser)]

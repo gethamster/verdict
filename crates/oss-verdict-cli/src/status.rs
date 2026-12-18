@@ -433,6 +433,23 @@ impl Status {
         let mut parts = Vec::new();
         if self.verdict == Verdict::Passed {
             parts.push("All mandatory obligations passed.".to_string());
+            if c.failed > 0 {
+                let noun = if c.failed == 1 {
+                    "obligation"
+                } else {
+                    "obligations"
+                };
+                parts.push(format!("{} optional {noun} failed.", c.failed));
+            }
+            if c.needs_evidence > 0 {
+                let phrase = if c.needs_evidence == 1 {
+                    "obligation needs"
+                } else {
+                    "obligations need"
+                };
+                parts.push(format!("{} optional {phrase} evidence.", c.needs_evidence));
+            }
+            return parts.join(" ");
         }
         let noun = if n == 1 { "obligation" } else { "obligations" };
         if c.failed > 0 {

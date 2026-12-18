@@ -300,8 +300,7 @@ async fn rate_shows_new_work_immediately_without_promoting_silence() {
     );
     let latest = invoke(&dir, &["rate", "--last", "1", "--server", &server], 0).await;
     assert!(
-        latest.contains("Correction report       None")
-            && latest.contains("All correction reports")
+        latest.contains("Correction report       None") && latest.contains("All files, all time")
     );
     let a = invoke(
         &dir,
