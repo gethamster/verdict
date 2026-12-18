@@ -1,6 +1,6 @@
 project = "oss-verdict"
 thread = "agent-onboarding"
-version = 1
+version = 2
 
 [[check]]
 id = "empty_test"
@@ -53,3 +53,29 @@ id = "transitions"
 claim = "When two distinct results change in the same field, the short comparison shows both results."
 falsifier = "The text hides a transition or the JSON loses cases or changes its field groups."
 check = "transitions"
+
+[[check]]
+id = "stop-hook"
+run = "cargo test --locked -p oss-verdict-cli --test stop_hook claude_code_stop_hook_works -- --exact"
+expect = "test claude_code_stop_hook_works ... ok"
+files = ["crates/oss-verdict-cli/tests/stop_hook.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "stop-hook"
+claim = "The documented Stop hook blocks once if the project passes but a change contract rejects the same files."
+falsifier = "The hook lets the agent stop on the first attempt or omits the failed requirement."
+check = "stop-hook"
+
+[[check]]
+id = "quickstart"
+run = "cargo test --locked -p oss-verdict-cli --test cli readme_quickstart_runs_verbatim -- --exact"
+expect = "test readme_quickstart_runs_verbatim ... ok"
+files = ["crates/oss-verdict-cli/tests/cli.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "quickstart"
+claim = "The README quick start runs verbatim in a fresh Git project with tests."
+falsifier = "The commands fail or do not end with an acceptance."
+check = "quickstart"

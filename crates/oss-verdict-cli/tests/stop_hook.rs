@@ -127,8 +127,20 @@ check = "answer"
     )
     .unwrap();
     std::fs::write(p.join("answer.txt"), "yes\n").unwrap();
+    // The project passes, but a separate contract requires a receipt.
+    let change = p.join(".oss-verdict/changes/receipt");
+    std::fs::create_dir_all(&change).unwrap();
+    std::fs::write(
+        change.join("contract.toml"),
+        read(&p.join(".oss-verdict/contract.toml"))
+            .replace("thread = \"t\"", "thread = \"receipt\"")
+            .replace("answer.txt", "receipt.txt")
+            .replace("says-yes", "has-receipt"),
+    )
+    .unwrap();
+    std::fs::write(p.join("receipt.txt"), "no\n").unwrap();
     let freeze = Command::new(BIN)
-        .arg("freeze")
+        .args(["freeze", "--all"])
         .current_dir(p)
         .env_clear()
         .envs(system_env())
@@ -143,6 +155,10 @@ check = "answer"
         String::from_utf8_lossy(&freeze.stderr)
     );
 
+    let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
+    assert_eq!(code, 2, "a failed change contract blocks: {err}");
+    assert!(err.contains("has-receipt"), "{err}");
+    std::fs::write(p.join("receipt.txt"), "yes\n").unwrap();
     let (code, err) = stop_hook(&hook, p, home.path(), NOT_YET);
     assert_eq!(code, 0, "an accept lets Claude stop: {err}");
 
