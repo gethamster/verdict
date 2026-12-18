@@ -929,6 +929,6 @@ pub trait Store: Send + Sync + 'static {
         request_hash: &str,
     ) -> Result<IdemClaim, StoreError>;
     async fn idem_complete(&self, scope: &str, key: &str, status: u16) -> Result<(), StoreError>;
-    /// Forget a claim whose request did not succeed, so it can be retried.
+    /// Forget an uncompleted claim so it can be retried; a completed claim is kept.
     async fn idem_release(&self, scope: &str, key: &str) -> Result<(), StoreError>;
 }

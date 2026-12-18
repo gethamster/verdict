@@ -1176,12 +1176,15 @@ impl Store for PgStore {
     }
 
     async fn idem_release(&self, s: &str, k: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM oss_verdict.idempotency_keys WHERE scope=$1 AND key=$2")
-            .bind(s)
-            .bind(k)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
+        sqlx::query(
+            "DELETE FROM oss_verdict.idempotency_keys
+             WHERE scope=$1 AND key=$2 AND status_code IS NULL",
+        )
+        .bind(s)
+        .bind(k)
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
         Ok(())
     }
 }
