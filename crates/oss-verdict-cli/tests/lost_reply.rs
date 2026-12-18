@@ -285,3 +285,79 @@ async fn a_service_that_stays_out_of_reach_is_unavailable() {
     assert_eq!(times(&ran), 2);
     assert_eq!(evidence_count(&api, r.contract.id).await, r.judged.len());
 }
+
+#[tokio::test]
+async fn a_link_retry_pins_the_original_verdict_even_after_edits() {
+    use oss_verdict_store::{MemStore, Store};
+    for delivered in [false, true] {
+        let dir = temp("retry-link");
+        let store = Arc::new(MemStore::new());
+        let outage = Arc::new(AtomicBool::new(true));
+        let flag = outage.clone();
+        let app = oss_verdict_server::app(store.clone()).layer(from_fn(
+            move |req: Request, next: Next| {
+                let unavailable = flag.load(Ordering::SeqCst);
+                async move {
+                    if unavailable
+                        && req.uri().path() == "/v1/outcomes"
+                        && req.method() == Method::POST
+                    {
+                        if delivered {
+                            let _ = next.run(req).await;
+                        }
+                        return lost();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let server = serve(app).await;
+        std::fs::write(
+            dir.join(oss_verdict_cli::contract::FILE),
+            checks_text(&[("ready", "true")]),
+        )
+        .unwrap();
+        let call = |args: &[&str]| {
+            let mut cmd = bin();
+            cmd.current_dir(&*dir)
+                .args(args)
+                .args(["--server", &server]);
+            ran(cmd)
+        };
+        assert_eq!(call(&["freeze"]).await.code, 0);
+        std::fs::write(dir.join("input"), "before").unwrap();
+        assert_eq!(call(&["run"]).await.code, 0);
+        std::fs::write(dir.join("input"), "repair").unwrap();
+        let failed = call(&["run", "--fixes", "1"]).await;
+        assert_ne!(failed.code, 0);
+        assert!(
+            failed
+                .stderr
+                .contains("outcome 1 boomerang --corrected-by 2"),
+            "{}",
+            failed.stderr
+        );
+        assert_eq!(
+            store.outcomes_for_verdict("local", 1).await.unwrap().len(),
+            usize::from(delivered)
+        );
+        outage.store(false, Ordering::SeqCst);
+        if delivered {
+            // A redo changes the current verdict. The caller still needs
+            // confirmation of the original link whose response was lost.
+            assert_eq!(call(&["run", "--redo", "check again"]).await.code, 0);
+        }
+        std::fs::write(dir.join("input"), "unrelated edits").unwrap();
+        let retry = call(&["outcome", "1", "boomerang", "--corrected-by", "2"]).await;
+        assert_eq!(retry.code, 0, "{}", retry.stderr);
+        let links = store.outcomes_for_verdict("local", 1).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].outcome.cites.as_deref(), Some("verdict:2"));
+        let next_id = if delivered { 4 } else { 3 };
+        assert!(store
+            .get_verdict_by_id("local", next_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}

@@ -104,6 +104,10 @@ struct Row {
     evidence_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mandatory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applicability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -462,6 +466,8 @@ impl Row {
             source: Some(source),
             evidence_url: None,
             mandatory: Some(o.mandatory),
+            applicability: (o.applicability != "always").then(|| o.applicability.clone()),
+            scope: (!o.scope.is_empty()).then(|| o.scope.clone()),
         }
     }
 

@@ -128,6 +128,42 @@ Three more things a contract or a run can say:
 - `oss-verdict run --redo REASON` judges the same files again when the machine, not the files, caused a reject. The earlier verdict stays on record ([redoing a verdict](docs/cli.md#redoing-a-verdict)).
 - `oss-verdict run --brief` shows only the last lines of the checks that failed, which is what an agent needs to read. Those lines are kept with the verdict's evidence, and `oss-verdict show` prints them again ([checks](docs/cli.md#checks)).
 
+## Compare behavior
+
+A program can give the same answer twice and be wrong the second time. Suppose a catalog changes the required revision from `a` to `b`. The display still shows `a`. Compare the displayed value and the result of checking it against the selected catalog.
+
+Try this example in an empty directory with Python 3 and a POSIX shell. The two files represent the display and catalog values.
+
+```sh
+printf '%s\n' 'a a' > before
+printf '%s\n' 'a b' > after
+cat > observe <<'PY'
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+shown, expected = Path(sys.argv[1]).read_text().split()
+print(json.dumps([{"input": "linux", "output": {
+    "shown": shown, "expected": expected, "matches_catalog": shown == expected
+}}]))
+PY
+chmod +x observe
+oss-verdict compare before after --probe ./observe
+```
+
+The report shows the fields that changed.
+
+```text
+Before  {"expected":"a","matches_catalog":true}
+After   {"expected":"b","matches_catalog":false}
+```
+
+`compare` reports differences. The contract decides whether the result is acceptable. A release can also require an independently approved revision. See [saved observations and live probes](docs/cli.md#compare-behavior).
+
+## Check a repair
+
+Use [`run --fixes 12`](docs/cli.md#record-a-repair) to declare a repair of accepted verdict 12. To demonstrate the fix, show the same check failing on the earlier files and passing on the new ones. Use `oss-verdict rate --window-days 30` to see how many accepted changes have follow-up evidence. Missing evidence stays unknown. Rechecking files can change the current verdict. The history still counts earlier reports.
+
 ## With Claude Code and other agents
 
 1. Once per project, run `oss-verdict init` and install the skill, which teaches the agent the loop:

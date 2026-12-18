@@ -22,6 +22,9 @@ use std::collections::HashMap;
 pub struct RecordOutcome {
     pub tenant: String,
     pub verdict_id: i64,
+    /// An explicitly identified repair. Store its reference in cites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_by: Option<i64>,
     pub label: OutcomeLabel,
     #[serde(default)]
     pub cites: Option<String>,
@@ -64,21 +67,45 @@ pub async fn record(
             &rid.0,
         ));
     }
-    let stored = st
-        .store
-        .insert_outcome(NewOutcome {
-            tenant_id: req.tenant,
-            verdict_id: req.verdict_id,
-            label: req.label,
-            source: OutcomeSource::Manual,
-            cites: req.cites,
-            note: req.note,
-            trace_event_id: None,
-            principal_issuer: req.principal_issuer,
-            principal_subject: req.principal_subject,
-        })
-        .await
-        .map_err(err)?;
+    let outcome = NewOutcome {
+        tenant_id: req.tenant,
+        verdict_id: req.verdict_id,
+        label: req.label,
+        source: OutcomeSource::Manual,
+        cites: req.cites,
+        note: req.note,
+        trace_event_id: None,
+        principal_issuer: req.principal_issuer,
+        principal_subject: req.principal_subject,
+    };
+    let stored = if let Some(id) = req.corrected_by {
+        if outcome.label != OutcomeLabel::Boomerang || outcome.cites.is_some() {
+            return Err(ApiError::bad_request(
+                "corrected_by requires a boomerang without a separate citation",
+                &rid.0,
+            ));
+        }
+        // Preserve the tenant-scoped 404. Only the store decides whether
+        // these verdicts are still eligible when the link is written.
+        if st
+            .store
+            .get_verdict_by_id(&outcome.tenant_id, id)
+            .await
+            .map_err(err)?
+            .is_none()
+        {
+            return Err(ApiError::not_found("no such correction verdict", &rid.0));
+        }
+        st.store
+            .declare_repair(outcome, id)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict(m) => ApiError::bad_request(m, &rid.0),
+                other => err(other),
+            })?
+    } else {
+        st.store.insert_outcome(outcome).await.map_err(err)?
+    };
     Ok(Json(stored))
 }
 
@@ -161,6 +188,91 @@ pub struct BoomerangRate {
     /// Whether this service turns trace corrections into boomerangs itself.
     /// Boomerangs another service linked in the same store count either way.
     pub traces_linked: bool,
+    /// Independent of --last, --window-days and later verdict revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<oss_verdict_store::CorrectionHistory>,
+    /// Older services return only the lifetime boomerang counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
+}
+
+/// Outcome reports for the selected horizon. Absence of a correction
+/// cannot establish that a piece of work held.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FollowUp {
+    pub held: i64,
+    pub corrected: i64,
+    pub unknown: i64,
+    pub coverage: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+impl FollowUp {
+    fn count(accepts: &[oss_verdict_store::ObservedAccept], days: i64) -> Self {
+        let (mut corrected, mut held) = (0, 0);
+        for a in accepts {
+            let end = a.first_at + Duration::days(days);
+            // A zero-day window means all records to date.
+            if a.corrected_at.is_some_and(|at| days == 0 || at <= end) {
+                corrected += 1;
+            } else if a.clean_at.is_some_and(|at| at >= end) {
+                held += 1;
+            }
+        }
+        let n = accepts.len() as i64;
+        let fraction = |v: i64| (n > 0).then(|| v as f64 / n as f64);
+        Self {
+            held,
+            corrected,
+            unknown: n - held - corrected,
+            coverage: fraction(held + corrected),
+            lower: fraction(held),
+            upper: fraction(n - corrected),
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::*;
+    use oss_verdict_store::ObservedAccept;
+
+    #[test]
+    fn the_horizon_is_inclusive_and_requires_a_real_follow_up() {
+        let start = Utc::now() - Duration::days(60);
+        let sample = |back: Option<i64>, clean: Option<i64>| {
+            let at = |d| start + Duration::days(d);
+            ObservedAccept {
+                first_at: start,
+                first_verdict_id: 1,
+                boomerang_verdict_id: back.map(|_| 1),
+                corrected_at: back.map(at),
+                clean_at: clean.map(at),
+            }
+        };
+        let records = [
+            sample(None, None),
+            sample(None, Some(29)),
+            sample(None, Some(30)),
+            sample(Some(30), Some(32)),
+            sample(Some(31), None),
+            sample(Some(31), Some(30)),
+        ];
+        let m = FollowUp::count(&records, 30);
+        assert_eq!((m.held, m.corrected, m.unknown), (2, 1, 3));
+        assert_eq!(
+            (m.lower, m.upper, m.coverage),
+            (Some(2. / 6.), Some(5. / 6.), Some(0.5))
+        );
+        let all = FollowUp::count(&records, 0);
+        assert_eq!((all.held, all.corrected, all.unknown), (2, 3, 1));
+        let empty = FollowUp::count(&[], 7);
+        assert_eq!(
+            (empty.lower, empty.upper, empty.coverage),
+            (None, None, None)
+        );
+    }
 }
 
 /// `GET /v1/metrics/boomerang-rate?tenant=T[&last=50][&window_days=7]`: of
@@ -199,7 +311,13 @@ pub async fn boomerang_rate(
         .filter_map(|a| a.boomerang_verdict_id)
         .collect();
     let boomerangs = boomerang_verdict_ids.len() as i64;
+    let history = st
+        .store
+        .correction_history(&tenant)
+        .await
+        .map_err(|e| ApiError::from_store(e, &rid.0))?;
     Ok(Json(BoomerangRate {
+        history: Some(history),
         tenant,
         last,
         window_days,
@@ -210,6 +328,7 @@ pub async fn boomerang_rate(
         came_back: o.came_back,
         boomerang_verdict_ids,
         traces_linked: st.feed.is_some(),
+        follow_up: Some(FollowUp::count(&o.accepts, window_days)),
     }))
 }
 

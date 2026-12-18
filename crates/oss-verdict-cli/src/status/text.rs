@@ -294,6 +294,12 @@ impl Row {
             return;
         }
         lines.push(format!("  {}{optional}", self.name));
+        if let Some(applies) = &self.applicability {
+            lines.push(format!("    Applies to: {applies}"));
+        }
+        if let Some(scope) = &self.scope {
+            lines.push(format!("    Scope: {scope}"));
+        }
         if let Some(v) = &self.value {
             lines.push(format!("    {v}"));
         }

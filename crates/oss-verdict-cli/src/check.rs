@@ -315,41 +315,12 @@ async fn run_keeping(
         }
     }
     cmd.env("PATH", tools.check_path());
-    for (name, _) in std::env::vars_os() {
-        if is_own_var(&name) {
-            cmd.env_remove(name);
-        }
-    }
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    // SAFETY: setsid, signal, sigemptyset and sigprocmask are
-    // async-signal-safe, which is all that may run between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for sig in [
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-                libc::SIGTERM,
-                libc::SIGPIPE,
-            ] {
-                libc::signal(sig, libc::SIG_DFL);
-            }
-            let mut none: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut none);
-            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-            Ok(())
-        });
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(group::CREATION_FLAGS);
+    isolate(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return could_not_run(format!("{} could not start: {e}", sh.display())),
@@ -840,12 +811,46 @@ pub fn stop_all() {
     }
 }
 
+/// Put each explicit probe or check in its own process group.
+pub(crate) fn isolate(cmd: &mut tokio::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if is_own_var(&name) {
+            cmd.env_remove(name);
+        }
+    }
+    #[cfg(unix)]
+    // SAFETY: setsid, signal, sigemptyset and sigprocmask are
+    // async-signal-safe, which is all that may run between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGPIPE,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(group::CREATION_FLAGS);
+}
+
 /// A check's process group (a job object on Windows); killed once, when the
 /// run ends either way.
-struct Group(Option<group::Id>);
+pub(crate) struct Group(Option<group::Id>);
 
 impl Group {
-    fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
+    pub(crate) fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
         let id = group::of(child)?;
         if let Some(id) = id {
             RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id);

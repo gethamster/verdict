@@ -711,24 +711,28 @@ async fn redos(s: &S) {
         .await
         .unwrap()
         .verdict;
-    s.insert_outcome(NewOutcome {
-        tenant_id: org.into(),
-        verdict_id: accepted.id,
-        label: OutcomeLabel::Boomerang,
-        source: OutcomeSource::Manual,
-        cites: None,
-        note: None,
-        trace_event_id: None,
-        principal_issuer: "i".into(),
-        principal_subject: "s".into(),
-    })
-    .await
-    .unwrap();
+    let returned = s
+        .insert_outcome(NewOutcome {
+            tenant_id: org.into(),
+            verdict_id: accepted.id,
+            label: OutcomeLabel::Boomerang,
+            source: OutcomeSource::Manual,
+            cites: None,
+            note: None,
+            trace_event_id: None,
+            principal_issuer: "i".into(),
+            principal_subject: "s".into(),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         observed().await,
         [ObservedAccept {
             first_verdict_id: accepted.id,
-            boomerang_verdict_id: Some(accepted.id)
+            boomerang_verdict_id: Some(accepted.id),
+            first_at: accepted.issued_at,
+            corrected_at: Some(returned.recorded_at),
+            clean_at: None,
         }]
     );
     assert_eq!(linked().await, [accepted.id]);
@@ -755,6 +759,9 @@ async fn redos(s: &S) {
         observed().await,
         [ObservedAccept {
             first_verdict_id: again.id,
+            first_at: again.issued_at,
+            corrected_at: None,
+            clean_at: None,
             boomerang_verdict_id: None
         }]
     );
@@ -976,14 +983,15 @@ async fn outcomes(s: &S) {
         .await
         .unwrap();
     // The boomerang lands on the other environment's verdict of the same work.
-    s.insert_outcome(outcome(
-        accepted_elsewhere.id,
-        OutcomeLabel::Boomerang,
-        OutcomeSource::Trace,
-        Some("ev1"),
-    ))
-    .await
-    .unwrap();
+    let returned = s
+        .insert_outcome(outcome(
+            accepted_elsewhere.id,
+            OutcomeLabel::Boomerang,
+            OutcomeSource::Trace,
+            Some("ev1"),
+        ))
+        .await
+        .unwrap();
     conflict(
         s.insert_outcome(outcome(
             accepted.id,
@@ -1055,7 +1063,7 @@ async fn outcomes(s: &S) {
     );
     assert_eq!(
         s.outcomes_for_verdict(org, accepted.id).await.unwrap(),
-        vec![manual],
+        vec![manual.clone()],
         "exactly as stored"
     );
 
@@ -1064,14 +1072,15 @@ async fn outcomes(s: &S) {
     let mut later = verdict(org, c.id, "c", vec![]);
     later.artifact_digest = "sha256:later".into();
     let later = s.insert_verdict(later).await.unwrap();
-    s.insert_outcome(outcome(
-        later.id,
-        OutcomeLabel::Clean,
-        OutcomeSource::Manual,
-        None,
-    ))
-    .await
-    .unwrap();
+    let clean = s
+        .insert_outcome(outcome(
+            later.id,
+            OutcomeLabel::Clean,
+            OutcomeSource::Manual,
+            None,
+        ))
+        .await
+        .unwrap();
     let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
     let o = s.observed_accepts(org, week_ago, 1).await.unwrap();
     assert_eq!(
@@ -1094,10 +1103,16 @@ async fn outcomes(s: &S) {
         [
             ObservedAccept {
                 first_verdict_id: later.id,
+                first_at: later.issued_at,
+                corrected_at: None,
+                clean_at: Some(clean.recorded_at),
                 boomerang_verdict_id: None
             },
             ObservedAccept {
                 first_verdict_id: accepted.id,
+                first_at: accepted.issued_at,
+                corrected_at: Some(returned.recorded_at),
+                clean_at: Some(manual.recorded_at),
                 boomerang_verdict_id: Some(accepted_elsewhere.id)
             },
         ],
@@ -1109,6 +1124,9 @@ async fn outcomes(s: &S) {
         s.observed_accepts(org, soon, 1).await.unwrap().accepts,
         [ObservedAccept {
             first_verdict_id: later.id,
+            first_at: later.issued_at,
+            corrected_at: None,
+            clean_at: Some(clean.recorded_at),
             boomerang_verdict_id: None
         }],
         "the newest, and a clean label is not a boomerang"
@@ -1410,6 +1428,179 @@ async fn attempt_work(s: &S) {
     );
 }
 
+async fn repairs(s: &S) {
+    let org = "repairs";
+    let c = s.insert_contract(contract(org, 1)).await.unwrap();
+    let original = s
+        .record_run(run(org, c.id, "repairs-1", "env"))
+        .await
+        .unwrap()
+        .verdict;
+    let target = |contract_id, digest: &str| {
+        let mut v = verdict(org, contract_id, "env", vec![]);
+        v.artifact_digest = digest.into();
+        v.accepted_scope = Some(serde_json::json!({"artifact_digest":digest}));
+        v
+    };
+    let fixed = s
+        .insert_verdict(target(c.id, "sha256:fixed"))
+        .await
+        .unwrap();
+    let declaration = || NewOutcome {
+        tenant_id: org.into(),
+        verdict_id: original.id,
+        label: OutcomeLabel::Boomerang,
+        source: OutcomeSource::Manual,
+        cites: None,
+        note: None,
+        trace_event_id: None,
+        principal_issuer: "i".into(),
+        principal_subject: "s".into(),
+    };
+    let mut other = contract(org, 1);
+    other.key.project = "other".into();
+    other.digest = "sha256:other".into();
+    let other = s.insert_contract(other).await.unwrap();
+    let wrong = s
+        .insert_verdict(target(other.id, "sha256:wrong"))
+        .await
+        .unwrap();
+    conflict(
+        s.declare_repair(declaration(), wrong.id).await,
+        "other project in same organization",
+    );
+    conflict(s.declare_repair(declaration(), original.id).await, "self");
+    let same = s
+        .insert_verdict(verdict(org, c.id, "other", vec![]))
+        .await
+        .unwrap();
+    conflict(s.declare_repair(declaration(), same.id).await, "same files");
+    let (one, two) = tokio::join!(
+        s.declare_repair(declaration(), fixed.id),
+        s.declare_repair(declaration(), fixed.id)
+    );
+    let recorded = one.unwrap();
+    assert_eq!(recorded, two.unwrap());
+    assert_eq!(
+        s.outcomes_for_verdict(org, original.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut changed = declaration();
+    changed.note = Some("another claim".into());
+    conflict(
+        s.declare_repair(changed, fixed.id).await,
+        "changed pair details",
+    );
+    assert_eq!(s.correction_history("empty-org").await.unwrap().reports, 0);
+    let another = s
+        .insert_verdict(target(c.id, "sha256:another"))
+        .await
+        .unwrap();
+    s.declare_repair(declaration(), another.id).await.unwrap();
+    let history = s.correction_history(org).await.unwrap();
+    assert_eq!(
+        (
+            history.reports,
+            history.corrected_acceptances,
+            history.manual,
+            history.trace
+        ),
+        (2, 1, 2, 0)
+    );
+    let rejected = s
+        .record_run(rejecting(redo(org, c.id, "repairs-2", "env", original.id)))
+        .await
+        .unwrap()
+        .verdict;
+    assert_eq!(s.correction_history(org).await.unwrap(), history);
+    s.record_run(redo(org, c.id, "repairs-3", "env", rejected.id))
+        .await
+        .unwrap();
+    assert_eq!(s.correction_history(org).await.unwrap(), history);
+    assert!(s
+        .observed_accepts(org, chrono::Utc::now(), 50)
+        .await
+        .unwrap()
+        .accepts
+        .iter()
+        .all(|a| a.corrected_at.is_none()));
+    let newest = s.insert_verdict(target(c.id, "sha256:last")).await.unwrap();
+    // An older declaration is a fact. Replaying it with a different
+    // request key confirms that fact without recording a second outcome.
+    assert_eq!(
+        s.declare_repair(declaration(), fixed.id).await.unwrap(),
+        recorded
+    );
+    let mut changed = declaration();
+    changed.note = Some("not the original request".into());
+    conflict(
+        s.declare_repair(changed, fixed.id).await,
+        "different metadata after redo",
+    );
+    conflict(
+        s.declare_repair(declaration(), newest.id).await,
+        "superseded original",
+    );
+
+    // Race a first declaration with a redo of the repairing verdict. If
+    // the link wins, it survives only as history. No link can start after
+    // the replacement and no repair can be charged twice.
+    let earlier = s
+        .insert_verdict(target(c.id, "sha256:earlier"))
+        .await
+        .unwrap();
+    let repair = s
+        .record_run(run(org, c.id, "repairs-4", "race"))
+        .await
+        .unwrap()
+        .verdict;
+    let offer = || NewOutcome {
+        verdict_id: earlier.id,
+        ..declaration()
+    };
+    let (linked, rechecked) = tokio::join!(
+        s.declare_repair(offer(), repair.id),
+        s.record_run(redo(org, c.id, "repairs-5", "race", repair.id))
+    );
+    rechecked.unwrap();
+    let expected = match linked {
+        Ok(row) => {
+            assert_eq!(s.declare_repair(offer(), repair.id).await.unwrap(), row);
+            1
+        }
+        Err(StoreError::Conflict(_)) => {
+            conflict(
+                s.declare_repair(offer(), repair.id).await,
+                "new link after redo",
+            );
+            0
+        }
+        Err(e) => panic!("{e}"),
+    };
+    conflict(
+        s.declare_repair(
+            NewOutcome {
+                verdict_id: newest.id,
+                ..declaration()
+            },
+            repair.id,
+        )
+        .await,
+        "new pair cannot point to a superseded repair",
+    );
+    assert_eq!(
+        s.outcomes_for_verdict(org, earlier.id).await.unwrap().len(),
+        expected
+    );
+    assert_eq!(
+        s.correction_history(org).await.unwrap().reports,
+        2 + expected as i64
+    );
+}
+
 async fn suite(s: S) {
     s.ping().await.unwrap();
     contracts(&s).await;
@@ -1420,6 +1611,7 @@ async fn suite(s: S) {
     redos(&s).await;
     decisions(&s).await;
     outcomes(&s).await;
+    repairs(&s).await;
     attempt_work(&s).await;
     idempotency(&s).await;
 }

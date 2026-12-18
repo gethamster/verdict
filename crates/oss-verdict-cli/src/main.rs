@@ -137,6 +137,11 @@ enum Command {
         /// before any check, with exit 3
         #[arg(long, value_name = "REV", requires = "all")]
         base: Option<String>,
+        /// If this run passes, declare a repair of an earlier acceptance in
+        /// the same project. A link records a claim. To retry only the link,
+        /// use outcome VERDICT boomerang --corrected-by REPAIR.
+        #[arg(long, value_name = "VERDICT", value_parser = verdict_number, conflicts_with = "all")]
+        fixes: Option<i64>,
         /// Do not show progress or check output
         #[arg(long, short)]
         quiet: bool,
@@ -400,6 +405,10 @@ enum Command {
         verdict: i64,
         #[arg(value_enum)]
         label: Label,
+        /// Declare an accepted repair by its verdict ID. Use with boomerang.
+        /// This retries only the original link, without running any checks.
+        #[arg(long, value_name = "REPAIR", value_parser = verdict_number, conflicts_with_all = ["cites", "note"])]
+        corrected_by: Option<i64>,
         /// What it cites, for example a decision or an issue URL
         #[arg(long, value_name = "TEXT")]
         cites: Option<String>,
@@ -429,7 +438,7 @@ enum Command {
         #[arg(long, value_name = "DAYS", default_value_t = 30, requires = "by",
               value_parser = clap::value_parser!(u32).range(1..=3650))]
         since_days: u32,
-        /// How many pieces of fully observed work to count
+        /// Maximum number of eligible file sets to count
         #[arg(long, value_name = "N", default_value_t = 50, conflicts_with = "by",
               value_parser = clap::value_parser!(u32).range(1..=1000))]
         last: u32,
@@ -442,6 +451,23 @@ enum Command {
         json: bool,
         #[command(flatten)]
         records: Records,
+    },
+    /// Compare the results for the same inputs
+    ///
+    /// Use two saved JSON captures. With --probe, run a trusted program twice
+    /// per subject instead. It receives the subject as its only argument.
+    /// It must print a JSON array of {"input": ..., "output": {...}}.
+    /// A difference does not select a winner.
+    #[command(after_help = "Exit codes: 0 complete, 2 missing or inconsistent results, 3 error.")]
+    Compare {
+        before: PathBuf,
+        after: PathBuf,
+        /// Path to a trusted local executable. No shell is used.
+        #[arg(long, value_name = "PROGRAM")]
+        probe: Option<PathBuf>,
+        /// Print all differences and unresolved inputs as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Print the agent skill: how an agent uses oss-verdict
     ///
@@ -789,6 +815,11 @@ async fn run(command: Command) -> Result<i32> {
             let projects = at.projects()?;
             for p in projects {
                 println!("{}: valid", p.label());
+                for rule in &p.contract.obligations {
+                    if rule.applicability == "release" {
+                        println!("  Release requirement {:?}  {:?}", rule.id, rule.scope);
+                    }
+                }
             }
             Ok(0)
         }
@@ -829,6 +860,7 @@ async fn run(command: Command) -> Result<i32> {
             work,
             redo,
             base,
+            fixes,
             no_reuse,
         } => {
             Place::no_password_in_flag(at.store.as_deref())?;
@@ -858,6 +890,11 @@ async fn run(command: Command) -> Result<i32> {
                 let tree = artifact::commit_tree(&at.dir, rev)?;
                 let held = artifact::contracts_in_tree(&at.dir, &tree, rev)?;
                 contract::still_judged(&at.dir, rev, &held)?;
+            }
+            if fixes.is_some() && (at.several() || at.place()?.keeps_nothing()) {
+                return Err(Error::Usage(
+                    "--fixes requires one contract and a persistent store".into(),
+                ));
             }
             let projects = at.projects()?;
             let p = &projects[0];
@@ -893,7 +930,10 @@ async fn run(command: Command) -> Result<i32> {
                 close(&api).await;
                 return code;
             }
-            let report = flow::run(&api, p, &opts).await;
+            let report = match fixes {
+                Some(id) => flow::run_repair(&api, p, &opts, id).await,
+                None => flow::run(&api, p, &opts).await,
+            };
             close(&api).await;
             print(&report?, format, render::output)
         }
@@ -1127,16 +1167,24 @@ async fn run(command: Command) -> Result<i32> {
         Command::Outcome {
             verdict,
             label,
+            corrected_by,
             cites,
             note,
             records,
         } => {
-            let api = Place::choose(records.place.store, records.place.server)?
-                .connect()
-                .await?;
+            let place = Place::choose(records.place.store, records.place.server)?;
+            if corrected_by.is_some()
+                && (!matches!(label, Label::Boomerang) || place.keeps_nothing())
+            {
+                return Err(Error::Usage(
+                    "--corrected-by requires boomerang and a persistent store".into(),
+                ));
+            }
+            let api = place.connect().await?;
             let body = oss_verdict_server::outcomes::RecordOutcome {
                 tenant: records.tenant,
                 verdict_id: verdict,
+                corrected_by,
                 label: match label {
                     Label::Boomerang => oss_verdict_store::OutcomeLabel::Boomerang,
                     Label::Clean => oss_verdict_store::OutcomeLabel::Clean,
@@ -1168,10 +1216,16 @@ async fn run(command: Command) -> Result<i32> {
                     } else {
                         ""
                     };
-                    println!(
-                        "verdict {verdict}: {} {already}recorded",
-                        body.label.as_str()
-                    );
+                    if let Some(id) = corrected_by {
+                        println!(
+                            "verdict {verdict}: declared repair by verdict {id} {already}recorded"
+                        );
+                    } else {
+                        println!(
+                            "verdict {verdict}: {} {already}recorded",
+                            body.label.as_str()
+                        );
+                    }
                     Ok(0)
                 }
                 oss_verdict_cli::api::Written::Conflict(m) => Err(Error::Usage(m)),
@@ -1236,6 +1290,25 @@ async fn run(command: Command) -> Result<i32> {
             };
             emit(text.as_bytes(), "the Boomerang Rate")?;
             Ok(0)
+        }
+        Command::Compare {
+            before,
+            after,
+            probe,
+            json,
+        } => {
+            let report =
+                oss_verdict_cli::compare::compare(&before, &after, probe.as_deref()).await?;
+            let text = if json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report).expect("a comparison serializes")
+                )
+            } else {
+                report.text()
+            };
+            emit(text.as_bytes(), "the comparison")?;
+            Ok(if report.complete() { 0 } else { EXIT_UNDECIDED })
         }
         Command::Skill => {
             emit(oss_verdict_cli::SKILL.as_bytes(), "the skill")?;

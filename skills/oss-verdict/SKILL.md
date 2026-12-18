@@ -33,7 +33,9 @@ A saved pass with a change's `headSha` requires both run commits to match it. Th
 
 **Keep check failures diagnosable.** Prefer running a test command directly. If you must inspect its output, print the failing test names before returning the original exit code. A shell that exits before printing captured output leaves Verdict with nothing to report. Keep secrets out of check output. Use `oss-verdict show` with the same contract, store and environment to inspect the last lines a failing check emitted.
 
-**When you fix work an earlier verdict accepted**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
+**For a known repair**, use `oss-verdict run --fixes VERDICT` with the earlier accepted verdict number, one contract and a persistent store. If the repair passes, the CLI links it to that verdict. Do not infer a correction from the order of changes. Do not add a second manual outcome for the same repair. If the link fails after acceptance, retry only the declaration with `oss-verdict outcome VERDICT boomerang --corrected-by REPAIR` using the original IDs, tenant and store. A new run can judge different files. A declaration alone cannot verify a fix. Require the same reproducible case to fail on the earlier files and pass on the new ones before using it as training evidence. The follow-up counts in `rate` separate unknown outcomes from verified successes. All-time history preserves reports on superseded verdicts. Only a person can confirm a clean outcome.
+
+**For a correction without a linked repair run**, record that it came back: `oss-verdict outcome VERDICT boomerang --cites "<the requirement or issue it broke>" --note "<what it got wrong>"`. VERDICT is the number in that verdict's Verdict row (`1` for `#1`); `oss-verdict show --commit <the accepted commit>`, with the same `--env`, `--store` or `--server` as that run, prints it again. Record only `boomerang`: whether work held (`clean`) is for a person to say, not the agent that did it. `oss-verdict rate` shows how much accepted work came back.
 
 **If your spans reach a service that reads traces**, record your runs to that service and pass your trace thread with `--trace-thread ID` (or `$OSS_VERDICT_TRACE_THREAD`): your spans' `verdict.thread.id`, else their `gen_ai.conversation.id`. A correction your traces later mark as after acceptance then counts against that verdict on its own.
 
@@ -53,7 +55,15 @@ On Windows, stop a hung check with Ctrl-C in the console running oss-verdict, or
 
 `oss-verdict traces THREAD` shows what a thread's OpenTelemetry traces say (model calls, tokens, cost, checks, corrections), from a service that reads them. `oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.
 
+## Compare behavior
+
+Use `oss-verdict compare BEFORE AFTER --json` for two saved captures. A capture has `artifact`, `environment`, `adapter` and `cases`. Each case has an `input` and at least two identical `observations` for a stable result. Use the same environment and adapter. With `--probe PROGRAM`, a trusted executable receives one subject per call, twice per subject. It prints an array of objects with `input` and `output`. Each output is a nonempty object. Use safe, repeatable inputs. Preserve the actual result and independent expectation. Compare deterministic fields. Keep incidental timing data separate. A release can also have an independent pin.
+
+Exit 0 means complete, 2 means unresolved inputs and 3 means an error. A difference alone does not establish a defect. Repair a violation of an approved requirement. If the intended result is unclear, show a small example and get a decision. Preserve the earlier contract.
+
 ## Writing obligations
+
+Separate the general behavior from an exact release value. Use `applicability = "release"` and `scope = "2026.12"` for a specific release. All mandatory checks still apply. Use a separate contract file for a check that runs only on a release.
 
 `init` already wrote a `tests` check and an obligation that the tests pass. Add an obligation for each thing the task must make true, with a check that tests exactly that: a new `[[check]]` with its own `id`, or an existing one by its `id`.
 

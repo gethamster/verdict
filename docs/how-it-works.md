@@ -102,6 +102,24 @@ Read it with `oss-verdict rate` or `GET /v1/metrics/boomerang-rate`. To compare 
 
 Trace tools show what happened in a run, and eval tools score an output. oss-verdict ties each verdict to one artifact and allows `unknown` as an answer.
 
+### Follow-up at a specific age
+
+The Boomerang Rate counts all recorded corrections for the selected work. The follow-up report uses the same accepted files and a specific age.
+
+- **Corrected.** The store recorded a correction by the end of the period. A later positive result cannot cancel it.
+- **Held.** A person recorded a clean outcome at or after the end of the period. There was no recorded correction in that period.
+- **Unknown.** There is insufficient information. A clean outcome before the end of the period is insufficient.
+
+For example, a correction on day 31 counts in the Boomerang Rate. It does not count as a correction in the 30-day report. The report uses the time when the store recorded each outcome. A report with `--window-days 0` uses all outcomes to date. Work that is too recent stays pending.
+
+Coverage is the fraction with a known outcome. The lower bound counts verified successes only. The upper bound includes unknown outcomes as possible successes. This range shows the effect of missing information. It is not a statistical confidence interval. If there is no eligible work, the three fractions are null.
+
+### Correction history
+
+`rate` also reports all correction records for the organization, regardless of the time window, last-N limit or later revisions. Each report counts once. Two repairs of the same accepted verdict count as two reports on one acceptance. The counts distinguish manual reports, including repair declarations, from corrections recorded through traces. These are reports about accepted work. They do not establish that the work shipped or that a fix succeeded.
+
+For example, a correction on verdict 12 stays in history when a recheck replaces verdict 12. The new verdict has its own outcomes. A rejection removes the files from the current accepted group unless another environment still accepts them.
+
 ## Traces
 
 `oss-verdict-server` follows the OpenTelemetry spans an OTel Collector writes to ClickHouse and keeps one deduplicated fact per span in Postgres. Set `OSS_VERDICT_CLICKHOUSE_URL` to turn it on ([settings](server.md#traces)). Then `GET /v1/traces/threads/{thread}`, or `oss-verdict traces THREAD`, shows what a thread did: its spans, its model calls with tokens and cost, the checks its spans report, and events such as corrections after acceptance. Traces describe the work; verdicts still come only from checks and posted evidence.
