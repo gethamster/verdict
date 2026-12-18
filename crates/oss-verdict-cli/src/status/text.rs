@@ -285,15 +285,17 @@ impl Status {
                 Some("after") => "After: ",
                 _ => "",
             };
-            let revision = match shot.binding.as_deref() {
-                Some("current") if shot.status != "out_of_date" => "Current",
-                Some("previous") => "Previous",
-                Some("unbound") => "Unbound",
-                _ if shot.status == "out_of_date" => "Out of date",
-                _ => "Unknown revision",
+            let revision = match (shot.status.as_str(), shot.binding.as_deref()) {
+                ("out_of_date", Some("previous")) => "[Previous] [Out of date]",
+                ("out_of_date", Some("unbound")) => "[Unbound] [Out of date]",
+                ("out_of_date", _) => "[Out of date]",
+                (_, Some("current")) => "[Current]",
+                (_, Some("previous")) => "[Previous]",
+                (_, Some("unbound")) => "[Unbound]",
+                _ => "[Unknown revision]",
             };
             let caption = shot.caption.as_deref().unwrap_or("Screenshot");
-            lines.push(format!("  {prefix}{caption} [{revision}]"));
+            lines.push(format!("  {prefix}{caption} {revision}"));
         }
         lines.push(String::new());
     }
