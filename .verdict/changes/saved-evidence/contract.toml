@@ -1,0 +1,16 @@
+project = "oss-verdict"
+thread = "saved-evidence"
+version = 3
+
+[[check]]
+id = "saved-evidence"
+run = "cargo test --locked -p oss-verdict-cli --test status_evidence saved_evidence -- --exact"
+expect = "test saved_evidence ... ok"
+files = ["crates/oss-verdict-cli/tests/status_evidence.rs", "crates/oss-verdict-cli/tests/common/mod.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "revision"
+claim = "A saved status keeps the revision of each image and identifies previous results in text and JSON. A historical contract cannot give a current pass."
+falsifier = "An image with no revision appears current, a previous result loses its label, a historical contract passes, or a valid saved pass fails because an image has no revision."
+check = "saved-evidence"

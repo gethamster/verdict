@@ -233,7 +233,7 @@ async fn saved_status_and_mcp_results_render_the_same_fields_in_the_same_order()
     let full = read("full", 1).await;
     assert!(full.starts_with("Release evidence\nVerdict Failed\n"));
     assert!(full.contains("Comes from a decision: Cache cap"));
-    assert!(full.contains("SCREENSHOTS (1) Passed\n  After: Cache"));
+    assert!(full.contains("SCREENSHOTS (1)\n  After: Cache [Unknown revision]"));
     assert!(full.contains("Checked 1234567 at 12:00 PM +01:00"));
     assert!(full.contains("verdict request test  (proposed)"));
     assert!(!full.contains("If you merge now"));

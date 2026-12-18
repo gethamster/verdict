@@ -128,13 +128,17 @@ struct Contract {
     declared_author: Option<String>,
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    historical: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Screenshot {
     id: String,
-    caption: String,
+    caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
     side: Option<String>,
     status: String,
     url: Option<String>,
@@ -188,6 +192,8 @@ pub struct Status {
     counts: Counts,
     running: Option<Value>,
     contract: Option<Contract>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_result: Option<String>,
     obligations: Vec<Row>,
     screenshots: Vec<Screenshot>,
     run: Option<Run>,
@@ -291,7 +297,10 @@ impl Status {
         let Some(run) = &self.run else { return false };
         let head_changed = matches!((&run.commit, &run.current_commit),
             (Some(checked), Some(head)) if checked != head);
-        !run.out_of_date
+        self.contract
+            .as_ref()
+            .is_none_or(|c| c.historical != Some(true))
+            && !run.out_of_date
             && !head_changed
             && self.next.is_none()
             && self.counts.passed > 0
@@ -310,6 +319,7 @@ impl Status {
             counts: Counts::default(),
             running: None,
             contract: None,
+            previous_result: None,
             obligations: vec![],
             screenshots: vec![],
             run: None,
@@ -374,6 +384,7 @@ impl Status {
                 written_by: None,
                 declared_author: None,
                 locked: false,
+                historical: None,
                 label: Some(p.label()),
             });
             return Ok(status);
@@ -387,6 +398,7 @@ impl Status {
             written_by: None,
             declared_author: (author != "unspecified").then(|| author.clone()),
             locked: true,
+            historical: None,
             label: Some(p.label()),
         });
         if !p.matches(&frozen.0)? || !p.unpinned(&frozen.0)?.is_empty() {

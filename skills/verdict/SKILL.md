@@ -33,7 +33,7 @@ Run `verdict validate` before approval. After approval, use `verdict freeze`. Af
 
 Use `verdict status` for the project decision and a summary of each contract, `status --format full` for every obligation with its source and cited evidence, or `status --format json` for the grouped status. It runs no checks. Exit 0 means passed, 1 failed, 2 undecided (including a missing or outdated contract), 3 error, and 4 unavailable. `status --input FILE` or `--input -` displays a saved status or single-change MCP result. This describes only that snapshot. Use `show` to verify the current files. Commands marked `(proposed)` are display text only.
 
-A saved pass with a change's `headSha` requires both run commits to match it. The local `declared_author` is a label. Verify authorship and the time of the freeze independently.
+A saved pass with a change's `headSha` requires both run commits to match it. A historical contract cannot supply a current pass. Use `status --input FILE --format full` to check the revision of each screenshot. An unbound image has no revision. An older export can omit the revision label. The local `declared_author` is a label. Verify authorship and the time of the freeze independently.
 
 **Keep check failures diagnosable.** Prefer running a test command directly. If you must inspect its output, print the failing test names before returning the original exit code. A shell that exits before printing captured output leaves Verdict with nothing to report. Keep secrets out of check output. Use `verdict show` with the same contract, store and environment to inspect the last lines a failing check emitted.
 
