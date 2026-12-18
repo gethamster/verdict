@@ -62,7 +62,7 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
   - `limitations`: what the obligation's evidence does not show, as one string or as a list of strings. A list is frozen as its strings joined with `; `, so it is the same contract, with the same digest, as that one string. A list that is empty, or that holds an empty string or anything but strings, is refused (exit 3).
 - At least one obligation must be mandatory. Unknown fields are refused.
 - Defaults never change, so the same file always freezes to the same contract.
-- `init` picks the project's test command (`cargo test`, `go test ./...`, `pytest` or `npm test`). `cargo test` and `go test` pass when a project has no tests, so for Rust and Go it adds a second check, listing the tests without running them, that requires at least one test. For any other project it writes a check that fails until you set it.
+- `init` picks the project's test command (`cargo test`, `go test ./...`, `pytest` or `npm test`). `cargo test` and `go test` pass when a project has no tests, so for Rust and Go it adds a second check, listing the tests without running them, that requires at least one test. For an unknown project or a blank Node.js test script it writes a check that fails until you set it. Check that the command runs real tests. A successful exit alone cannot prove that a test ran.
 
 ### A contract inside a Markdown document
 
@@ -127,7 +127,7 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 
 ## Change contracts
 
-`.oss-verdict/contract.toml` is the project's standing contract. A contract for one change lives beside it, in a folder of its own under `.oss-verdict/changes/`:
+`.oss-verdict/contract.toml` is the project’s standing contract. If you omit both `--contract` and `--all`, the local commands select only that contract. When change contracts exist, a message on standard error explains the selection. Use `show --all` to read every decision. Use `status --contract FILE --json` for one result. A contract for one change lives beside it, in a folder of its own under `.oss-verdict/changes/`:
 
 ```text
 .oss-verdict/
@@ -212,7 +212,7 @@ Use the same adapter and environment for the other file. These labels describe t
 
 Inputs match by JSON value. Object key order does not matter. Array order matters. Each input must have two or more identical, nonempty output objects on each side. Otherwise the input is unresolved. Stability applies to the entire output object. Exclude incidental timing values from the compared fields. Keep them in separate evidence if needed. A missing field differs from a field with a null value.
 
-The text report shows a short example for up to five groups of changed fields. Changes in the same fields can have different causes. The JSON report includes every changed input with its changed fields. Each group has a zero-based `example_index` in `differences`. The shortest array input comes first for example selection. The length of the JSON breaks ties.
+The text report shows up to five different pairs of before and after values. Each count applies to that pair of changed fields and values. Changes in the same fields can have different causes. The JSON report includes every changed input and groups them by field names. Each group has a zero-based `example_index` in `differences`. The shortest array input comes first for example selection. The length of the JSON breaks ties.
 
 Exit 0 means the comparison is complete. Exit 2 means at least one input is unresolved. Exit 3 indicates an error. A difference alone cannot establish a defect. Use an approved requirement to determine the correct behavior. If the requirement is missing, get a decision before you add a test to a new contract version.
 

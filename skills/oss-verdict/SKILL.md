@@ -15,6 +15,10 @@ States are never averaged, and optional obligations never block. These rules are
 
 ## The loop
 
+The coordinator drafts the contract and asks for approval. The coding agent implements the change. If you are the coding agent, keep the approved checks fixed and report gaps to the coordinator. Only the coordinator or maintainer should freeze a new version.
+
+Use `validate --all`, `freeze --all`, `run --all --brief` and `show --all` to include every change contract. The default selects only the project contract. For raw JSON, use `status --contract FILE --json` or `show --contract FILE --json` for each contract. Verify that the test command runs real tests. A blank Node.js test script needs a replacement command.
+
 1. `oss-verdict init` writes `.oss-verdict/contract.toml` with a check that runs the project's tests (`cargo test`, `go test ./...`, `pytest` or `npm test`). For Rust and Go, whose test runners pass when there are no tests, a second check requires at least one test. For any other project it writes a check that fails until you set it.
 2. Write the obligations (below). Show them to the person you work for; they approve them.
 3. `oss-verdict freeze`, before changing any code (`freeze --all` and `run --all` when the project has [change contracts](#a-contract-for-one-change)).
@@ -60,6 +64,8 @@ On Windows, stop a hung check with Ctrl-C in the console running oss-verdict, or
 `oss-verdict traces THREAD` shows what a thread's OpenTelemetry traces say (model calls, tokens, cost, checks, corrections), from a service that reads them. `oss-verdict demo` shows the whole loop on a sample project. `oss-verdict completions <shell>` prints shell completions, and `oss-verdict skill` prints this file.
 
 ## Compare behavior
+
+The short view shows up to five distinct changes in values. The JSON groups use field names and include every changed input. Inspect the differences before proposing a new requirement.
 
 Use `oss-verdict compare BEFORE AFTER --json` for two saved captures. A capture has `artifact`, `environment`, `adapter` and `cases`. Each case has an `input` and at least two identical `observations` for a stable result. Use the same environment and adapter. With `--probe PROGRAM`, a trusted executable receives one subject per call, twice per subject. It prints an array of objects with `input` and `output`. Each output is a nonempty object. Use safe, repeatable inputs. Preserve the actual result and independent expectation. Compare deterministic fields. Keep incidental timing data separate. A release can also have an independent pin.
 

@@ -7,11 +7,11 @@ The person decides what "done" means; the agent proves it. The obligations are f
 | Step | Who | What |
 |---|---|---|
 | 1 | You, once per project | `oss-verdict init` writes `.oss-verdict/contract.toml`. Install the skill and, for Claude Code, the Stop hook (below). |
-| 2 | Agent | Writes obligations for the task: a claim, a falsifier and a check for each. |
+| 2 | Coordinator | Writes obligations for the task: a claim, a falsifier and a check for each. |
 | 3 | You | Review them. Add what's missing, cut what isn't the task. |
-| 4 | You or the agent | `oss-verdict freeze`, before any code changes. |
-| 5 | Agent | Does the work, then `oss-verdict run` before saying it is done. On a reject it fixes the work, never the contract. |
-| 6 | Anyone | When a review, a bug report or a signal finds something the obligations missed, the agent adds the obligation that would have caught it. |
+| 4 | You or the coordinator | `oss-verdict freeze --all`, before any code changes. |
+| 5 | Coding agent | Does the work, then `oss-verdict run --all` before saying it is done. On a reject it fixes the work, never the contract. |
+| 6 | Anyone | When a review, a bug report or a signal finds something the obligations missed, the coordinator proposes the requirement for the next version. |
 
 A verdict stands for its files in its environment: running again on unchanged files reprints it. The agent gets a new verdict by changing the files, not by retrying. When a reject came from the machine and not the work (a flaky test, a missing tool), a person can [redo the verdict](cli.md#redoing-a-verdict) with `oss-verdict run --redo REASON`; the agent reports the problem instead of editing files only to be judged again.
 
@@ -50,16 +50,16 @@ Reinstall it after upgrading oss-verdict. The source is [skills/oss-verdict/SKIL
 **Other agents** read the same file. Save it where the agent reads instructions, or add a line like this to the project's `AGENTS.md`:
 
 ```markdown
-Before saying a task is done, run `oss-verdict run` and follow `.claude/skills/oss-verdict/SKILL.md`.
+Before saying a task is done, run `oss-verdict run --all --brief` and follow `.claude/skills/oss-verdict/SKILL.md`.
 ```
 
 The Stop hook below is specific to Claude Code; other agents rely on the skill alone.
 
-In its own loop an agent should run `oss-verdict run --brief` (or set `OSS_VERDICT_BRIEF=1` for it). It then reads the progress and the last 50 lines of each check that failed or could not run, and none of what the passing checks printed ([brief output](cli.md#checks)).
+In its own loop an agent should run `oss-verdict run --all --brief` (or set `OSS_VERDICT_BRIEF=1` for it). It then reads the progress and the last 50 lines of each check that failed or could not run, and none of what the passing checks printed ([brief output](cli.md#checks)).
 
 ## A Stop hook
 
-Claude Code runs Stop hooks whenever Claude finishes responding. This one sends Claude back once, with the verdict, when the frozen contract rejects the current files or can't decide yet. Save it as `.claude/hooks/verdict-stop.sh` (`mkdir -p .claude/hooks` first), then make it executable with `chmod +x .claude/hooks/verdict-stop.sh`:
+Claude Code runs Stop hooks whenever Claude finishes responding. This hook checks the project and change contracts. It sends Claude back once, with the verdict, when a frozen contract rejects the current files or can't decide yet. Save it as `.claude/hooks/verdict-stop.sh` (`mkdir -p .claude/hooks` first), then make it executable with `chmod +x .claude/hooks/verdict-stop.sh`:
 
 <!-- stop-hook -->
 ```sh
@@ -72,7 +72,7 @@ if printf '%s' "$input" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*t
 fi
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 1
 [ -f .oss-verdict/contract.toml ] || exit 0    # no contract in this project
-oss-verdict run --quiet >&2
+oss-verdict run --all --brief >&2
 case $? in
   0) exit 0 ;;       # accept
   1 | 2) exit 2 ;;   # reject or undecided: Claude reads the verdict and keeps working
