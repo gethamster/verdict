@@ -1,0 +1,42 @@
+project = "oss-verdict"
+thread = "project-layout"
+version = 1
+
+[[check]]
+id = "new_project"
+run = "cargo test --locked -p oss-verdict-cli --test layout new_project -- --exact"
+expect = "test new_project ... ok"
+files = ["crates/oss-verdict-cli/tests/layout.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "new_project"
+claim = "New projects use .verdict for the contract and ignore file. The skill and help use the same path."
+falsifier = "The command creates another project folder, overwrites the file or gives different setup instructions."
+check = "new_project"
+
+[[check]]
+id = "history_and_base"
+run = "cargo test --locked -p oss-verdict-cli --test layout history_and_base -- --exact"
+expect = "test history_and_base ... ok"
+files = ["crates/oss-verdict-cli/tests/layout.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "history_and_base"
+claim = "A directory rename preserves earlier decisions on their original files. Base checks detect a removed requirement before and after the rename."
+falsifier = "An earlier revision cannot be read, an old decision covers new files, or the gate skips a change contract."
+check = "history_and_base"
+
+[[check]]
+id = "ambiguous_layout"
+run = "cargo test --locked -p oss-verdict-cli --test layout ambiguous_layout -- --exact"
+expect = "test ambiguous_layout ... ok"
+files = ["crates/oss-verdict-cli/tests/layout.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "ambiguous_layout"
+claim = "An ambiguous project fails until the caller selects a specific contract or resolves the conflict."
+falsifier = "Automatic selection discards part of the contract set."
+check = "ambiguous_layout"
