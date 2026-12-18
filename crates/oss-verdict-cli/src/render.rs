@@ -131,12 +131,7 @@ fn markdown_with(r: &Report, tails: bool) -> String {
 fn output_tails(r: &Report) -> String {
     let mut s = String::new();
     let mut seen = std::collections::BTreeSet::new();
-    let weighed = r.judged.iter().flat_map(|j| &j.evidence_ids);
-    for e in weighed.filter_map(|id| r.evidence(*id)) {
-        let o = &e.evidence.observation;
-        let (Some("fail"), Some(tail)) = (o["result"].as_str(), o["output_tail"].as_str()) else {
-            continue;
-        };
+    for (e, tail) in r.failure_output() {
         let check = e.evidence.procedure_id.as_deref().unwrap_or("?");
         if !seen.insert(check) {
             continue;

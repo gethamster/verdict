@@ -69,6 +69,8 @@ async fn only_the_current_files_in_the_right_environment_are_judged() {
     assert!(s["mode"].is_null() && s["merge"].is_null() && s["actions"] == json!([]));
     let full = cli(&d, &["status", "--server", &url, "--format", "full"], 1).await;
     assert!(full.contains("Comes from a decision: ADR-3"));
+    assert!(full.contains("oss-verdict show"));
+    assert!(!full.contains("private-tail"));
     assert!(!full.contains("Chief"));
     assert_eq!(
         run,
@@ -83,6 +85,71 @@ async fn only_the_current_files_in_the_right_environment_are_judged() {
     assert_eq!(parsed(&get(2).await)["verdict"], "out_of_date");
     std::fs::write(d.join(FILE), "invalid contract").unwrap();
     assert_eq!(parsed(&get(3).await)["verdict"], "error");
+}
+
+#[tokio::test]
+async fn local_authorship_is_a_declaration_even_after_export() {
+    let d = temp("author");
+    let url = serve(mem_app()).await;
+    let mut text = checks_text(&[("ok", "true")]);
+    text.insert_str(0, "author = \"Chief\"\n");
+    std::fs::write(d.join(FILE), text).unwrap();
+    cli(&d, &["freeze", "--server", &url], 0).await;
+    let s = cli(&d, &["status", "--server", &url, "--format", "json"], 2).await;
+    let c = &parsed(&s)["contract"];
+    assert_eq!(c["declared_author"], "Chief");
+    assert!(c["written_by"].is_null());
+    assert_eq!(c["locked"], true);
+    std::fs::write(d.join("saved.json"), s).unwrap();
+    let full = cli(
+        &d,
+        &["status", "--input", "saved.json", "--format", "full"],
+        2,
+    )
+    .await;
+    assert!(full.contains("Declared author: Chief"));
+    assert!(!full.contains("written by Chief"));
+    assert!(!full.contains("can't edit"));
+    assert!(!full.contains("oss-verdict show"));
+}
+
+#[tokio::test]
+async fn a_saved_pass_must_match_the_enclosing_change() {
+    let d = temp("head");
+    let read = |v: Value, code| {
+        std::fs::write(d.join("input.json"), v.to_string()).unwrap();
+        cli(&d, &["status", "--input", "input.json"], code)
+    };
+    let mut v = exported();
+    v["verdict"] = json!("passed");
+    v["obligations"][0]["mandatory"] = json!(false);
+    v["next"] = Value::Null;
+    let head = v["run"]["commit"].clone();
+    let newer = json!("b".repeat(40));
+    for (outer, expected) in [
+        (head.clone(), 0),
+        (newer.clone(), 3),
+        (Value::Null, 3),
+        (json!(17), 3),
+    ] {
+        let change = json!({"headSha":outer,"verdict":v});
+        for content in [
+            change.clone(),
+            json!({"sourceChange":change}),
+            json!({"sourceChanges":[change]}),
+        ] {
+            read(json!({"result":{"structuredContent":content}}), expected).await;
+        }
+    }
+    for key in ["commit", "current_commit"] {
+        let mut incomplete = v.clone();
+        incomplete["run"][key] = Value::Null;
+        read(json!({"headSha":head,"verdict":incomplete}), 3).await;
+    }
+    v["verdict"] = json!("out_of_date");
+    v["run"]["out_of_date"] = json!(true);
+    v["run"]["current_commit"] = newer.clone();
+    read(json!({"headSha":newer,"verdict":v}), 2).await;
 }
 
 #[tokio::test]

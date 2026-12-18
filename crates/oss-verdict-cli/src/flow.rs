@@ -409,6 +409,21 @@ impl Report {
         self.evidence.iter().find(|e| e.id == id)
     }
 
+    /// Only output cited by the verdict can be shown for a failed check.
+    pub(crate) fn failure_output(&self) -> impl Iterator<Item = (&StoredEvidence, &str)> {
+        self.judged
+            .iter()
+            .flat_map(|j| &j.evidence_ids)
+            .filter_map(|id| self.evidence(*id))
+            .filter_map(|e| {
+                let o = &e.evidence.observation;
+                match (o["result"].as_str(), o["output_tail"].as_str()) {
+                    (Some("fail"), Some(tail)) if !tail.is_empty() => Some((e, tail)),
+                    _ => None,
+                }
+            })
+    }
+
     /// 0 accept, 1 reject, 2 undecided, including a verdict this run did not
     /// settle.
     pub fn exit_code(&self) -> i32 {
