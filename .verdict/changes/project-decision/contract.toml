@@ -1,0 +1,16 @@
+project = "oss-verdict"
+thread = "project-decision"
+version = 1
+
+[[check]]
+id = "project"
+run = "cargo test --locked -p verdict --test project project_decision -- --exact"
+expect = "test project_decision ... ok"
+files = ["crates/verdict/tests/project.rs"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "project"
+claim = "The public command checks the project and every change by default. An explicit selection can inspect one contract."
+falsifier = "A project pass masks a rejection, an unfrozen change is skipped, or the text, exit code and JSON disagree."
+check = "project"
