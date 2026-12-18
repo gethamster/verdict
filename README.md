@@ -3,9 +3,9 @@
 [![License: Apache-2.0 with Commons Clause](https://img.shields.io/badge/license-Apache--2.0%20%2B%20Commons%20Clause-blue)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](rust-toolchain.toml)
 
-Define what an agent must deliver before it starts. Run the agreed checks and get a verdict for the exact files you review.
+Freeze what "done" means before an agent starts, run the checks that prove it after, and get a verdict for the exact files.
 
-Each requirement names a check and a result that would disprove it. Freeze those requirements in a contract. If the files change, the old verdict stays with the old files.
+Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
 
 > Early stage: the CLI, the verdict rules and the HTTP API work, and may still change.
 
