@@ -7,8 +7,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 publish = false
-license-file = "LICENSE"
-repository = "https://github.com/gethamster/oss-verdict"
+license = "MIT"
+repository = "https://github.com/gethamster/verdict"
 
 [workspace.dependencies]
 oss-verdict-schema = { path = "crates/oss-verdict-schema" }

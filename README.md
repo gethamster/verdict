@@ -1,96 +1,75 @@
-# oss-verdict
+# Verdict
 
-[![License: Apache-2.0 with Commons Clause](https://img.shields.io/badge/license-Apache--2.0%20%2B%20Commons%20Clause-blue)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](rust-toolchain.toml)
+**Did the agent do what you asked?** Verdict checks the exact files against requirements you agreed on before work started.
 
-Freeze what "done" means before an agent starts, run the checks that prove it after, and get a verdict for the exact files.
+You or your agent write a contract. Each requirement has a check and a description of what would prove it false. Freeze the contract. When the agent finishes, run the checks. Verdict shows which requirement failed and the evidence for that decision.
 
-Agents say "done" when the tests never ran, when "done" was never pinned down, or when the code changed after the last run. oss-verdict fixes the checks for a task before the work starts, makes every obligation say what would prove it false, and records a verdict tied to a digest of the files, with exit codes an agent, a hook or CI can act on.
+| Requirement | Actual result | Verdict |
+|---|---|---|
+| Print `hello, world` | `hello, world` | **ACCEPT** |
+| Print `hello, world` | `hello world` | **REJECT** |
 
-> Early stage: the CLI, the verdict rules and the HTTP API work, and may still change.
+One missing comma changes the verdict. A missing check result can leave the decision open. A pass only covers the requirements you specified.
 
-```text
-$ oss-verdict demo
-Sample project in /tmp/oss-verdict-demo-VWN5mj (deleted afterwards), held in memory.
-
-1. hello.sh prints "hello, world":
-
-## oss-verdict: ACCEPT
-
-| | |
-|---|---|
-| Contract | `local/demo/hello v1` |
-| Artifact | `sha256:b4bc3ede7b82b0fb0d53f71ce3c1b9072e5d67ee4c2c5a40569f37aae8d9099e` (manifest) |
-| Environment | `macos-aarch64` |
-| Evaluator | `oss-verdict-evaluator-1` |
-| Verdict | #1 |
-
-| Obligation | Mandatory | State | Evidence |
-|---|---|---|---|
-| `greets`: hello.sh prints exactly "hello, world". | yes | supported | #1 `greeting` pass (exit 0, 13 ms) |
-
-2. Now hello.sh prints "hello world", without the comma:
-
-## oss-verdict: REJECT
-
-| | |
-|---|---|
-| Contract | `local/demo/hello v1` |
-| Artifact | `sha256:76f9c7ab7742b1dc8b6462451bfa51ce656d6f6867c7bf72868a9090c8b60411` (manifest) |
-| Environment | `macos-aarch64` |
-| Evaluator | `oss-verdict-evaluator-1` |
-| Verdict | #2 |
-
-| Obligation | Mandatory | State | Evidence |
-|---|---|---|---|
-| `greets`: hello.sh prints exactly "hello, world". | yes | contradicted | #2 `greeting` fail (exit 1, 10 ms) |
-
-Next: repair or reject
-
-Same contract, two artifacts, two verdicts. On your own project: `oss-verdict init`, `oss-verdict freeze` before the work, and `oss-verdict run` after it.
-```
-
-## Highlights
-
-- **"Done" is defined first.** The obligations and the checks that prove them are frozen before the work. A frozen version never changes, and every verdict names the version it was judged against.
-- **Bound to the exact files.** A verdict names a digest of the bytes of the files it judged, so changed files need a new verdict.
-- **No averaging.** One contradicted mandatory obligation rejects, whatever else passed. The rules are fixed and versioned.
-- **Cheap to keep current.** A check can declare the files it depends on. After an unrelated change its pass is reused, and the new verdict says so.
-- **Local by default.** One binary and one SQLite file, with nothing to start. Use Postgres or a shared server when a team needs one.
-- **Made for agents.** An agent skill, a Claude Code Stop hook, and exit codes that agents and CI can act on.
-- **Standard formats.** Markdown for people, JSON for tools, and in-toto statements ready to sign.
-- **Tracks what comes back.** Label accepted work that later needed fixing, or, with the service reading traces, let a trace correction label it. Read the Boomerang Rate.
-- **Reads your OpenTelemetry traces.** Run the service on Postgres to follow any OTel Collector that feeds ClickHouse. Per thread it shows model calls and tokens (GenAI conventions), plus cost, checks and corrections from a few optional attributes of its own.
+[Install](#install) · [Use with an agent](#use-with-an-agent) · [Compare behavior](#compare-behavior) · [CLI](docs/cli.md) · [Contribute](CONTRIBUTING.md)
 
 ## Install
 
-With Rust 1.85 or newer, install the command, and the server if you run the service:
+Verdict runs locally with SQLite. You need Rust 1.85 or later and a POSIX shell. For Windows, install [Git for Windows](https://gitforwindows.org) for `sh`. Use Git for projects under Git version control.
+
+From the root of this checkout, install the CLI and run the example.
 
 ```sh
-cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
-cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-server
+cargo install --locked --path crates/oss-verdict-cli
+oss-verdict demo
 ```
 
-While the repository is private, cargo needs your git credentials for it: set `CARGO_NET_GIT_FETCH_WITH_CLI=true` so that it fetches with the `git` command.
+The demo runs the two cases above in a temporary folder. It deletes the folder when it finishes. The demo succeeds when the first case passes and the second fails.
 
-It needs a POSIX shell, and git for projects under git. It works on macOS, Linux, WSL and Windows, where it needs [Git for Windows](https://gitforwindows.org) for `sh`.
+Once the public repository is available, you can install the same CLI directly.
+
+```sh
+cargo install --locked --git https://github.com/gethamster/verdict oss-verdict-cli
+```
+
+## Use with an agent
+
+Give your coding agent this instruction in a project that has tests.
+
+```text
+Read the instructions from oss-verdict skill.
+Use the existing contract. If there is no contract, run oss-verdict init.
+Propose one check for each requirement in my request.
+Tell me which requirements you cannot check. Show me the contract.
+Wait for my approval. Then freeze the contract before you change the code.
+Run oss-verdict run --brief after the change.
+Report the decision and the evidence for each failed or unknown requirement.
+Do not weaken a check to get a pass.
+```
+
+For a shared project, let a reviewer control the frozen contract and the [merge gate](docs/ci-and-gates.md). A local freeze alone cannot verify who approved a requirement.
 
 ## Quick start
 
-In a project that is committed and builds, so lock files exist (a check that creates or changes a judged file stops the run):
+Use a project that builds and has a lock file if its package manager needs one. Review each shell command before you run it. A check can execute code from the project.
 
 <!-- quickstart -->
 ```sh
-oss-verdict init      # a contract whose check runs your tests
-# edit .oss-verdict/contract.toml: one obligation per thing the task must make true
-oss-verdict freeze    # before the work: from here on the contract is fixed
-# ... the work happens ...
-oss-verdict run       # after it: run the checks and print the verdict
-oss-verdict show      # the verdict again, any time
+oss-verdict init
+# Review .oss-verdict/contract.toml. Set the test command if necessary.
+oss-verdict validate
+oss-verdict freeze
+# Make the change.
+oss-verdict run --brief
+oss-verdict show
 ```
 <!-- /quickstart -->
 
-An obligation names what the work must make true, what would prove it false, and the check that looks:
+`init` creates a starter contract. `validate` checks its structure. Only `run` executes the checks in this sequence. `show` reads the stored verdict for the current files. If a file changes, run the checks again.
+
+### Check a specific requirement
+
+A test runner can exit successfully when it finds no matching tests. Use `expect` to require evidence that the selected test ran. Add this example to a Rust project that has the named test.
 
 ```toml
 [[check]]
@@ -100,33 +79,24 @@ expect = "test api::tests::rate_limit_returns_429 ... ok"
 
 [[obligation]]
 id = "rate-limited"
-claim = "A client over its limit gets 429, not 500."
-falsifier = "the 101st request in a minute gets anything but 429"
+claim = "The server returns HTTP 429 for the first request above the limit."
+falsifier = "The first request above the limit gets a different status code."
 check = "rate-limit"
 ```
 
-To change a frozen contract, bump its `version` and freeze again ([the contract file](docs/cli.md#the-contract-file)). `run` exits 0 on accept, 1 on reject, 2 when undecided, 3 on an error and 4 when the store is unavailable ([what to do for each](docs/cli.md#output-and-exit-codes)).
+If you change a frozen contract, increase its `version` and freeze the new version. Use [`extends`](docs/cli.md#comparing-two-versions-of-a-contract) to see which protections changed.
 
-A repository can also keep a contract for each change, in `.oss-verdict/changes/<name>/contract.toml`. `oss-verdict freeze --all` freezes them with the standing contract, and `oss-verdict run --all` judges the files against every one ([change contracts](docs/cli.md#change-contracts)).
+### Read the result
 
-A verdict is for every file, so any change needs a new one. To keep that cheap, a check can declare its `inputs`, the files or folders its result depends on:
+| Exit code for `run` | Meaning | Next step |
+|---|---|---|
+| 0 | Accept | Use the evidence for these files. |
+| 1 | Reject | Read the failed check. Correct the work. |
+| 2 | No decision | Check the missing evidence or the result of a concurrent run. |
+| 3 | Error | Read the diagnostic before you retry. |
+| 4 | Store unavailable | Retry when the store is available. |
 
-```toml
-[[check]]
-id = "rate-limit"
-run = "cargo test rate_limit"
-inputs = ["src/api", "Cargo.lock"]
-```
-
-When judging new work, `run` can reuse a check's last pass if its inputs are unchanged. `oss-verdict show --checks` previews which checks would run. `run --no-reuse` disables reuse of individual checks. An existing verdict for these exact files still stands. List everything the check reads in its [inputs](docs/cli.md#inputs-and-reuse).
-
-[`oss-verdict status`](docs/cli.md#status) groups obligations by result. Use `--format full` to see the source and cited evidence for each one.
-
-Three more things a contract or a run can say:
-
-- `parallel = true` at the top of a contract lets its checks run at the same time ([checks](docs/cli.md#checks)).
-- `oss-verdict run --redo REASON` judges the same files again when the machine, not the files, caused a reject. The earlier verdict stays on record ([redoing a verdict](docs/cli.md#redoing-a-verdict)).
-- `oss-verdict run --brief` shows only the last lines of the checks that failed, which is what an agent needs to read. Those lines are kept with the verdict's evidence, and `oss-verdict show` prints them again ([checks](docs/cli.md#checks)).
+Use `oss-verdict status` for a short report. Use `oss-verdict show --json` for the stored verdict. Use `oss-verdict show --format in-toto` for an unsigned [in-toto statement](docs/verdict-predicate-v1.md).
 
 ## Compare behavior
 
@@ -160,58 +130,35 @@ After   {"expected":"b","matches_catalog":false}
 
 `compare` reports differences. The contract decides whether the result is acceptable. A release can also require an independently approved revision. See [saved observations and live probes](docs/cli.md#compare-behavior).
 
-## Check a repair
+## Follow accepted work
 
-Use [`run --fixes 12`](docs/cli.md#record-a-repair) to declare a repair of accepted verdict 12. To demonstrate the fix, show the same check failing on the earlier files and passing on the new ones. Rechecking files can change the current verdict. The history still counts earlier reports.
-
-## See what came back
+Use `oss-verdict run --fixes 12` to declare that a change repairs accepted verdict 12. To verify the repair, reproduce the failure on the earlier files and the pass on the new files. Use the same input and expectation.
 
 ```sh
-oss-verdict rate                    # Show reported corrections since acceptance
-oss-verdict rate --last 1           # Inspect the latest accepted file set
-oss-verdict rate --window-days 30   # Compare work at least 30 days old
+oss-verdict rate
+oss-verdict rate --last 1
+oss-verdict rate --window-days 30
 ```
 
-You can check the [Boomerang Rate](docs/cli.md#read-the-boomerang-rate) as soon as Verdict accepts work. The report separates time since acceptance from the last clean check. If a person checked the files on day two and you read the report on day nine, the check still says day two. Without a follow-up report, the outcome stays unknown.
+The first command shows the share of accepted file sets without a reported correction. The second shows the latest file set. The third selects work at least 30 days old.
 
-## With Claude Code and other agents
+A person can record a clean check. If they check the files on day two, the report still shows day two a week later. Without follow-up, the result stays unknown. [Read the counting rules](docs/cli.md#read-the-boomerang-rate).
 
-1. Once per project, run `oss-verdict init` and install the skill, which teaches the agent the loop:
+## Learn more
 
-   ```sh
-   mkdir -p .claude/skills/oss-verdict && oss-verdict skill > .claude/skills/oss-verdict/SKILL.md
-   ```
-
-2. Ask the agent to write obligations for the task. Review them, then run `oss-verdict freeze`.
-3. The agent does the work and runs `oss-verdict run` before it says it is done.
-4. On a reject it fixes the work, never the contract. When a review or a bug report finds something the obligations missed, it adds the obligation that would have caught it.
-
-Add the [Stop hook](docs/coding-agents.md#a-stop-hook) and Claude is sent back once, with the verdict, when it tries to finish on a reject. Other agents read the same skill: [docs/coding-agents.md](docs/coding-agents.md).
-
-## How it works
-
-- A **contract** lists obligations, each with a claim, a falsifier and a check (a shell command). It is frozen with a digest.
-- A **verdict** judges one set of files in one environment. Every obligation gets a state from fresh evidence, and the mandatory ones decide: any contradicted rejects, any unknown or inconclusive asks for more evidence, and all supported accepts.
-- **Records** are insert-only: contracts, attempts, artifacts, evidence and verdicts.
-
-The rules are in [docs/how-it-works.md](docs/how-it-works.md).
-
-## Documentation
-
-| Page | Covers |
+| Task | Guide |
 |---|---|
-| [CLI reference](docs/cli.md) | Commands, the contract file, change contracts, checks, inputs and reuse, the artifact, redoing a verdict, stores, output and exit codes |
-| [Coding agents](docs/coding-agents.md) | The loop, the next task, the skill, the Claude Code Stop hook |
-| [How it works](docs/how-it-works.md) | Obligations, evidence and the verdict rules |
-| [Running the service](docs/server.md) | `oss-verdict-server` and its HTTP API |
-| [CI and merge gates](docs/ci-and-gates.md) | Running it in CI, GitHub Actions, and gating a merge on any git server |
-| [Verdict predicate](docs/verdict-predicate-v1.md) | The in-toto output, field by field |
-| [Attributes](docs/attributes.md) | The OpenTelemetry attributes oss-verdict reads from traces |
+| Set up a coding agent or a Claude Code Stop hook | [Coding agents](docs/coding-agents.md) |
+| Write contracts, reuse checks or record repairs | [CLI reference](docs/cli.md) |
+| Understand how evidence determines a verdict | [Verdict rules](docs/how-it-works.md) |
+| Check pull requests | [Continuous integration](docs/ci-and-gates.md) |
+| Run the optional server with SQLite or PostgreSQL | [Server and API](docs/server.md) |
+| Connect OpenTelemetry traces through ClickHouse | [Trace attributes](docs/attributes.md) |
 
-## Contributing
+## Contribute
 
-Issues and pull requests are welcome. [AGENTS.md](AGENTS.md) describes the layout and conventions. Before opening a pull request, run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `scripts/verify-contract.sh`. Files under `contract/` change only with maintainer approval.
+Start with [the contribution guide](CONTRIBUTING.md). It explains how to report a problem, propose a change and run the checks.
 
 ## License
 
-Apache License 2.0 with the Commons Clause. See [LICENSE](LICENSE).
+[MIT](LICENSE). Third-party materials retain their own licenses and notices.

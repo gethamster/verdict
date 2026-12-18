@@ -2,11 +2,23 @@
 
 `oss-verdict-server` serves the same HTTP API the CLI uses, for a team or CI. Point the CLI at it with `--server URL` (or `$OSS_VERDICT_SERVER`), give it a token in `$OSS_VERDICT_TOKEN`, and name the token's organization with `--tenant` (or `$OSS_VERDICT_TENANT`).
 
+For a local trial, start in the repository root. After public release, you can get a copy with the following commands.
+
 ```sh
-git clone https://github.com/gethamster/oss-verdict
-cd oss-verdict
+git clone https://github.com/gethamster/verdict
+cd verdict
+```
+
+Start the server on the loopback interface.
+
+```sh
 DATABASE_URL="sqlite://$HOME/oss-verdict-server.db" OSS_VERDICT_AUTH=none \
   cargo run -p oss-verdict-server   # serves on 127.0.0.1:8080 only, without authentication
+```
+
+In a second terminal, check the server.
+
+```sh
 curl localhost:8080/health
 ```
 

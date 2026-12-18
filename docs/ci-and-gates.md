@@ -89,6 +89,14 @@ oss-verdict run --all --base origin/main --env ci-gate -q        # one line per 
 
 ## GitHub Actions
 
+The examples use the public repository URL. Use this installation command after the public release.
+
+```sh
+cargo install --locked --git https://github.com/gethamster/verdict oss-verdict-cli
+```
+
+For a local trial before release, run `cargo install --locked --path crates/oss-verdict-cli` from a trusted checkout of Verdict. Keep the CLI installation separate from the pull request under review.
+
 ### A report on every pull request
 
 ```yaml
@@ -105,7 +113,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install oss-verdict
-        run: cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
+        run: cargo install --locked --git https://github.com/gethamster/verdict oss-verdict-cli
       - name: Verdict (report)
         continue-on-error: true   # report the verdict, never block the merge
         run: |
@@ -139,7 +147,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Install oss-verdict
-        run: cargo install --locked --git https://github.com/gethamster/oss-verdict oss-verdict-cli
+        run: cargo install --locked --git https://github.com/gethamster/verdict oss-verdict-cli
       - name: Verdict
         env:
           OSS_VERDICT_SERVER: ${{ vars.OSS_VERDICT_SERVER }}

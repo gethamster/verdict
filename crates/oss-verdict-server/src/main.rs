@@ -46,8 +46,7 @@ async fn main() {
 const FORMS: &str = "postgres://… or sqlite://PATH";
 
 /// Where the credentials are described.
-const DOCS: &str =
-    "https://github.com/gethamster/oss-verdict/blob/main/docs/server.md#authentication";
+const DOCS: &str = "https://github.com/gethamster/verdict/blob/main/docs/server.md#authentication";
 
 /// The address to listen on when `OSS_VERDICT_ADDR` is not set: every
 /// interface with authentication, this machine only without it.
