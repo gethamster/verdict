@@ -40,6 +40,7 @@ async fn saved_evidence() {
     ]);
     data["contract"]["historical"] = json!(true);
     read(&data, "text", 3).await;
+    assert!(read(&data, "json", 3).await.is_empty());
     data["verdict"] = json!("out_of_date");
     data["previous_result"] = json!("passed");
     data["summary"] = json!("The revision changed.");
@@ -58,4 +59,19 @@ async fn saved_evidence() {
             }
         }
     }
+    data["previous_result"] = json!("unrecognized");
+    let history = read(&data, "text", 2).await;
+    assert!(history.contains("These checks apply to a previous revision."));
+    data["screenshots"][0]["status"] = json!("out_of_date");
+    let full = read(&data, "full", 2).await;
+    for caption in ["Cart [Unbound]", "Subtotal [Previous]"] {
+        assert!(
+            full.lines()
+                .any(|line| line.contains(caption) && line.contains("Out of date")),
+            "{full}"
+        );
+    }
+    data["screenshots"][0]["binding"] = json!("current");
+    let full = read(&data, "full", 2).await;
+    assert!(full.contains("Cart [Out of date]") && !full.contains("Cart [Current]"));
 }
