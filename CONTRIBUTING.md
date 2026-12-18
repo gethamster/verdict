@@ -6,7 +6,7 @@ Use [GitHub Issues](https://github.com/gethamster/verdict/issues) for bugs and f
 
 For a bug, include the following information.
 
-- The output of `oss-verdict --version`, your operating system and the type of store.
+- The output of `verdict --version`, your operating system and the type of store.
 - A small example that reproduces the problem.
 - The command, the expected result, the actual result and the exit code.
 
@@ -19,7 +19,7 @@ For a feature, describe the task and the result you need. Include an example of 
 1. Fork the repository and create a branch from `main`.
 2. Read [the project guide](AGENTS.md) for the layout and conventions.
 3. Add a test that shows the expected behavior. Run it before and after the change.
-4. Update the [CLI guide](docs/cli.md) and the [agent instructions](skills/oss-verdict/SKILL.md) if the command changes.
+4. Update the [CLI guide](docs/cli.md) and the [agent instructions](skills/verdict/SKILL.md) if the command changes.
 5. Run the checks below.
 6. Open a [pull request](https://github.com/gethamster/verdict/pulls). Describe the problem, the change and the evidence. List any checks that you could not run.
 

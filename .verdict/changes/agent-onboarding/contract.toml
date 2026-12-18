@@ -1,6 +1,6 @@
 project = "oss-verdict"
 thread = "agent-onboarding"
-version = 3
+version = 4
 
 [[check]]
 id = "empty_test"

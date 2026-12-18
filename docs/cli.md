@@ -1,21 +1,21 @@
-# The `oss-verdict` command
+# The `verdict` command
 
 | Command | Does |
 |---|---|
-| `oss-verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
-| `oss-verdict init` | Writes `.verdict/contract.toml` with a check that runs the project's tests. |
-| `oss-verdict validate` | Checks the contract format. It warns if the generated example still needs a test command. It accepts `--contract` and `--all`. |
-| `oss-verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document); with `--contract` more than once, each file is frozen as a contract of its own ([several contract files](#several-contract-files)). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
-| `oss-verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
-| `oss-verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
-| `oss-verdict status` | [Groups one contract’s obligations by result](#status). Use `--format full` for sources and evidence or `--format json` for the status object. |
-| `oss-verdict compare BEFORE AFTER` | [Compare observed behavior](#compare-behavior) or run a trusted probe on each version. |
-| `oss-verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
-| `oss-verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
-| `oss-verdict rate` | Shows the [Boomerang Rate](#read-the-boomerang-rate) since acceptance. `--last N` (1 to 1000) limits the sample. `--window-days D` (0 to 3650) sets a minimum age. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
-| `oss-verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
-| `oss-verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
-| `oss-verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
+| `verdict demo` | Runs the whole loop on a sample project in a temporary directory. Needs only a POSIX shell. |
+| `verdict init` | Writes `.verdict/contract.toml` with a check that runs the project's tests. |
+| `verdict validate` | Checks the contract format. It warns if the generated example still needs a test command. It accepts `--contract` and `--all`. |
+| `verdict freeze` | Freezes the contract, before the work. With `--contract FILE.md`, the contract is read from [a Markdown document](#a-contract-inside-a-markdown-document); with `--contract` more than once, each file is frozen as a contract of its own ([several contract files](#several-contract-files)). With `--all`, freezes the standing contract and every [change contract](#change-contracts). |
+| `verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
+| `verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
+| `verdict status` | [Groups one contract’s obligations by result](#status). Use `--format full` for sources and evidence or `--format json` for the status object. |
+| `verdict compare BEFORE AFTER` | [Compare observed behavior](#compare-behavior) or run a trusted probe on each version. |
+| `verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
+| `verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
+| `verdict rate` | Shows the [Boomerang Rate](#read-the-boomerang-rate) since acceptance. `--last N` (1 to 1000) limits the sample. `--window-days D` (0 to 3650) sets a minimum age. With `--by model\|harness\|kind`, counts the attempts of the last `--since-days` days by that label instead ([counting attempts by label](#counting-attempts-by-label)). |
+| `verdict traces THREAD` | Shows what the [traces](how-it-works.md#traces) say about a thread: from a service that reads them (`--server`), or from the Postgres database such a service writes to (`--store postgres://…`). Exits 2 when the thread has none, 3 when the store keeps no traces, and 4 when the service is not reading traces right now (retry). |
+| `verdict completions <shell>` | Prints completions for bash, zsh, fish, PowerShell or elvish. |
+| `verdict skill` | Prints the [agent skill](coding-agents.md#the-skill) that matches this binary. |
 
 `-h` shows the common options; `--help` also shows the advanced ones.
 
@@ -23,7 +23,7 @@
 
 Use `--json` with `run`, `show`, `status`, `compare`, `extends`, `rate` and `traces`. A report writes one JSON object to standard output. Progress and diagnostics go to standard error. If the command cannot produce a report, standard output can be empty. Check the exit code.
 
-For `run` and `show`, use `--json` with one contract. Omit `--checks` and `--quiet` from `show --json`. The existing `--format json` option is still available for commands with `--format`. Use only one output option.
+Use `--json` for one machine-readable object. With multiple contracts, read `decision` and the `contracts` array. Omit `--checks` and `--quiet` from `show --json`. The existing `--format json` option is still available for commands with `--format`. Use only one output option.
 
 ## The contract file
 
@@ -56,7 +56,7 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 - **On a check**, `files` lists the files the check depends on, such as a script it runs, by their path from the project directory, written with `/`. They are frozen with the contract: `freeze` stores each file's SHA-256 beside its path in the frozen check, so the hashes are part of the contract's digest ([what `run` does with them](#freezing)). A contract whose checks list no `files` freezes to the same digest as before `files` existed.
 - **On a check**, `inputs` lists what the check's result depends on: files, or folders with everything under them, by their path from the project directory, written with `/`. While the files they name are unchanged, `run` reuses the check's recorded pass instead of running it ([inputs and reuse](#inputs-and-reuse)). They are frozen with the contract as listed, so they are part of its digest. A contract whose checks declare no `inputs` freezes to the same digest as before `inputs` existed.
 - **On an obligation**, all optional:
-  - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision). It is an opaque label that oss-verdict never reads into, so a decision record's id such as a UUID, an ADR path or a URL all work.
+  - `decision_ref`: the decision it enforces; [verdicts can be looked up by it](how-it-works.md#verdicts-by-decision). It is an opaque label that verdict never reads into, so a decision record's id such as a UUID, an ADR path or a URL all work.
   - `kind` and `origin`: a known name or your own, such as `security` or `review_finding` ([the rules](how-it-works.md#contracts-and-obligations)).
   - `acceptance_rule`, `applicability`, `scope` and `required_coverage` ([field reference](verdict-predicate-v1.md#contract)).
   - `limitations`: what the obligation's evidence does not show, as one string or as a list of strings. A list is frozen as its strings joined with `; `, so it is the same contract, with the same digest, as that one string. A list that is empty, or that holds an empty string or anything but strings, is refused (exit 3).
@@ -66,14 +66,14 @@ check = "tests"                  # the id of a [[check]]; obligations may share 
 
 ### A contract inside a Markdown document
 
-`--contract FILE` on `freeze`, `run` and `show` may name a Markdown document, such as a scope document, instead of a TOML file: a FILE whose name ends in `.md`. The contract is then what the document's one `toml oss-verdict-contract` block holds:
+`--contract FILE` on `freeze`, `run` and `show` may name a Markdown document, such as a scope document, instead of a TOML file: a FILE whose name ends in `.md`. The contract is then what the document's one `toml verdict-contract` block holds:
 
 ````markdown
 # Redact the logs
 
 What is built, and why.
 
-```toml oss-verdict-contract
+```toml verdict-contract
 project = "my-project"
 thread = "redact-logs"
 version = 1
@@ -90,9 +90,9 @@ check = "tests"
 ```
 ````
 
-- The block opens with a line that is exactly three backticks and `toml oss-verdict-contract`, at the start of the line, and ends at the next line of three backticks. Its text is read as a contract file is: the same text in a `.toml` file freezes to the same digest, and every rule above applies. A TOML error names the line in the document.
+- The block opens with a line that is exactly three backticks and `toml verdict-contract`, at the start of the line, and ends at the next line of three backticks. Its text is read as a contract file is: the same text in a `.toml` file freezes to the same digest, and every rule above applies. A TOML error names the line in the document.
 - The document must hold exactly one such block. With none, more than one, or one that is never closed, the command exits 3 and says which, after the document's name. Other fenced blocks, such as a plain `toml` or `sh` one, are skipped whole.
-- `freeze` (once the contract is frozen) and `run` (before the checks start) print one line on stderr with the SHA-256 of the whole document, as `oss-verdict: contract source: FILE sha256:` and 64 hex digits, also with `-q` and `--brief`. FILE is the path as you gave it. So a document that was approved by its hash can be told from an edited one, and the text around the block cannot change unseen. `show` does not print the line. The hash is printed only: it is not part of the contract's digest and is not stored with the contract or the verdict.
+- `freeze` (once the contract is frozen) and `run` (before the checks start) print one line on stderr with the SHA-256 of the whole document, as `verdict: contract source: FILE sha256:` and 64 hex digits, also with `-q` and `--brief`. FILE is the path as you gave it. So a document that was approved by its hash can be told from an edited one, and the text around the block cannot change unseen. `show` does not print the line. The hash is printed only: it is not part of the contract's digest and is not stored with the contract or the verdict.
 - The document is found as a TOML file is: it may be anywhere, inside or outside the project, and with `show --commit` it is a path inside the commit. `--all` reads only `contract.toml` files, so a document is used only when `--contract` names it.
 - A TOML contract file prints no such line: nothing changes for one.
 
@@ -101,16 +101,16 @@ check = "tests"
 `--contract FILE` may be given more than once on `freeze`, `run` and `show`, so one command handles several contracts that live outside `.verdict/`: a scope document and the decision documents that apply to it, say.
 
 ```sh
-oss-verdict freeze --contract scope.md --contract decision-a.md
-oss-verdict run    --contract scope.md --contract decision-a.md
+verdict freeze --contract scope.md --contract decision-a.md
+verdict run    --contract scope.md --contract decision-a.md
 ```
 
 - Each FILE is a contract of its own, a Markdown document or a TOML file, with its own digest, checks, evidence and verdict, exactly as if it were the only one. They are taken in the order given.
 - Every FILE is read before anything is frozen or judged. One that cannot be read, or a document without exactly one closed contract block, is exit 3 for the whole command, and nothing is frozen or judged.
 - The same file given twice is exit 3, as are two files whose contracts are for the same project and thread; the line on stderr names both files. Give each contract a `thread` of its own.
 - `freeze` prints one line per contract on stdout, as `freeze --all` does, and stops at the first that cannot be frozen.
-- `run` and `show` report as `run --all` and `show --all` do ([change contracts](#change-contracts)): one line per contract on stdout, `TENANT/PROJECT/THREAD vN` and how it ended, the verdicts themselves on stderr unless `-q`, and exit 0 only when every contract accepts, 1 when any rejects, otherwise 3, else 4, else 2. `--brief`, `--fail-fast`, `--format` and the other options work as they do with `--all`; `--redo` and `show --checks` are about one contract, so with several they are exit 3.
-- Each Markdown document gets its own `oss-verdict: contract source: FILE sha256:` line on stderr, in the order given: from `run` all of them before the first check starts, from `freeze` each once its contract is frozen.
+- `run` and `show` give one result per selected contract and the [overall decision](#change-contracts). Options that require a single contract cannot be combined with several files.
+- Each Markdown document gets its own `verdict: contract source: FILE sha256:` line on stderr, in the order given: from `run` all of them before the first check starts, from `freeze` each once its contract is frozen.
 - With `show --commit REV`, every FILE is a path inside the commit.
 - One `--contract` behaves as it always has: the plain verdict on stdout, not a line per contract. `--all` with `--contract`, once or more, is an error (exit 3).
 
@@ -127,7 +127,7 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 
 ## Change contracts
 
-`.verdict/contract.toml` is the project’s standing contract. If you omit both `--contract` and `--all`, the local commands select only that contract. When change contracts exist, a message on standard error explains the selection. Use `show --all` to read every decision. Use `status --contract FILE --json` for one result. A contract for one change lives beside it, in a folder of its own under `.verdict/changes/`:
+`.verdict/contract.toml` is the standing contract. By default `verdict validate`, `freeze`, `run`, `show` and `status` include it and all change contracts. Use `--contract FILE` for an explicit selection. Each change has its own folder.
 
 ```text
 .verdict/
@@ -144,27 +144,28 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 - `run --all` judges the files against the standing contract first and then every `.verdict/changes/<name>/contract.toml`, in the order of the names. Each is judged as its own contract, with its own checks, evidence and verdict, by the rules of a plain `run`.
   - Every contract must be frozen first. If one is not, was edited without a version bump, or lists a file that changed, `run --all` exits 3 before any check of any contract runs, and nothing is recorded.
   - The files are read and digested once, for all the contracts.
-  - Stdout gets exactly one line per contract, in that order: its name as `TENANT/PROJECT/THREAD vN`, a space, and how it ended. That is the decision (`accept`, `reject`, `gather_evidence`, `needs_clarification` or `blocked`), or `undecided` when another run issued the verdict first, `error` when the contract could not be judged (a check that could not run, say), `unavailable` when the store or service was, or `not judged` (below). A contract that ends in `error` does not stop the ones after it.
-  - The verdicts themselves, in `--format`, go to stderr with the checks' progress and output; `-q` leaves them out. Notes and errors are always shown there, after the contract's name.
+  - With multiple contracts, the text summary gives one overall decision and a row per contract. The project accepts only if every contract accepts. Use `--json` for one JSON object with `decision` and `contracts`. Each contract has its own decision and report or reason. With a single contract, the command returns the original record.
+  - The text report sends failure details and progress to standard error. `--quiet` suppresses the text report. The JSON output contains no progress messages.
   - It exits 0 only when every contract accepts, and 1 when any rejects. Otherwise it exits with the worst of the others, in this order: 3 (a contract could not be judged), then 4 (unavailable), then 2 (undecided).
   - With `--fail-fast` (or `$OSS_VERDICT_FAIL_FAST`), it also stops at the first contract that does not accept: the later contracts' checks never run, they get no verdict, and their lines say `not judged`. Within a contract, fail-fast works as in a plain `run` ([above](#checks)).
   - `--redo` redoes one contract's verdict, so it cannot be combined with `--all`.
 
   ```text
-  local/my-project/main v3 accept
-  local/my-project/redact-logs v1 reject
+  REJECT    1 of 2 contracts passed.
+  local/my-project/main v3           accept
+  local/my-project/redact-logs v1    reject
   ```
 
 - `run --all --base REV` also makes sure every contract of the git revision REV, such as the branch the work started from, is still judged, so the work cannot drop or weaken a contract it would fail. For every contract file REV holds (the standing one and each change's), the project must hold that file byte for byte, or with a higher `version` of the same project and thread, which must be frozen like any contract. A contract that is missing, or changed without a higher version, stops the run with exit 3 before any check runs, naming its path (for example `.verdict/changes/redact-logs/contract.toml`). Contracts that are new since REV are judged as usual. REV's files are read from git's objects, so the work tree is not touched; a REV that git cannot resolve is exit 3. `--base` needs `--all`.
-- `show --all` prints the same line per contract for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
-- Without `--all`, `freeze`, `run` and `show` are about the standing contract alone, or the file `--contract` names, as before; with `--contract` more than once they are about each of those files, reported in the same way ([several contract files](#several-contract-files)). `--all` with `--contract` is an error (exit 3).
+- `show --all` shows the same project summary for the verdicts the files already have, with `no verdict` for a contract that has none, puts the verdicts themselves on stderr, and exits by the same rule (a contract with no verdict counts as 2). With `--commit REV`, the contracts are the ones in that commit.
+- `--all` makes the default project selection explicit. With `--contract FILE` only the selected file applies. For a single-contract option such as `--fixes`, `--redo` or `show --checks`, select a file if the project has multiple contracts.
 - Every folder in `.verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.verdict/changes/` are ignored.
 
 ## Compare behavior
 
 ```sh
-oss-verdict compare before.json after.json
-oss-verdict compare ./old ./new --probe ./observe --json
+verdict compare before.json after.json
+verdict compare ./old ./new --probe ./observe --json
 ```
 
 Use the first command for saved observations. Use the second command to collect observations from two versions. Neither command needs a contract, a database or a service.
@@ -232,8 +233,8 @@ To use a release test only on a release, keep its contract outside the standing 
 ## Record a repair
 
 ```sh
-oss-verdict run --fixes 12
-oss-verdict rate
+verdict run --fixes 12
+verdict rate
 ```
 
 Use the earlier accepted verdict number when you know which work this change corrects. Use one contract and a persistent store. The service must support correction links. A remote caller needs permission to record outcomes.
@@ -243,7 +244,7 @@ A passing run declares a repair. A failed or undecided run records no link. A de
 The verdict and the declaration are separate writes. If the link fails or its response is lost, use the exact verdict numbers in the diagnostic. For example, if verdict 23 declared a repair of verdict 12, retry just that link.
 
 ```sh
-oss-verdict outcome 12 boomerang --corrected-by 23
+verdict outcome 12 boomerang --corrected-by 23
 ```
 
 Use the same store or server and tenant. This command never reads the project or runs its checks. An identical retry confirms a saved declaration even if a recheck has replaced a verdict. A new link requires both verdicts to be current. Running `run --fixes` again can judge edited files and declare a different repair. The retry option cannot be combined with `clean`, `--cites` or `--note`.
@@ -251,9 +252,9 @@ Use the same store or server and tenant. This command never reads the project or
 ## Read the Boomerang Rate
 
 ```sh
-oss-verdict rate
-oss-verdict rate --last 1
-oss-verdict rate --window-days 30
+verdict rate
+verdict rate --last 1
+verdict rate --window-days 30
 ```
 
 The first line gives the percentage of accepted file sets without a reported correction. This includes file sets with no follow-up. For one file set, the report gives the dates relative to acceptance. The JSON rate uses the fraction **with** a reported correction. It includes the latest 50 by default, even if you just accepted them. Each file set counts once per contract version across environments. The report gives the range of ages since acceptance. With `--last 1` you see the age of the latest file set.
@@ -266,12 +267,12 @@ In `rate --json`, read [`so_far`](server.md#rate-since-acceptance) for the curre
 
 ## Comparing two versions of a contract
 
-`oss-verdict extends OLD NEW` says whether the contract in NEW only adds to or tightens the contract in OLD. A tightened contract can then be let through by a script, and a loosened one sent to a person. OLD and NEW are each a TOML contract file or [a Markdown document](#a-contract-inside-a-markdown-document) that holds one (a name ending in `.md`). The command reads the two files and nothing else: it needs no store, no service and no project directory, and it runs no check.
+`verdict extends OLD NEW` says whether the contract in NEW only adds to or tightens the contract in OLD. A tightened contract can then be let through by a script, and a loosened one sent to a person. OLD and NEW are each a TOML contract file or [a Markdown document](#a-contract-inside-a-markdown-document) that holds one (a name ending in `.md`). The command reads the two files and nothing else: it needs no store, no service and no project directory, and it runs no check.
 
 ```text
-$ oss-verdict extends v1.toml v2.toml
+$ verdict extends v1.toml v2.toml
 my-project/main v2 extends v1: adds 1 obligation (no-secret-in-logs) and 1 check (log-redaction)
-$ oss-verdict extends v1.toml v3.toml
+$ verdict extends v1.toml v3.toml
 obligation `tests-pass`: `claim` changed
 check `tests`: `expect` was removed
 ```
@@ -336,15 +337,15 @@ NEW extends OLD when all of this holds:
   - When the files already have a verdict, no check runs and none of this is shown. None of it is recorded.
 
   ```text
-  oss-verdict: 3 checks, 2 at a time (2 CPUs, 4.0 GiB)
-  oss-verdict: [0.0s] build started; running: build; 2 waiting
-  oss-verdict: [0.0s] tests started; running: build, tests; 1 waiting
-  oss-verdict: [4.1s] build passed in 4.1s; running: tests; 1 waiting
-  oss-verdict: [4.1s] lint started (waited 4.1s); running: tests, lint; 0 waiting
-  oss-verdict: [6.2s] lint passed in 2.1s; running: tests; 0 waiting
-  oss-verdict: [36.2s] still running: tests; 0 waiting
-  oss-verdict: [41.3s] tests failed in 41.3s; nothing running; 0 waiting
-  oss-verdict: done in 41.3s; checks waited 4.1s in all for a free slot; more CPUs would run more of them at once
+  verdict: 3 checks, 2 at a time (2 CPUs, 4.0 GiB)
+  verdict: [0.0s] build started; running: build; 2 waiting
+  verdict: [0.0s] tests started; running: build, tests; 1 waiting
+  verdict: [4.1s] build passed in 4.1s; running: tests; 1 waiting
+  verdict: [4.1s] lint started (waited 4.1s); running: tests, lint; 0 waiting
+  verdict: [6.2s] lint passed in 2.1s; running: tests; 0 waiting
+  verdict: [36.2s] still running: tests; 0 waiting
+  verdict: [41.3s] tests failed in 41.3s; nothing running; 0 waiting
+  verdict: done in 41.3s; checks waited 4.1s in all for a free slot; more CPUs would run more of them at once
   ```
 
 - Checks must not write into the files they judge. After the checks, the disk is walked again and compared with what was hashed before them, without asking git about the files, since a check may have changed `.git`; git is asked only which new files it ignores, and a new file a [tracked list](#trees-without-a-git-index) names counts as not ignored. A file is read again unless its status (device, inode, size, mode, and modification and change times) is exactly what it was when it was hashed and its times were at least 2 seconds old by then; a file the checks only touched is read, and passes if its bytes are the same. A file changed (or replaced by a folder) or deleted, a file put in a folder that was empty, or a new file git does not ignore, stops the run with exit 3, naming them: commit lock files and git-ignore build output. An empty folder a check creates is its output, like an ignored file: it is allowed, and the verdict names it. A file a check changes and puts back before it ends is not seen; that is out of scope.
@@ -371,7 +372,7 @@ inputs = ["crates/server", "Cargo.toml", "Cargo.lock"]
 - `run --no-reuse` disables reuse of individual checks when judging new work. If these exact files already have a verdict for this contract and environment, the command returns that verdict without running checks. An authorized `run --redo REASON` records a new judgment for the same files.
 - When every check's pass is reused, no check runs, and `run` still records a verdict for the new files and exits with its code.
 - Without `-q`, `run` says on stderr, before the checks start, how many checks are not run and which evidence they reuse.
-- **Inputs are the author's promise, declared in the contract, not something oss-verdict observes.** Nothing checks that a check reads only its inputs. A check that also reads a file outside them keeps its pass when that file changes, so declare everything the result depends on: the sources, the lock files, the scripts and the configuration the check uses. When unsure, leave `inputs` out: a check without them runs on every run. The limitation on the verdict says that the inputs were declared and not observed, so a reader knows which results were taken on trust.
+- **Inputs are the author's promise, declared in the contract, not something verdict observes.** Nothing checks that a check reads only its inputs. A check that also reads a file outside them keeps its pass when that file changes, so declare everything the result depends on: the sources, the lock files, the scripts and the configuration the check uses. When unsure, leave `inputs` out: a check without them runs on every run. The limitation on the verdict says that the inputs were declared and not observed, so a reader knows which results were taken on trust.
 - Reuse stays within one environment, so name the environment for the machine or image ([gates](ci-and-gates.md#name-the-environment-for-the-image)): a new toolchain is then a new environment, where every check runs again.
 
 `show --checks` says what `run` would do with each check now, without running or recording anything:
@@ -413,7 +414,7 @@ A tree unpacked from `git archive`, or copied without its `.git`, has no git ind
 git archive HEAD | tar -x -C /work/tree                                   # the commit's files, without .git
 git -c core.quotePath=false ls-tree -r --name-only HEAD > /work/tracked   # the files the commit tracks
 git -C /work/tree init -q                                                 # so that build output is ignored
-oss-verdict run --tracked-list /work/tracked /work/tree
+verdict run --tracked-list /work/tracked /work/tree
 ```
 
 - **Making the list:** `git -c core.quotePath=false ls-tree -r --name-only HEAD`, run where the commit is, prints what `--tracked-list` reads: the same files `git archive HEAD` writes. A file the commit keeps out of its archives (`export-ignore`) or rewrites in them (`export-subst`) is not in the tree as a checkout has it, so the digests differ whatever the list says.
@@ -433,7 +434,7 @@ oss-verdict run --tracked-list /work/tracked /work/tree
 
 Reading every file is most of what judging a big repository costs. So `run` and `show` keep each regular file's SHA-256 beside the status it had when it was read (device, inode, size, mode, and modification and change times, to the nanosecond), and a later run does not read a file whose status is the same in every field.
 
-- **Where:** one file per judged root in your user cache folder, never in the project: `~/Library/Caches/oss-verdict` on macOS; `$XDG_CACHE_HOME/oss-verdict` or `~/.cache/oss-verdict` on Linux. A cache folder that lies inside the judged files is not used. On Windows, which has no change time to rely on, nothing is kept and every file is read.
+- **Where:** one file per judged root in your user cache folder, never in the project: `~/Library/Caches/verdict` on macOS; `$XDG_CACHE_HOME/verdict` or `~/.cache/verdict` on Linux. A cache folder that lies inside the judged files is not used. On Windows, which has no change time to rely on, nothing is kept and every file is read.
 - **It never decides a digest:** it only spares a read whose result is known, and the digest is the same with or without it. The change time is the anchor: a program can set a file's modification time back but not its change time, so a file rewritten with the same size and the old modification time is read again. A file whose times were less than 2 seconds old when it was hashed is read again too, since a change in the same instant would not show (git's rule for racy timestamps). Git's index and its stat settings play no part.
 - **A damaged cache costs only time:** a cache file that is missing, cut short, overwritten, or written by another version, for another user or for another project is ignored, and every file is read. It is replaced by renaming a new file over it, so runs at the same time do not disturb each other. Cache files not written for 30 days are removed.
 - `--no-cache` on `run` or `show` reads every file and neither reads nor writes the cache.
@@ -451,7 +452,7 @@ A run records in one request: its attempt, one piece of evidence per obligation 
 
 ### Redoing a verdict
 
-A reject caused by the machine, such as a flaky test, a missing tool or a database that was down, says nothing about the files. `oss-verdict run --redo REASON` judges the same files again in the same environment:
+A reject caused by the machine, such as a flaky test, a missing tool or a database that was down, says nothing about the files. `verdict run --redo REASON` judges the same files again in the same environment:
 
 - `--redo REASON` runs every check again and records a new revision of the verdict, with a new attempt and new evidence. REASON is the reason for the redo, in your own words (`--redo "the test database was down"`); it is recorded on the new revision, and `run` and `show` print it. An empty reason exits 3 before anything runs.
 - The first verdict for a contract, files and environment is revision 1, and each redo adds one: revision 2, 3 and so on. A revision after the first names the verdict it replaced (`revises`, that verdict's id) and why (`redo_reason`). Earlier revisions stay recorded, with their attempts and evidence, and can be read by id.
@@ -467,7 +468,7 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 ### Model and harness
 
-`oss-verdict run --model NAME --harness NAME` records what did the work being judged: the model, and the harness, which is the agent or tooling that drove it (`--model large-2 --harness my-agent/1.4`). Each is a label of your choosing, and either may be given alone. Without the flag, `$OSS_VERDICT_MODEL` and `$OSS_VERDICT_HARNESS` are read; a flag wins over its variable, and a variable that is unset or empty gives no label.
+`verdict run --model NAME --harness NAME` records what did the work being judged: the model, and the harness, which is the agent or tooling that drove it (`--model large-2 --harness my-agent/1.4`). Each is a label of your choosing, and either may be given alone. Without the flag, `$OSS_VERDICT_MODEL` and `$OSS_VERDICT_HARNESS` are read; a flag wins over its variable, and a variable that is unset or empty gives no label.
 
 - The labels are recorded on the attempt the run records, without the whitespace around them (` x ` and `x` are one label) and otherwise as given: the model as the attempt's `model_version`, the harness as its `toolset_version`. A run given neither records an attempt without them, and prints what it always did.
 - What is left of a label must not be blank, be longer than 200 bytes or hold a control character (a tab or a newline inside it, say). One that does stops the run with exit 3 and one line, before any check runs and with nothing recorded.
@@ -475,11 +476,11 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 - A verdict keeps the labels of the run that made it. When the files already have a verdict in the environment, `run` reprints it and records nothing, so a model or harness given to that run is not recorded, and the run says so on stderr: the labels shown are the first run's. Only a [redo](#redoing-a-verdict) records a new attempt for the same files, with the labels given to it, or none.
 - A run that [reuses](#inputs-and-reuse) a check's pass still records its own attempt, with its own labels: they say what did the work on the files this run judges, not what ran the reused check.
 - Checks do not see the labels: `OSS_VERDICT_MODEL` and `OSS_VERDICT_HARNESS` are taken out of their environment like every other `OSS_VERDICT_*` variable ([below](#where-records-are-kept)).
-- With `run --all`, every contract's attempt gets the labels. `oss-verdict rate --by model` and `--by harness` count attempts by them ([counting attempts by label](#counting-attempts-by-label)).
+- With `run --all`, every contract's attempt gets the labels. `verdict rate --by model` and `--by harness` count attempts by them ([counting attempts by label](#counting-attempts-by-label)).
 
 ### Kind, cost and duration
 
-`oss-verdict run --kind TEXT --cost-usd NUMBER --duration-secs NUMBER` records what the work being judged was and what it took: the kind of work, a label of your choosing (`--kind fix`), what it cost in US dollars (`--cost-usd 0.25`) and how long it took in seconds (`--duration-secs 90`). Any of them may be given alone. Without the flag, `$OSS_VERDICT_KIND`, `$OSS_VERDICT_COST_USD` and `$OSS_VERDICT_DURATION_SECS` are read; a flag wins over its variable, and a variable that is unset or empty gives nothing.
+`verdict run --kind TEXT --cost-usd NUMBER --duration-secs NUMBER` records what the work being judged was and what it took: the kind of work, a label of your choosing (`--kind fix`), what it cost in US dollars (`--cost-usd 0.25`) and how long it took in seconds (`--duration-secs 90`). Any of them may be given alone. Without the flag, `$OSS_VERDICT_KIND`, `$OSS_VERDICT_COST_USD` and `$OSS_VERDICT_DURATION_SECS` are read; a flag wins over its variable, and a variable that is unset or empty gives nothing.
 
 - They are recorded on the attempt the run records, beside the model and the harness, as its `kind`, `cost_usd` and `duration_secs`. A run that rejects records them too: a reject is an attempt like any other.
 - The kind is a label with the same rules as the model's. The cost and the duration must be numbers of 0 or more, such as `0.25` or `12`; anything else (`-1`, `inf`, `12s`) stops the run with exit 3 and one line, before any check runs and with nothing recorded.
@@ -489,7 +490,7 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 ### Counting attempts by label
 
-`oss-verdict rate --by model`, `--by harness` or `--by kind` counts the attempts started in the last `--since-days` days (default 30, 1 to 3650), one row for each value of that label, with the attempts that have none counted as `(none)`. Each row says how many attempts there were, how many a verdict accepted and how many it rejected, how many accepted ones came back (their verdict has a boomerang [outcome](how-it-works.md#outcomes-and-the-boomerang-rate)), and the total cost and duration recorded on them.
+`verdict rate --by model`, `--by harness` or `--by kind` counts the attempts started in the last `--since-days` days (default 30, 1 to 3650), one row for each value of that label, with the attempts that have none counted as `(none)`. Each row says how many attempts there were, how many a verdict accepted and how many it rejected, how many accepted ones came back (their verdict has a boomerang [outcome](how-it-works.md#outcomes-and-the-boomerang-rate)), and the total cost and duration recorded on them.
 
 - It counts attempts, not pieces of work: two runs of the same files under different models are two attempts. `--last` and `--window-days` are for the Boomerang Rate and do not go with `--by`.
 - An attempt counts as accepted or rejected by the verdict its own run issued, whether or not that verdict was redone since. Attempts recorded by an earlier version, or through `POST /v1/attempts` with no run, are counted with neither.
@@ -499,11 +500,11 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 | Store | How to choose it |
 |---|---|
-| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/oss-verdict` on macOS; `$XDG_DATA_HOME/oss-verdict` or `~/.local/share/oss-verdict` on Linux; `%LOCALAPPDATA%\oss-verdict` on Windows |
+| One SQLite file, `verdicts.db`, in your user data folder | The default. `~/Library/Application Support/verdict` on macOS; `$XDG_DATA_HOME/verdict` or `~/.local/share/verdict` on Linux; `%LOCALAPPDATA%\verdict` on Windows |
 | Another SQLite file | `--store sqlite://PATH` |
 | A Postgres database | `--store postgres://…`. Tables live in the `oss_verdict` schema, so a project's existing database can host them. A URL with a password goes in `$OSS_VERDICT_STORE` |
 | Nothing kept | `--store memory` |
-| A running [`oss-verdict-server`](server.md) | `--server URL` |
+| A running [`verdict-server`](server.md) | `--server URL` |
 
 - Nothing is written into the project, and a store inside the judged files is refused.
 - `--store` defaults to `$OSS_VERDICT_STORE`, and `--server` to `$OSS_VERDICT_SERVER`. Setting both is an error.
@@ -519,13 +520,13 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 ## Status
 
-`oss-verdict status [DIR]` reads one contract and the verdict for the current files and environment. It runs no checks. Use the same `--contract FILE`, `--env`, `--tenant`, `--store` or `--server`, and `--tracked-list` as the run.
+`verdict status [DIR]` reads one contract and the verdict for the current files and environment. It runs no checks. Use the same `--contract FILE`, `--env`, `--tenant`, `--store` or `--server`, and `--tracked-list` as the run.
 
 ```sh
-oss-verdict status
-oss-verdict status --format full
-oss-verdict status --format json
-oss-verdict status --input change.json --format full
+verdict status
+verdict status --format full
+verdict status --format json
+verdict status --input change.json --format full
 ```
 
 The short view lists obligations that need attention and counts passes. `--format full` includes passes, origins and evidence. The order is Fixing, Failed, Needs evidence, Running, Not run, Passed. Within a group the contract order holds. Only an explicit report of work in progress puts a failure under Fixing.
@@ -538,7 +539,7 @@ For a saved change with `headSha`, a pass requires both `run.commit` and `run.cu
 
 The local contract's `author` is a declaration. Local JSON records it as `contract.declared_author` and leaves `contract.written_by` null. A name in a saved file cannot prove who wrote, approved or evaluated a contract.
 
-The detailed local view points to `oss-verdict show` when a failed check has captured output. Use the same contract, store and environment. Status exports omit the output itself.
+The detailed local view points to `verdict show` when a failed check has captured output. Use the same contract, store and environment. Status exports omit the output itself.
 
 Status exits 0 for Passed, 1 for Failed or Merged with failures, 2 for an undecided state including Out of date, 3 for an error or invalid input, and 4 for Unavailable. With `--input` the exit code describes only the saved data. Use [`show --issued-by` for merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server).
 
@@ -556,7 +557,7 @@ In Markdown, `show` also prints, under the obligations, the last lines each fail
 |---|---|---|
 | 0 | accept | Done. |
 | 1 | reject | Fix the work and run again. |
-| 2 | undecided. From `run`: another run of these files issued the verdict first, or, with `--redo`, redid it first. From `show`: these files have no verdict yet | Run again without `--redo` to read the settled verdict, or `oss-verdict run` for a first one. |
+| 2 | undecided. From `run`: another run of these files issued the verdict first, or, with `--redo`, redid it first. From `show`: these files have no verdict yet | Run again without `--redo` to read the settled verdict, or `verdict run` for a first one. |
 | 3 | error, including invalid arguments, a token the service refused, and a `--redo` with an empty reason, with no verdict to redo, or without `verdict:redo`; nothing was recorded | Fix the cause and run again. |
 | 4 | the store or service is unavailable | Retry. |
 
@@ -566,7 +567,7 @@ In Markdown, `show` also prints, under the obligations, the last lines each fail
 
 A service that refuses the token exits 3 with one line saying which: there is no token (set `$OSS_VERDICT_TOKEN`), the token is unknown to the service (its SHA-256 must be a `token_sha256` in the service's credentials, which it reads when it starts), or its credential does not allow the operation it names (such as `verdict:issue`), is for another organization (the line names both, and `--tenant`), or is bound to other environments. It never exits 4 for that, since retrying cannot help.
 
-`show --issued-by CALLER` (or `$OSS_VERDICT_ISSUED_BY`) shows a verdict only if CALLER issued it with its credential on a service that authenticates (`principal_issuer` `oss-verdict`, `principal_subject` CALLER). For a verdict that was redone, that is whoever issued the newest revision. Any other is "no verdict issued by CALLER for these files": exit 2. A merge gate always passes it ([how a gate's verdicts are made](ci-and-gates.md#how-a-gates-verdicts-are-made)).
+`show --issued-by CALLER` (or `$OSS_VERDICT_ISSUED_BY`) shows a verdict only if CALLER issued it with its credential on a service that authenticates (`principal_issuer` `verdict`, `principal_subject` CALLER). For a verdict that was redone, that is whoever issued the newest revision. Any other is "no verdict issued by CALLER for these files": exit 2. A merge gate always passes it ([how a gate's verdicts are made](ci-and-gates.md#how-a-gates-verdicts-are-made)).
 
 A check from the CLI either passes or fails, and a check that could not run stops the run, so from `run` an obligation ends up supported or contradicted, or unknown when fail-fast stopped its check. Other unknown states, and inconclusive ones, come from evidence posted through the [service's API](server.md).
 
@@ -578,13 +579,13 @@ Checks run in the `sh` of [Git for Windows](https://gitforwindows.org), so a con
 - `noglob` is removed from `$MSYS` for a check and everything it runs, since sh would otherwise read its command line without the quoting that keeps the run text whole.
 - A check runs in a job object with a hidden console of its own, instead of a session. When its shell exits, the rest of the job is killed. Ctrl-C, Ctrl-Break or closing the console stops the checks and exits 3.
 - A check's input is empty, and reading `/dev/tty` in sh ends at once, but a Windows program that reads keys from the console itself waits until the check's timeout.
-- Stop a hung check with Ctrl-C in the console running oss-verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
+- Stop a hung check with Ctrl-C in the console running verdict, or let it time out. Ending a check's process from Task Manager or with `taskkill /F` makes it exit 1, which records a fail.
 - A command that crashes in a way sh cannot report (a fast fail or a stack overflow, say) makes sh exit 127, so the check could not run rather than failed. So can a Windows program that exits with a negative code, such as `exit -1` in PowerShell.
 - sh keeps only the low byte of a Windows program's exit code, so a code that is a multiple of 256 arrives as 0, a pass. Set `expect` on a check whose program could exit that way.
 - Write Windows paths in `run` with `/` (`C:/tools/lint.exe`), since sh reads `\` as an escape.
 - sh rewrites arguments that look like Unix paths (`/x`) when it starts a Windows program. Set `MSYS_NO_PATHCONV=1` in the check to pass them as written.
 - Files have no executable bit, so every file's mode in the digest is `100644`, and a project with executable files gets a different digest than on macOS or Linux.
-- The default store is in `%LOCALAPPDATA%\oss-verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.
+- The default store is in `%LOCALAPPDATA%\verdict`, and `~` in `sqlite://~/…` is `%USERPROFILE%` when `HOME` is unset.
 
 `init` detects Bun, pnpm, Yarn and npm from lockfiles and uses the test script when present. It also adds a typecheck only when a `typecheck` script exists. Review scripts: an arbitrary test script can succeed without running tests. Commit the contract and generated `.gitignore`; the default frozen state is stored in the user data directory, outside the project.
 

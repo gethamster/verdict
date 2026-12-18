@@ -68,7 +68,7 @@ pub fn standing_in<'a>(paths: impl Iterator<Item = &'a str>) -> Result<&'static 
 
 /// The line that opens the block holding the contract in a Markdown
 /// document. A line of three backticks closes it.
-pub const DOCUMENT_BLOCK: &str = "```toml oss-verdict-contract";
+pub const DOCUMENT_BLOCK: &str = "```toml verdict-contract";
 
 /// A parsed and validated contract file. [`ContractFile::parse`] is the only
 /// way to make one.
@@ -485,7 +485,7 @@ impl Project {
         }
         let text = std::fs::read_to_string(path).map_err(|e| {
             Error::Usage(format!(
-                "cannot read {name}: {e}. Create one with `oss-verdict init`."
+                "cannot read {name}: {e}. Create one with `verdict init`."
             ))
         })?;
         Self::from_text(dir, &text, &name, tenant)
@@ -831,7 +831,7 @@ fn document_block(text: &str) -> std::result::Result<String, String> {
         match &mut open {
             None => {
                 if let Some(opened) = fence(bare) {
-                    let ours = bare == DOCUMENT_BLOCK;
+                    let ours = bare == DOCUMENT_BLOCK || bare == "```toml oss-verdict-contract";
                     open = Some((opened, ours.then(|| "\n".repeat(at + 1))));
                 }
             }

@@ -87,7 +87,7 @@ impl Status {
         }
         if full {
             if self.has_failure_output {
-                lines.push("For captured failure output, run oss-verdict show with the same contract and store settings.".into());
+                lines.push(format!("For captured failure output, run {} show with the same contract and store settings.",crate::command::name()));
             }
             self.screenshots(&mut lines);
             if let Some(run) = self.run.as_ref().filter(|run| {

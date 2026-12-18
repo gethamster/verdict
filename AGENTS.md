@@ -50,4 +50,4 @@ Releases are the maintainer's: don't tag or publish anything. `dagger call build
 
 ## Agent skills
 See `.agent/README.md`. Skills: `add-migration`, `add-fixture`, `run-contract`, `otel-attribute-change`, `release`.
-These are for working on this repository. `skills/oss-verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.
+These are for working on this repository. `skills/verdict/SKILL.md` is the skill shipped to people who use oss-verdict; the binary prints it (`oss-verdict skill`). Update it with any change to the commands, exit codes or known kinds and origins; a test checks that its contract example still freezes.

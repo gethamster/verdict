@@ -47,7 +47,8 @@ fn markdown_with(r: &Report, tails: bool) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "## oss-verdict: {}\n",
+        "## {}: {}\n",
+        crate::command::name(),
         r.decision.as_str().to_uppercase().replace('_', " ")
     );
     let _ = writeln!(s, "| | |\n|---|---|");
@@ -61,7 +62,9 @@ fn markdown_with(r: &Report, tails: bool) -> String {
     );
     let _ = writeln!(s, "| Artifact | {} (manifest) |", code(r.artifact.digest()));
     let _ = writeln!(s, "| Environment | {} |", code(&v.verdict.environment_id));
-    let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
+    if crate::command::name() != "verdict" {
+        let _ = writeln!(s, "| Evaluator | {} |", code(&v.verdict.evaluator_version));
+    }
     let _ = writeln!(s, "| Verdict | #{} |", v.id);
     // What did the work, when the run that made the verdict said.
     if let Some(l) = &r.labels {

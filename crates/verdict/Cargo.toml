@@ -1,0 +1,18 @@
+[package]
+name = "verdict"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Check the requirements for a change and record the result for the exact files."
+default-run = "verdict"
+
+[dependencies]
+oss-verdict-cli = { path = "../oss-verdict-cli" }
+oss-verdict-server.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

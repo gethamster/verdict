@@ -40,7 +40,7 @@ fn marked_block(text: &str, name: &str) -> String {
 fn stop_hook(hook: &Path, project: &Path, home: &Path, active: &str) -> (i32, String) {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let link = bin_dir.join(format!("oss-verdict{}", std::env::consts::EXE_SUFFIX));
+    let link = bin_dir.join(format!("verdict{}", std::env::consts::EXE_SUFFIX));
     if !link.exists() {
         #[cfg(unix)]
         std::os::unix::fs::symlink(BIN, &link).unwrap();

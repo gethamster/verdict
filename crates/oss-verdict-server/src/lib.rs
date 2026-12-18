@@ -11,6 +11,7 @@ pub mod idempotency;
 pub mod outcomes;
 pub mod request_id;
 pub mod runs;
+pub mod serve;
 pub mod traces;
 pub mod verdicts;
 

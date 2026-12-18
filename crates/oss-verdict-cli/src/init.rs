@@ -233,7 +233,8 @@ pub fn write(dir: &Path) -> Result<String> {
         ),
     };
     Ok(format!(
-        "{message}\nExamine the contract. Then use oss-verdict freeze."
+        "{message}\nExamine the contract. Then use {} freeze.",
+        crate::command::name()
     ))
 }
 

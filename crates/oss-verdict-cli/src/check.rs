@@ -196,7 +196,7 @@ pub fn sh(tools: &Tools) -> crate::Result<PathBuf> {
     found.ok_or_else(|| {
         crate::Error::Local(
             "checks run in sh, and there is none on PATH or with git outside the judged files. \
-             Install Git for Windows, which includes it, or run oss-verdict in WSL. Nothing \
+             Install Git for Windows, which includes it, or run verdict in WSL. Nothing \
              was recorded."
                 .into(),
         )
@@ -691,7 +691,7 @@ impl Tail {
         let mut out = String::new();
         let left_out = self.printed - self.lines.len() as u64;
         if self.printed == 0 {
-            out = format!("oss-verdict: {id} printed nothing\n");
+            out = format!("{}: {id} printed nothing\n", crate::command::name());
         } else if left_out > 0 {
             let kept = self.lines.len();
             out = format!(

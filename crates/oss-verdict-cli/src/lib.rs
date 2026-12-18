@@ -10,6 +10,7 @@ pub mod api;
 pub mod artifact;
 pub mod cache;
 pub mod check;
+pub mod command;
 pub mod compare;
 pub mod contract;
 pub mod demo;
@@ -38,14 +39,14 @@ pub enum Error {
     Local(String),
     /// Nothing answers at the `--server` address.
     #[error(
-        "no oss-verdict service answers at {0}. Start `oss-verdict-server` there, or drop \
+        "no Verdict service answers at {0}. Start `verdict-server` there, or drop \
          --server and unset $OSS_VERDICT_SERVER to keep records locally."
     )]
     NoService(String),
     /// The `--server` service predates recording a run in one request.
     #[error(
-        "the oss-verdict service at {0} is too old for this oss-verdict: it cannot record a run \
-         in one request. Upgrade the service (oss-verdict-server) to this version or newer, then \
+        "the Verdict service at {0} is too old for this client: it cannot record a run \
+         in one request. Upgrade the service (verdict-server) to this version or newer, then \
          run again. No check ran and nothing was recorded."
     )]
     OldService(String),
@@ -86,9 +87,9 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The agent skill (`skills/oss-verdict/SKILL.md`), built into the binary so
+/// The agent skill (`skills/verdict/SKILL.md`), built into the binary so
 /// `oss-verdict skill` always prints the copy that matches it.
-pub const SKILL: &str = include_str!("../../../skills/oss-verdict/SKILL.md");
+pub const SKILL: &str = include_str!("../../../skills/verdict/SKILL.md");
 
 pub const EXIT_ACCEPT: i32 = 0;
 pub const EXIT_REJECT: i32 = 1;

@@ -198,7 +198,7 @@ impl<'a> Progress<'a> {
 
     async fn line(&mut self, text: String) {
         if self.shown {
-            check::show(format!("oss-verdict: {text}\n").into_bytes()).await;
+            check::show(format!("{}: {text}\n", crate::command::name()).into_bytes()).await;
             self.last = Instant::now();
         }
     }

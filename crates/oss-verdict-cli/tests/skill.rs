@@ -1,14 +1,11 @@
 //! The agent skill ships with the binary and works: `oss-verdict skill`
-//! prints skills/oss-verdict/SKILL.md, and the contract the skill tells an
+//! prints skills/verdict/SKILL.md, and the contract the skill tells an
 //! agent to write freezes.
 
 use oss_verdict_cli::{EXIT_ACCEPT, EXIT_ERROR, SKILL};
 use std::process::Command;
 
-const FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../skills/oss-verdict/SKILL.md"
-);
+const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/verdict/SKILL.md");
 
 #[test]
 fn printed_skill_is_the_file() {
@@ -24,7 +21,7 @@ fn printed_skill_is_the_file() {
     assert!(
         file.starts_with(
             "---
-name: oss-verdict
+name: verdict
 "
         ),
         "front matter"

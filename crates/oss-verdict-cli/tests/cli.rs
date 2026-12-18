@@ -2953,11 +2953,7 @@ async fn readme_quickstart_runs_verbatim() {
             .unwrap();
         std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
     };
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_oss-verdict"),
-        bin_dir.join("oss-verdict"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_oss-verdict"), bin_dir.join("verdict")).unwrap();
     for tool in ["git", "sh"] {
         std::os::unix::fs::symlink(which(tool), bin_dir.join(tool)).unwrap();
     }
