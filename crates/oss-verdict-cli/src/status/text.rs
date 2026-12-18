@@ -82,6 +82,19 @@ impl Status {
             self.verdict,
             Verdict::Error | Verdict::Unavailable | Verdict::NoContract
         );
+        if self
+            .contract
+            .as_ref()
+            .is_some_and(|c| c.historical == Some(true))
+        {
+            let note = match self.previous_result.as_deref() {
+                Some("passed" | "accept") => "Previous result  Passed",
+                Some("failed" | "reject") => "Previous result  Failed",
+                Some("pending" | "gather_evidence") => "Previous result  Pending",
+                _ => "These checks apply to a previous revision.",
+            };
+            lines.push(note.into());
+        }
         if show_results {
             self.groups(&mut lines, full);
         }
@@ -265,21 +278,22 @@ impl Status {
         if self.screenshots.is_empty() {
             return;
         }
-        let status = if self.screenshots.iter().any(|s| s.status == "out_of_date") {
-            " Out of date"
-        } else if self.screenshots.iter().all(|s| s.status == "passed") {
-            " Passed"
-        } else {
-            ""
-        };
-        lines.push(format!("SCREENSHOTS ({}){status}", self.screenshots.len()));
+        lines.push(format!("SCREENSHOTS ({})", self.screenshots.len()));
         for shot in &self.screenshots {
             let prefix = match shot.side.as_deref() {
                 Some("before") => "Before: ",
                 Some("after") => "After: ",
                 _ => "",
             };
-            lines.push(format!("  {prefix}{}", shot.caption));
+            let revision = match shot.binding.as_deref() {
+                Some("current") if shot.status != "out_of_date" => "Current",
+                Some("previous") => "Previous",
+                Some("unbound") => "Unbound",
+                _ if shot.status == "out_of_date" => "Out of date",
+                _ => "Unknown revision",
+            };
+            let caption = shot.caption.as_deref().unwrap_or("Screenshot");
+            lines.push(format!("  {prefix}{caption} [{revision}]"));
         }
         lines.push(String::new());
     }
