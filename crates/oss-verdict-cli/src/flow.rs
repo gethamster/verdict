@@ -806,6 +806,7 @@ async fn judge(
     let (checks, parallel) = frozen_checks(&contract)?;
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let named = named_checks(&checks, &obligations)?;
+    let proofs = crate::decision::prepare(&p.dir, &artifact, &named, &obligations)?;
     // What each check with inputs depends on in these files, and the checks
     // whose recorded pass for the same stands in for running them.
     let inputs = inputs_of(p, &artifact, &named)?;
@@ -852,7 +853,17 @@ async fn judge(
     // On Linux, the kernel's count of OOM kills in this process's cgroup,
     // before the first check starts and after the last one ends.
     let mut oom = (!to_run.is_empty()).then(OomKills::start).flatten();
-    let attempt = |at_once| run_checks(&tools, &sh, &starting, &decisive, &p.dir, at_once, opts);
+    let attempt = |at_once| {
+        run_checks(
+            (&tools, &sh),
+            &starting,
+            &decisive,
+            &p.dir,
+            at_once,
+            opts,
+            &proofs,
+        )
+    };
     let mut ran = attempt(at_once).await;
     let mut kills = oom.as_ref().and_then(OomKills::since);
     // Checks that ran out of memory together may fit one at a time. Nothing
@@ -935,6 +946,9 @@ async fn judge(
                 Some(r) => (r.observation.clone(), vec![r.limitation()]),
                 None => {
                     let mut observed = outcomes.get(producer.as_str())?.observation(jobs);
+                    if let Some(proof) = proofs.get(producer) {
+                        observed["model_proof"] = proof.evidence.clone();
+                    }
                     if let Some(inputs) = inputs.get(producer) {
                         observed[INPUTS_DIGEST] = inputs.digest.as_str().into();
                     }
@@ -1620,13 +1634,13 @@ fn at_once(parallel: bool, opts: &Options) -> (NonZeroUsize, Limit) {
 /// then only those of the checks that ended, and the one that failed is
 /// returned too.
 async fn run_checks<'a>(
-    tools: &Tools,
-    sh: &Path,
+    (tools, sh): (&Tools, &Path),
     checks: &[&'a Check],
     decisive: &BTreeSet<&str>,
     dir: &Path,
     (jobs, limit): (NonZeroUsize, Limit),
     opts: &Options,
+    proofs: &BTreeMap<String, crate::decision::Checked>,
 ) -> std::result::Result<(BTreeMap<&'a str, Outcome>, Option<&'a str>), Stopped<'a>> {
     // Every check's pass was reused: there is nothing to start or to show.
     if checks.is_empty() {
@@ -1645,7 +1659,13 @@ async fn run_checks<'a>(
         while running.len() < jobs.get() {
             let Some(&c) = waiting.next() else { break };
             progress.started(&c.id).await;
-            running.push(async move { (c, check::run(tools, sh, c, dir, show).await) });
+            running.push(async move {
+                let result = match proofs.get(&c.id) {
+                    Some(proof) => Ok(proof.outcome()),
+                    None => check::run(tools, sh, c, dir, show).await,
+                };
+                (c, result)
+            });
         }
         let beat = tokio::time::sleep_until(progress.next_beat());
         let next = tokio::select! {

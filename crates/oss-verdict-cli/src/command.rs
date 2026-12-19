@@ -318,6 +318,37 @@ enum Command {
         #[command(flatten)]
         tracked: Tracked,
     },
+    /// Propose requirements from a structured, accepted decision
+    Derive {
+        /// Accepted decision and its rules in JSON
+        decision: PathBuf,
+        /// Compare with an existing contract
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        /// Decision table to check in the proposed contract
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Print the proposals or a draft of the next contract
+        #[arg(long, value_enum, default_value_t = crate::decision::DraftFormat::Text)]
+        format: crate::decision::DraftFormat,
+        /// Write one JSON object to standard output
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
+    },
+    /// Check all inputs of an ordered JSON decision table against an accepted decision
+    #[command(
+        after_help = "Exit codes: 0 model verified, 1 counterexample, 2 unreachable condition, 3 invalid input."
+    )]
+    Prove {
+        decision: PathBuf,
+        model: PathBuf,
+        /// Check only this rule
+        #[arg(long)]
+        rule: Option<String>,
+        /// Write one JSON object to standard output
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare the requirements in two contract versions
     ///
     /// Use TOML files or Markdown documents for OLD and NEW. NEW must have a higher
@@ -1211,6 +1242,26 @@ async fn run(mut command: Command) -> Result<i32> {
             emit(status.render(format).as_bytes(), "the status")?;
             Ok(status.exit_code())
         }
+        Command::Derive {
+            decision,
+            contract,
+            model,
+            format,
+            json,
+        } => {
+            let format = if json {
+                crate::decision::DraftFormat::Json
+            } else {
+                format
+            };
+            crate::decision::derive(&decision, contract.as_deref(), model.as_deref(), format)
+        }
+        Command::Prove {
+            decision,
+            model,
+            rule,
+            json,
+        } => crate::decision::prove(&decision, &model, rule.as_deref(), json),
         Command::Extends {
             old,
             new,

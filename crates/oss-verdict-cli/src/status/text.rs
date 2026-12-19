@@ -342,6 +342,27 @@ impl Status {
 }
 
 impl Row {
+    fn model_details(&self, lines: &mut Vec<String>, full: bool) {
+        let Some(proof) = &self.model_proof else {
+            return;
+        };
+        if let Some(example) = proof.get("counterexample") {
+            lines.push(format!("    Input     {}", example["input"]));
+            lines.push(format!("    Expected  {}", example["expected"]));
+            lines.push(format!("    Actual    {}", example["actual"]));
+        }
+        if full {
+            lines.push(format!(
+                "    Assumes   {}",
+                proof["assumptions"].as_str().unwrap_or_default()
+            ));
+            lines.push(format!(
+                "    Model     {}",
+                proof["model_digest"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+
     fn write(&self, lines: &mut Vec<String>, full: bool, width: usize) {
         let optional = if self.mandatory == Some(false) {
             " (optional)"
@@ -353,6 +374,7 @@ impl Row {
                 Some(value) => format!("  {:width$}    {value}{optional}", self.name),
                 None => format!("  {}{optional}", self.name),
             });
+            self.model_details(lines, false);
             return;
         }
         lines.push(format!("  {}{optional}", self.name));
@@ -371,6 +393,7 @@ impl Row {
         if let Some(v) = &self.value {
             lines.push(format!("    {v}"));
         }
+        self.model_details(lines, true);
         if let Some(origin) = &self.source {
             lines.push(format!("    {}", origin.description()));
         }

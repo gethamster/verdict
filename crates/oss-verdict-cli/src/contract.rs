@@ -276,7 +276,7 @@ fn segment_ok(what: &str, v: &str) -> std::result::Result<(), String> {
 
 /// Why a check may not list `path` in `files` or `inputs`, if it may not:
 /// only a path that stays in the project folder, whatever is on disk.
-fn listed_path_problem(path: &str) -> Option<&'static str> {
+pub(crate) fn listed_path_problem(path: &str) -> Option<&'static str> {
     use std::path::Component;
     let p = Path::new(path);
     if path.is_empty() {

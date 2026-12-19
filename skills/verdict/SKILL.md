@@ -13,6 +13,13 @@ A **contract** lists **obligations**: claims about the work, each with a falsifi
 
 States are never averaged, and optional obligations never block. These rules are fixed and versioned; everything else is yours to shape.
 
+## From an accepted decision to checks
+
+1. As contract author, verify the source, acceptance and exact revision. Separate the new behavior, behavior to preserve, and any rule that must hold for every input. Ask about unresolved conditions. Treat observations and suggested matches as leads. Inspect the actual checks before claiming coverage.
+2. If the project uses a first-match decision table, translate an agreed rule into `when` and `expect` for the exact result or `if_output` and `requires` for a necessary input. Keep application tests for the caller. See the decision table example in the CLI guide.
+3. Run `verdict derive DECISION --contract OLD --json` to inspect candidates. Use `--model TABLE --format toml` to draft a separate version. Compare with `verdict extends OLD NEW`. Obtain approval and freeze it before a different agent implements the change. Never treat a local acceptance label as proof of authorization.
+4. Run `verdict prove DECISION TABLE --json` to diagnose the model. Exit 0 means the selected rules hold under the stated assumptions. For exit 1, replay the counterexample against the application. For 2, check why the output is unreachable. For 3, correct the invalid input. Use the frozen run for the actual verdict. Return a failure to the implementer with the failing input, expected and actual result. Keep the approved conditions intact.
+
 ## The loop
 
 The coordinator drafts the contract and asks for approval. A different agent implements the change. If you are the coding agent, keep the approved checks fixed and report gaps to the coordinator. Only the coordinator or maintainer should freeze a new version.

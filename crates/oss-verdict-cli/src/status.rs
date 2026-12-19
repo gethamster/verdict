@@ -104,6 +104,10 @@ struct Row {
     falsifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limitations: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    model_proof: Option<Value>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    model_proof_evidence_id: Option<i64>,
     source: Option<Origin>,
     evidence_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -385,6 +389,32 @@ impl Status {
                 .filter(|b| b.valid(change, s.run.as_ref()))
                 .collect();
         }
+        // An imported summary cannot establish model evidence on its own.
+        let current = change["latestChangeId"].is_null()
+            && matches!(
+                s.verdict,
+                Verdict::Passed | Verdict::Failed | Verdict::MergedWithFailures
+            )
+            && s.contract
+                .as_ref()
+                .is_none_or(|c| c.historical != Some(true))
+            && s.run.as_ref().is_some_and(|r| {
+                !r.out_of_date
+                    && r.commit.is_some()
+                    && r.commit == r.current_commit
+                    && r.commit.as_deref() == change["headSha"].as_str()
+            });
+        for row in &mut s.obligations {
+            if matches!(
+                row.value.as_deref(),
+                Some("Model verified" | "Counterexample")
+            ) {
+                row.value = None;
+            }
+            if current {
+                row.import_model(change);
+            }
+        }
         s.title = change["title"]
             .as_str()
             .or(content["title"].as_str())
@@ -645,12 +675,125 @@ impl Row {
             claim: Some(o.claim.clone()),
             falsifier: (!o.falsifier.is_empty()).then(|| o.falsifier.clone()),
             limitations: (!o.limitations.is_empty()).then(|| o.limitations.clone()),
+            model_proof: None,
+            model_proof_evidence_id: None,
             source: Some(source),
             evidence_url: None,
             mandatory: Some(o.mandatory),
             applicability: (o.applicability != "always").then(|| o.applicability.clone()),
             scope: (!o.scope.is_empty()).then(|| o.scope.clone()),
         }
+    }
+
+    fn import_model(&mut self, change: &Value) {
+        let Some(check) = change["checks"].as_array().and_then(|checks| {
+            checks.iter().find(|c| {
+                c["requirementId"] == self.id && c["explanation"].as_str() == self.claim.as_deref()
+            })
+        }) else {
+            return;
+        };
+        let Some(id) = check["modelProofEvidenceId"].as_i64().filter(|id| *id > 0) else {
+            return;
+        };
+        let consistent = match self.status {
+            State::Passed => {
+                check["state"] == "passed"
+                    && check["obligationState"] == "supported"
+                    && matches!(check["decision"].as_str(), Some("accept" | "reject"))
+            }
+            State::Failed | State::Fixing => {
+                check["state"] == "failed"
+                    && check["obligationState"] == "contradicted"
+                    && check["decision"] == "reject"
+            }
+            _ => false,
+        };
+        if !consistent
+            || !check["evidenceIds"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&Value::from(id)))
+            || !check["previousHead"].is_null()
+            || !check["verdictStatus"].is_null()
+            || check["mandatory"] != true
+            || check["reportOnly"] != true
+            || !check["checkedAt"].is_string()
+            || !check["verdictId"].is_number()
+            || !check["contractHash"].is_string()
+        {
+            return;
+        }
+        let Some(items) = check["evidence"].as_array() else {
+            return;
+        };
+        let mut cited = items
+            .iter()
+            .filter(|e| !e["observation"]["model_proof"].is_null());
+        let Some(e) = cited.next() else { return };
+        if cited.next().is_some()
+            || e["id"] != id
+            || e["collection_status"] != "complete"
+            || !(e["artifact_match"] == true || e["artifact_match"] == 1)
+        {
+            return;
+        }
+        if let Some(rule) = check["name"].as_str() {
+            self.attach_model(rule, id, &e["observation"]);
+        }
+    }
+
+    fn attach_model(&mut self, rule: &str, id: i64, obs: &Value) {
+        let p = &obs["model_proof"];
+        let example = &p["counterexample"];
+        if p["scope"] != "model"
+            || p["method"] != "decision-table-v1"
+            || p["rule"] != rule
+            || !obs["reason_code"].is_null()
+            || self.mandatory != Some(true)
+            || p["cases"].as_u64().unwrap_or(0) == 0
+            || !p["model_digest"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || [
+                &p["decision"]["id"],
+                &p["decision"]["revision"],
+                &p["limits"],
+                &p["assumptions"],
+            ]
+            .iter()
+            .any(|v| {
+                !v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            })
+        {
+            return;
+        }
+        let label = match self.status {
+            State::Passed
+                if obs["result"] == "pass"
+                    && obs["exit_code"] == 0
+                    && p["result"] == "verified"
+                    && example.is_null() =>
+            {
+                "Model verified"
+            }
+            State::Failed | State::Fixing
+                if obs["result"] == "fail"
+                    && obs["exit_code"] == 1
+                    && p["result"] == "counterexample"
+                    && example["input"].is_object()
+                    && example["expected"].is_object()
+                    && example["actual"].is_object()
+                    && example["expected"] != example["actual"] =>
+            {
+                "Counterexample"
+            }
+            _ => return,
+        };
+        self.value = Some(label.into());
+        self.model_proof = Some(p.clone());
+        self.model_proof_evidence_id = Some(id);
     }
 
     fn judged(j: &Judged, report: &Report) -> Self {
@@ -693,6 +836,25 @@ impl Row {
         } else {
             values.join(", ")
         };
-        Self::local(&j.obligation, status, Some(value))
+        let mut row = Self::local(&j.obligation, status, Some(value));
+        if let [id] = j.evidence_ids.as_slice() {
+            if let Some(e) = report.evidence(*id) {
+                let evidence = &e.evidence;
+                let proof = &evidence.observation["model_proof"];
+                if evidence.artifact_match
+                    && evidence.collection_status == "complete"
+                    && j.obligation.kind.as_str() == "model"
+                    && proof["decision"]["id"]
+                        .as_str()
+                        .zip(proof["decision"]["revision"].as_str())
+                        .is_some_and(|(id, version)| {
+                            j.obligation.decision_ref.as_deref() == Some(&format!("{id}@{version}"))
+                        })
+                {
+                    row.attach_model(&j.obligation.id, *id, &evidence.observation);
+                }
+            }
+        }
+        row
     }
 }

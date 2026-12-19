@@ -343,3 +343,48 @@ async fn comparison_is_information_for_an_exact_revision_pair() {
         .get("behavior")
         .is_none());
 }
+
+#[tokio::test]
+async fn a_model_badge_needs_current_cited_evidence() {
+    let d = temp("model-status");
+    let mut status = exported();
+    let row = &mut status["obligations"][0];
+    row["mandatory"] = json!(true);
+    row["value"] = json!("Counterexample");
+    let proof = json!({"scope":"model","method":"decision-table-v1","decision":{"id":"policy","revision":"abc123"},
+        "rule":"size","model_digest":format!("sha256:{}","a".repeat(64)),"result":"counterexample","cases":1,
+        "assumptions":"First match.","limits":"Table only.",
+        "counterexample":{"input":{"large":true},"expected":{"size":15},"actual":{"size":16}}});
+    let data = json!({"headSha":status["run"]["commit"],"verdict":status,
+        "checks":[{"name":"size","requirementId":"budget","reportOnly":true,"mandatory":true,
+        "contractHash":"hash","verdictId":4,"checkedAt":"today","decision":"reject","state":"failed",
+        "obligationState":"contradicted","explanation":"Cache stays below 15 GB","modelProofEvidenceId":2,
+        "evidenceIds":[2],"evidence":[{"id":2,"artifact_match":true,"collection_status":"complete",
+        "observation":{"result":"fail","exit_code":1,"model_proof":proof}}]}]});
+    let input = |value: &Value| std::fs::write(d.join("saved.json"), value.to_string()).unwrap();
+    let args = ["status", "--input", "saved.json", "--json"];
+    input(&data);
+    assert_eq!(
+        parsed(&cli(&d, &args, 1).await)["obligations"][0]["model_proof"],
+        proof
+    );
+    for (key, value) in [
+        ("/headSha", json!("different")),
+        ("/checks/0/modelProofEvidenceId", json!(1)),
+        ("/checks/0/obligationState", json!("supported")),
+        (
+            "/checks/0/evidence/0/observation/model_proof/rule",
+            json!("other"),
+        ),
+        ("/checks/0/evidence/0/artifact_match", json!(false)),
+    ] {
+        let mut changed = data.clone();
+        *changed.pointer_mut(key).unwrap() = value;
+        input(&changed);
+        let row = &parsed(&cli(&d, &args, 1).await)["obligations"][0];
+        assert!(
+            row["model_proof"].is_null() && row["value"].is_null(),
+            "{key}"
+        );
+    }
+}
