@@ -1,0 +1,70 @@
+project = "oss-verdict"
+thread = "review-integrity"
+version = 2
+
+[[check]]
+id = "coverage"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/review-integrity/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" coverage'
+expect = "PASS coverage"
+files = [".verdict/changes/review-integrity/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "evidence"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/review-integrity/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" evidence'
+expect = "PASS evidence"
+files = [".verdict/changes/review-integrity/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "saved"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/review-integrity/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" saved'
+expect = "PASS saved"
+files = [".verdict/changes/review-integrity/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "reuse"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/review-integrity/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" reuse'
+expect = "PASS reuse"
+files = [".verdict/changes/review-integrity/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "exit-code"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/review-integrity/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" exit-code'
+expect = "PASS exit-code"
+files = [".verdict/changes/review-integrity/check.py"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "coverage"
+claim = "Show, status and repeat run require every frozen obligation exactly once, including optional obligations. Missing or repeated rows identify the problem and the affected ID."
+falsifier = "A command accepts empty, missing, repeated or foreign rows, hides which ID is missing or repeated, or accepts a matching omission in the stored contract and verdict under the original digest."
+check = "coverage"
+limitations = "The scenarios use copies of a local SQLite store and the CLI JSON views."
+
+[[obligation]]
+id = "evidence"
+claim = "The saved decision, obligation states and cited evidence agree for the run being read."
+falsifier = "Show, status or repeat run reports success despite a contradiction, absent support, stale evidence, or evidence for another obligation, producer, environment or revision."
+check = "evidence"
+
+[[obligation]]
+id = "saved"
+claim = "A saved status can pass with a failed optional obligation and accepts legacy mandatory rows without the flag. It requires distinct IDs and at least one mandatory obligation."
+falsifier = "Status accepts a saved pass with duplicate IDs or only optional rows, or refuses a valid saved pass."
+check = "saved"
+limitations = "Standalone status has no frozen list to prove completeness against."
+
+[[obligation]]
+id = "reuse"
+claim = "Identical files reuse the valid decision. After unrelated edits, only a passing check with unchanged declared inputs is reused."
+falsifier = "A valid optional failure blocks acceptance, identical files rerun a check, or reuse crosses changed inputs, a failure or --no-reuse."
+check = "reuse"
+
+[[obligation]]
+id = "exit-code"
+claim = "A stored CLI pass requires a recorded zero exit code. After an unrelated edit, a check with an invalid pass runs again and can establish a fresh pass."
+falsifier = "Show, status or repeat run accepts a CLI pass with exit 7 or no exit code, or an ordinary run on changed files reuses that evidence or cannot accept the fresh success."
+check = "exit-code"
