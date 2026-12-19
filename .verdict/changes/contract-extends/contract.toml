@@ -11,7 +11,7 @@
 # The scenarios use their own scratch folders, so they may run at once.
 project = "oss-verdict"
 thread = "contract-extends"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -60,7 +60,7 @@ run = "./.verdict/changes/contract-extends/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/contract-extends/documented.sh"]
-inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/contract-extends/documented.sh"]
+inputs = ["docs/cli.md", "skills", ".verdict/changes/contract-extends/documented.sh"]
 
 [[obligation]]
 id = "adds-accepted"
@@ -105,7 +105,7 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "documented"
-claim = "docs/cli.md lists the command and describes it: the same project and thread, the higher version and the same contract, a table of which fields of an obligation, a check and the top of the file must be unchanged, may only tighten or may change, that a renamed id does not extend, `--format json` and the exit codes; skills/oss-verdict/SKILL.md describes the command and its exit codes."
+claim = "docs/cli.md lists the command and describes it: the same project and thread, the higher version and the same contract, a table of which fields of an obligation, a check and the top of the file must be unchanged, may only tighten or may change, that a renamed id does not extend, `--format json` and the exit codes; skills/verdict/SKILL.md describes the command and its exit codes."
 falsifier = "A paragraph or a table row is missing."
 check = "documented"
 kind = "outcome"

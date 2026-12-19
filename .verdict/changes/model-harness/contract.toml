@@ -10,7 +10,7 @@
 # once.
 project = "oss-verdict"
 thread = "model-harness"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -59,7 +59,7 @@ run = "./.verdict/changes/model-harness/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/model-harness/documented.sh"]
-inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/model-harness/documented.sh"]
+inputs = ["docs/cli.md", "skills", ".verdict/changes/model-harness/documented.sh"]
 
 [[obligation]]
 id = "recorded"

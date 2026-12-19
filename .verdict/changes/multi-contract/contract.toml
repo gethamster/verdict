@@ -10,7 +10,7 @@
 # once.
 project = "oss-verdict"
 thread = "multi-contract"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -59,7 +59,7 @@ run = "./.verdict/changes/multi-contract/documented.sh"
 expect = "PASS"
 timeout_secs = 1800
 files = [".verdict/changes/multi-contract/documented.sh"]
-inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/multi-contract/documented.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills", ".verdict/changes/multi-contract/documented.sh"]
 
 [[obligation]]
 id = "each-its-own"
@@ -107,7 +107,7 @@ limitations = "Compared on freeze, an accepting and a rejecting run (plain and `
 
 [[obligation]]
 id = "documented"
-claim = "docs/cli.md says that `--contract` may be given more than once, that the same file twice is exit 3, and that each document gets its contract source line in the order given; skills/oss-verdict/SKILL.md says to pass `--contract` once per document and when the exit is 3; `oss-verdict run --help` says `--contract` may be given more than once."
+claim = "docs/cli.md says that `--contract` may be given more than once, that the same file twice is exit 3, and that each document gets its contract source line in the order given; skills/verdict/SKILL.md says to pass `--contract` once per document and when the exit is 3; both `verdict run --help` and the compatibility command’s help say `--contract` may be given more than once."
 falsifier = "A paragraph or the help sentence is missing."
 check = "documented"
 kind = "outcome"

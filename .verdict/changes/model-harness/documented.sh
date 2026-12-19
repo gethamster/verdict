@@ -11,11 +11,11 @@
 #    made it: it holds "keeps the labels" and "first run";
 #  - docs/cli.md: some line holds "OSS_VERDICT_MODEL" and "check" (the
 #    checks do not see it);
-#  - skills/oss-verdict/SKILL.md: some line holds "--model" and "--harness".
+#  - skills/verdict/SKILL.md: some line holds "--model" and "--harness".
 # What the text says beyond that is for review.
 set -eu
 cd "$(dirname "$0")/../../.."
-python3 -I - docs/cli.md skills/oss-verdict/SKILL.md <<'PY'
+python3 -I - docs/cli.md skills/verdict/SKILL.md <<'PY'
 import re, sys
 cli, skill = (open(p).read().splitlines() for p in sys.argv[1:3])
 def all_of(*pats):
@@ -27,7 +27,7 @@ checks = [
     ("show", cli, all_of(r"\bshow\b", "Attempt row"), "docs/cli.md: no line says what show prints"),
     ("first", cli, all_of("keeps the labels", "first run"), "docs/cli.md: no line says a verdict keeps the first run's labels"),
     ("checks", cli, all_of("OSS_VERDICT_MODEL", "check"), "docs/cli.md: no line says the checks do not see the labels"),
-    ("skill", skill, all_of("--model", "--harness"), "skills/oss-verdict/SKILL.md: no line describes --model and --harness"),
+    ("skill", skill, all_of("--model", "--harness"), "skills/verdict/SKILL.md: no line describes --model and --harness"),
 ]
 bad = []
 for label, lines, pred, why in checks:

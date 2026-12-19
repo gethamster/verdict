@@ -17,7 +17,7 @@
 # earlier version made (a store test covers it); `show --format json`.
 project = "oss-verdict"
 thread = "attempt-work"
-version = 2
+version = 3
 parallel = true
 
 [[check]]
@@ -50,7 +50,7 @@ run = "./.verdict/changes/attempt-work/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/attempt-work/documented.sh"]
-inputs = ["docs/cli.md", "docs/server.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/attempt-work/documented.sh"]
+inputs = ["docs/cli.md", "docs/server.md", "skills", ".verdict/changes/attempt-work/documented.sh"]
 
 [[obligation]]
 id = "recorded"

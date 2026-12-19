@@ -60,7 +60,7 @@
 # of its own, so they may run at once.
 project = "oss-verdict"
 thread = "oom-safe"
-version = 3
+version = 4
 parallel = true
 
 [[check]]
@@ -133,7 +133,7 @@ run = "./.verdict/changes/oom-safe/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/oom-safe/documented.sh", ".verdict/lib/lib.sh", ".verdict/lib/run.py"]
-inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/lib", ".verdict/changes/oom-safe/documented.sh"]
+inputs = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "docs/cli.md", "skills", ".verdict/lib", ".verdict/changes/oom-safe/documented.sh"]
 
 [[obligation]]
 id = "oom-cargo"
@@ -209,8 +209,8 @@ limitations = "Exits 127 on any OS but macOS. On a Mac with less than 2 GiB per 
 
 [[obligation]]
 id = "documented"
-claim = "Both changes are documented: in `oss-verdict run --help`, the --jobs option's text mentions memory; in docs/cli.md, the paragraph giving the default of `--jobs N` mentions memory, and a paragraph says the run stops when the machine runs out of memory (`out of memory` or `OOM`) and that this is detected on Linux only (`Linux` in the same paragraph); and in skills/oss-verdict/SKILL.md, the line on exit 3 mentions memory among its causes."
-falsifier = "Any of the four texts lacks what is named."
+claim = "Both changes are documented: in `verdict run --help` and the compatibility command’s help, the --jobs option's text mentions memory; in docs/cli.md, the paragraph giving the default of `--jobs N` mentions memory, and a paragraph says the run stops when the machine runs out of memory (`out of memory` or `OOM`) and that this is detected on Linux only (`Linux` in the same paragraph); and in skills/verdict/SKILL.md, the line on exit 3 mentions memory among its causes."
+falsifier = "A required explanation is missing from either help text, the CLI guide or the skill."
 check = "documented"
 kind = "outcome"
 origin = "maintainer_request"

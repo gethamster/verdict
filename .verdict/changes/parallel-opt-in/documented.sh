@@ -4,12 +4,12 @@
 #    `parallel = true` and "check" (any case);
 #  - docs/cli.md: the line giving the default of `--jobs N` mentions
 #    `parallel`;
-#  - skills/oss-verdict/SKILL.md, which agents read before writing a
+#  - skills/verdict/SKILL.md, which agents read before writing a
 #    contract: some line holds `parallel = true`.
 # What the text says beyond that is for review.
 set -eu
 cd "$(dirname "$0")/../../.."
-python3 -I - docs/cli.md skills/oss-verdict/SKILL.md <<'PY'
+python3 -I - docs/cli.md skills/verdict/SKILL.md <<'PY'
 import re, sys
 cli = open(sys.argv[1]).read().splitlines()
 skill = open(sys.argv[2]).read().splitlines()
@@ -30,7 +30,7 @@ if not jobs or "parallel" not in jobs:
 sk = first(skill, lambda l: "parallel = true" in l)
 show("SKILL.md, parallel = true", sk)
 if not sk:
-    bad.append("skills/oss-verdict/SKILL.md: no line holds `parallel = true`")
+    bad.append("skills/verdict/SKILL.md: no line holds `parallel = true`")
 for b in bad:
     print("FAIL: " + b)
 if bad:

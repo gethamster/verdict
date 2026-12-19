@@ -9,11 +9,11 @@
 #    observed or checked ("declared" or "promise" or "trust");
 #  - docs/ci-and-gates.md: some line holds "--no-reuse" or "inputs" (what a
 #    gate should do about reuse);
-#  - skills/oss-verdict/SKILL.md: some line holds "inputs".
+#  - skills/verdict/SKILL.md: some line holds "inputs".
 # What the text says beyond that is for review.
 set -eu
 cd "$(dirname "$0")/../../.."
-python3 -I - docs/cli.md docs/ci-and-gates.md skills/oss-verdict/SKILL.md <<'PY'
+python3 -I - docs/cli.md docs/ci-and-gates.md skills/verdict/SKILL.md <<'PY'
 import re, sys
 cli, gates, skill = (open(p).read().splitlines() for p in sys.argv[1:4])
 has = lambda l, p: re.search(p, l, re.I)
@@ -23,7 +23,7 @@ checks = [
     ("--checks", cli, lambda l: "--checks" in l, "docs/cli.md: no line describes show --checks"),
     ("on trust", cli, lambda l: has(l, r"\binputs\b") and has(l, r"declared|promise|trust"), "docs/cli.md: no line says inputs are declared, not observed"),
     ("gates", gates, lambda l: "--no-reuse" in l or has(l, r"\binputs\b"), "docs/ci-and-gates.md: no line says what a gate does about reuse"),
-    ("skill", skill, lambda l: has(l, r"\binputs\b"), "skills/oss-verdict/SKILL.md: no line mentions inputs"),
+    ("skill", skill, lambda l: has(l, r"\binputs\b"), "skills/verdict/SKILL.md: no line mentions inputs"),
 ]
 bad = []
 for label, lines, pred, why in checks:

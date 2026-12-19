@@ -4,7 +4,7 @@
 #  - docs/cli.md: some line holds "--brief";
 #  - docs/cli.md: some line holds "output_tail";
 #  - docs/cli.md: some line holds "limitations" and "list";
-#  - docs/coding-agents.md or skills/oss-verdict/SKILL.md: some line holds
+#  - docs/coding-agents.md or skills/verdict/SKILL.md: some line holds
 #    "--brief";
 #  - docs/cli.md or docs/server.md: some line holds "output_tail" and
 #    "secret" (a failed check's last lines are stored, so checks should not
@@ -12,7 +12,7 @@
 # What the text says beyond that is for review.
 set -eu
 cd "$(dirname "$0")/../../.."
-python3 -I - docs/cli.md docs/coding-agents.md skills/oss-verdict/SKILL.md docs/server.md <<'PY'
+python3 -I - docs/cli.md docs/coding-agents.md skills/verdict/SKILL.md docs/server.md <<'PY'
 import re, sys
 cli, agents, skill, server = (open(p).read().splitlines() for p in sys.argv[1:5])
 has = lambda l, p: re.search(p, l, re.I)
