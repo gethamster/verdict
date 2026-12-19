@@ -10,7 +10,7 @@ You can start with an issue or submit a pull request directly. Use the same cont
 2. A maintainer reviews the exact version. The author freezes it before the implementer starts. The reviewer keeps the frozen record outside the checkout.
 3. The implementer fixes the code. If a requirement is wrong, the author revises the contract and increases its version. Get approval and freeze the revision before you continue.
 
-An `author` field is a declaration. It does not prove who wrote the contract. Link the review and identify the two roles in the pull request.
+An `author` field is a declaration. It does not prove who wrote the contract. Link the review and identify the two roles in the pull request. Reviewers must check the handoff. The automated check only verifies that the instructions are present.
 
 ## Choose the contract
 
@@ -24,15 +24,19 @@ Use an existing change contract if it already covers the work. You do not need a
 
 ## Run a change end to end
 
-Install Git, Python 3.11 or later and the [pinned Rust toolchain](rust-toolchain.toml). Build the CLI from trusted main before you switch to the proposed change. Keep it outside the checkout.
+Fork the repository and clone your fork. Start at the repository root on an up-to-date copy of main. Install Git, Python 3.11 or later and the [pinned Rust toolchain](rust-toolchain.toml). Build the CLI from trusted main before you switch to the proposed change. Keep it outside the checkout.
 
 ```sh
 review_bin=$(mktemp -d)
 cargo install --locked --path crates/verdict --root "$review_bin"
 export PATH="$review_bin/bin:$PATH"
-``` Fork the repository and create a branch from current main. Work at the repository root. Read the [project guide](AGENTS.md). For a CLI change, update the [CLI guide](docs/cli.md) and [agent instructions](skills/verdict/SKILL.md). The example below uses the [project safety contract](.verdict/changes/project-safety/contract.toml) already in this repository. For new work, substitute the path the contract author supplied.
+```
 
-The contract author validates and freezes the selected contract. The reviewer runs its checks before implementation in a clean test environment. For a bug, keep the failing test name, the actual result and the exit code.
+Create a branch for your change. Read the [project guide](AGENTS.md). For a CLI change, update the [CLI guide](docs/cli.md) and [agent instructions](skills/verdict/SKILL.md).
+
+The example below uses the [project safety contract](.verdict/changes/project-safety/contract.toml) already in this repository. For new work, substitute the path the contract author supplied.
+
+The contract author validates and freezes the selected contract. The reviewer runs its checks before implementation in a clean test environment. For this example, the checked-in fix should pass. For a bug, keep the failing test name, the actual result and the exit code.
 
 ```sh
 contract=.verdict/changes/project-safety/contract.toml
@@ -76,7 +80,7 @@ git fetch origin main
 verdict run --all --base origin/main --env ci-gate
 ```
 
-For a shared [merge gate](docs/ci-and-gates.md#a-gate-over-every-contract), only the authorized reviewer freezes the approved versions. The gate runs the last command on the exact candidate against the current target. If main moves, check the new candidate. Do not freeze an unreviewed version in the gate.
+For a shared [merge gate](docs/ci-and-gates.md#a-gate-over-every-contract), an authorized author or reviewer freezes the approved versions. Keep that permission off the implementer’s account. The gate runs the last command on the exact candidate against the current target. If main moves, check the new candidate. Do not freeze an unreviewed version in the gate.
 
 ## Submit for review
 

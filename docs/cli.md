@@ -167,6 +167,7 @@ Project `freeze`, `run`, `show` and `status` check for missing contracts. A miss
 
 - Git supplies the names in `HEAD`. When possible, Verdict also checks the common ancestor with the local copy of the default branch or main or master. It does not fetch. A shallow clone or detached checkout can lack that history.
 - A successful full SQLite freeze also saves change paths beside the database in `<database>.projects/`. The list belongs to the checkout, tenant and branch, or the detached commit. Keep this directory with the database. A new checkout or store can lack this history.
+- To rename an unmerged change after a full local freeze, first ask the author to review the new path and all listed files. Use a new local SQLite store outside the checkout for the approved set. Keep the previous database and its list for the history. You cannot rename a contract from the target branch this way. The merge check still requires its original path.
 - With no previous list or Git history, Verdict checks the contracts it finds. A standing contract alone is valid. An explicit `--contract FILE` limits the result to the selection. A historical `show --commit` uses the contracts from that commit.
 - For a merge, use `run --all --base REV`. The specified revision supplies the required contracts for that run. Only a trusted reviewer should approve and freeze a higher version.
 

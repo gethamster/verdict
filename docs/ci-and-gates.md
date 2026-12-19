@@ -2,6 +2,12 @@
 
 verdict knows nothing about GitHub or any other git host. It gives an exit code and a verdict (Markdown, JSON or in-toto) for the exact files it judged, and any CI system or merge gate can act on those. Git is used only to tell which untracked files are ignored and, for `show --commit`, to check a commit out into a private temporary folder and read its contract, so this works the same with GitHub, Gitea, a self-hosted git server, a bare repository, or no git at all.
 
+## Upgrade note for CI runners
+
+Earlier versions could return an existing decision even with `--no-reuse`. Now `--no-reuse` repeats the checks on identical files. If a decision exists for this contract and environment, the new result becomes a revision. The original evidence stays available.
+
+Before you upgrade, check release jobs that retry the same commit. With `--no-reuse`, a service account without `verdict:redo` gets exit code 3 on that retry. Remove the flag from automatic retries if the recorded result is sufficient. If you need new evidence, use a separate reviewer-controlled job with that permission. Keep it off the implementation agent.
+
 ## Two setups
 
 - **A shared service (a real gate).** An [`verdict-server`](server.md) with [credentials](server.md#authentication) keeps contracts frozen before the work, and one trusted caller issues the verdicts the gate reads ([below](#how-a-gates-verdicts-are-made)). CI and gates point at it with `--server` or `$OSS_VERDICT_SERVER`, send a token from `$OSS_VERDICT_TOKEN`, and name the token's organization with `--tenant` or `$OSS_VERDICT_TENANT`. If a change edits the contract file, or bumps `version` without anyone freezing the new version, `run` refuses with exit 3. So a change cannot write a new definition of "done". It could still point its contract file at a different frozen one, such as an older version, so a gate also checks that the contract file is the one on the protected branch ([below](#a-merge-gate-on-any-git-server)).
