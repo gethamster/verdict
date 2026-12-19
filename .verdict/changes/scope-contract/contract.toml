@@ -11,7 +11,7 @@
 # once.
 project = "oss-verdict"
 thread = "scope-contract"
-version = 2
+version = 4
 parallel = true
 
 [[check]]
@@ -60,7 +60,7 @@ run = "./.verdict/changes/scope-contract/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/scope-contract/documented.sh"]
-inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/scope-contract/documented.sh"]
+inputs = ["docs/cli.md", "skills", ".verdict/changes/scope-contract/documented.sh"]
 
 [[obligation]]
 id = "same-contract"
@@ -107,7 +107,7 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "documented"
-claim = "docs/cli.md describes the contract block of a Markdown document, that exactly one is required, and the contract source line; skills/oss-verdict/SKILL.md describes the block and the line."
+claim = "docs/cli.md describes the contract block of a Markdown document, that exactly one is required, and the contract source line; skills/verdict/SKILL.md describes the block and the line."
 falsifier = "A paragraph is missing."
 check = "documented"
 kind = "outcome"

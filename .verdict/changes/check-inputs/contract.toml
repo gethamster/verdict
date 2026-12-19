@@ -16,7 +16,7 @@
 # run at once.
 project = "oss-verdict"
 thread = "check-inputs"
-version = 3
+version = 4
 parallel = true
 
 [[check]]
@@ -57,7 +57,7 @@ run = "./.verdict/changes/check-inputs/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/check-inputs/documented.sh"]
-inputs = ["docs/cli.md", "docs/ci-and-gates.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/check-inputs/documented.sh"]
+inputs = ["docs/cli.md", "docs/ci-and-gates.md", "skills", ".verdict/changes/check-inputs/documented.sh"]
 
 [[obligation]]
 id = "reuse"

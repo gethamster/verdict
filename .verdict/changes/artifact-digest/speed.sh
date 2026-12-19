@@ -16,6 +16,8 @@ HOME="$REAL_HOME" cargo build -q --release -p oss-verdict-cli >/dev/null 2>&1 \
 # folder while it is removed.
 git config --global gc.auto 0
 P="$W/p"; mkproj "$P" "true"
+# Both builds must read the same tree. The earlier CLI only knows .oss-verdict.
+mv "$P/.verdict" "$P/.oss-verdict"
 python3 -I - "$P" <<'PY'
 import os, sys
 p = sys.argv[1]

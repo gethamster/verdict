@@ -26,6 +26,8 @@ P="$W/p"
 mkdir -p "$P"
 python3 -I "$HERE/gen.py" "$P" 30000 8192
 simple "$P"
+# Both builds must read the same tree. The earlier CLI only knows .oss-verdict.
+mv "$P/.verdict" "$P/.oss-verdict"
 commit "$P"
 mkdir -p "$W/refhome"
 HOME="$W/refhome" "$REF" freeze --store "sqlite://$W/m.db" "$P" >/dev/null 2>&1

@@ -7,7 +7,7 @@
 #  - At B, `run --all --base HEAD`: exit 0.
 #  - changes/one deleted (committed): `run --all --base B` exits 3, its
 #    stderr names changes/one, and no check ran. Without --base the same
-#    files exit 0.
+#    files also exit 3 because the full set was frozen locally.
 #  - changes/one restored with its check's command changed and the same
 #    version (committed): `run --all --base B` exits 3, no check ran.
 #  - changes/one as in B, and a new changes/two (check t) added and frozen
@@ -32,7 +32,9 @@ git -C "$P" rm -q -r .verdict/changes/one; git -C "$P" commit -qm drop; : > "$L"
 cli b1 "$OV" run -q --store "$ST" --all --base "$B" "$P"; want b1 3
 grep -q 'changes/one' "$W/b1.err" || fail "b1: stderr does not name changes/one: $(cerr b1)"
 [ ! -s "$L" ] || fail "b1 ran $(ran)"
-cli b1n "$OV" run -q --store "$ST" --all "$P"; want b1n 0
+cli b1n "$OV" run -q --store "$ST" --all "$P"; want b1n 3
+grep -q 'changes/one' "$W/b1n.err" || fail "b1n: stderr does not name changes/one: $(cerr b1n)"
+[ ! -s "$L" ] || fail "b1n ran $(ran)"
 
 : > "$L"
 check o "echo o >> $L; true" | mk "$P" .verdict/changes/one/contract.toml one; recommit "$P" weaken

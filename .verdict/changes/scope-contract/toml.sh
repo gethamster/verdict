@@ -15,7 +15,10 @@
 # No output of the judged CLI holds "contract source".
 . "$(dirname "$0")/../../lib/lib.sh"
 old_build e568b33
-P="$W/r"; mkdir -p "$P"; echo a > "$P/a"; simple "$P"; commit "$P"
+P="$W/r"; mkdir -p "$P"; echo a > "$P/a"; simple "$P"
+# Both builds must read the same tree. The earlier CLI only knows .oss-verdict.
+mv "$P/.verdict" "$P/.oss-verdict"
+commit "$P"
 check a "echo out; true" | mk "$W" x.toml x
 check a "echo out; false" | mk "$W" y.toml y
 mkdir -p "$W/new" "$W/old"

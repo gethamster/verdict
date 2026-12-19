@@ -404,8 +404,11 @@ async fn base_keeps_every_contract_the_revision_holds() {
         &with_base(&base).await,
         &[".verdict/changes/one/contract.toml", "is missing"],
     );
-    // Without --base nothing says it was there.
-    assert_eq!(ov(&["run", "-q", "--all"], &d, &db).await.code, 0);
+    // The full local freeze also protects the set without an explicit base.
+    refused(
+        &ov(&["run", "-q", "--all"], &d, &db).await,
+        &["changes/one"],
+    );
 
     // Changed under the same version, or a lower one, or as another thread.
     for (changed, says) in [
@@ -478,13 +481,9 @@ async fn show_all_reads_a_commits_contracts_from_the_commit() {
     std::fs::remove_dir_all(d.join(".verdict/changes/one")).unwrap();
     commit(&d, "later");
     let now = ov(&["show", "--all"], &d, &db).await;
-    assert_eq!(
-        lines(&now),
-        ["local/p/main v1 no verdict"],
-        "{}",
-        now.stderr
-    );
-    assert_eq!(now.code, 2);
+    assert_eq!(now.code, 3, "{}", now.stderr);
+    assert!(now.stdout.is_empty(), "{}", now.stdout);
+    assert!(now.stderr.contains("changes/one"), "{}", now.stderr);
     let then = ov(&["show", "--all", "--commit", &first], &d, &db).await;
     assert_eq!(then.code, 0, "{}", then.stderr);
     assert_eq!(then.stdout, r.stdout);

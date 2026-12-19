@@ -1,0 +1,47 @@
+project = "oss-verdict"
+thread = "project-safety"
+version = 2
+
+[[check]]
+id = "safety"
+run = "cargo test --locked -p verdict --test project_safety"
+expect = "test result: ok. 5 passed"
+files = ["crates/verdict/tests/project_safety.rs"]
+timeout_secs = 1200
+
+[[check]]
+id = "contribution"
+run = "sh .verdict/changes/project-safety/contributing.sh"
+expect = "PASS"
+files = [".verdict/changes/project-safety/contributing.sh"]
+
+[[obligation]]
+id = "complete"
+claim = "After a full local SQLite freeze, removing a change folder stops project freeze, run, show and status before any check starts. This holds without Git or a previous verdict. Selecting one contract remains possible and does not narrow the next project check."
+falsifier = "A project operation omits the missing change, starts a check, fails to name the change on exit 3, or refuses an explicit selection of the standing contract."
+check = "safety"
+
+[[obligation]]
+id = "tracked"
+claim = "On a branch from main, a staged or committed deletion is detected even before the first freeze. Explicit --base still compares against the named revision."
+falsifier = "A fresh checkout allows a tracked change to disappear or rejects the restored set."
+check = "safety"
+
+[[obligation]]
+id = "fresh"
+claim = "A run with --no-reuse checks every selected contract even for identical files. A first run works and subsequent runs record new evidence and a revision linked to the prior decision. Ordinary runs retain their existing reuse behavior."
+falsifier = "The checks miss a change outside the files, run more than once, silently overwrite an earlier decision, or disagree with show or status."
+check = "safety"
+
+[[obligation]]
+id = "guidance"
+claim = "The generated project template and recovery instructions use the public command."
+falsifier = "A generated comment or recovery command tells the user to run another binary."
+check = "safety"
+
+[[obligation]]
+id = "independence"
+claim = "The contribution guide and pull request template call for a contract author separate from the implementer and local use of verdict freeze and verdict run."
+falsifier = "Either document omits role separation or one of the commands."
+check = "contribution"
+limitations = "The check looks for the instructions. Reviewers verify who froze the contract and review the actual local results."

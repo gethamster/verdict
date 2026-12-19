@@ -695,8 +695,9 @@ impl Tail {
         } else if left_out > 0 {
             let kept = self.lines.len();
             out = format!(
-                "oss-verdict: {id}: {left_out} earlier {} of its output not shown; the last \
+                "{}: {id}: {left_out} earlier {} of its output not shown; the last \
                  {kept} follow\n",
+                crate::command::name(),
                 if left_out == 1 { "line" } else { "lines" },
             );
         }

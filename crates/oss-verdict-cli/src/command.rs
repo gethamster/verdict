@@ -15,7 +15,7 @@ use std::path::PathBuf;
 // Both executables use the same engine and storage. Only the public
 // command selects all project contracts implicitly.
 static PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn public() -> bool {
+pub(crate) fn public() -> bool {
     PUBLIC.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub(crate) fn name() -> &'static str {
@@ -96,8 +96,8 @@ enum Command {
     /// environment. Measurement checks and checks with an unavailable exit code can
     /// require a new decision. Use --redo to replace an existing decision.
     ///
-    /// For new files, Verdict can use a previous pass if the declared inputs did
-    /// not change. Use --no-reuse to repeat those checks.
+    /// Use --no-reuse to run every selected check again, even on the same files.
+    /// This records a new revision when a decision already exists.
     ///
     /// Checks operate in sequence unless the contract specifies `parallel = true`.
     /// Parallel checks must have independent resources. If Linux stops a parallel
@@ -217,8 +217,8 @@ enum Command {
             conflicts_with = "all"
         )]
         redo: Option<String>,
-        /// Repeat individual checks on new files. Use --redo for files that already
-        /// have a verdict.
+        /// Repeat all selected checks. An existing decision requires verdict:redo
+        /// permission. Verdict keeps the previous result in the history.
         #[arg(long)]
         no_reuse: bool,
     },
@@ -304,6 +304,9 @@ enum Command {
         /// Select one contract. By default verdict includes every contract.
         #[arg(long, value_name = "FILE")]
         contract: Option<PathBuf>,
+        /// Check the status of every contract in this project.
+        #[arg(long, conflicts_with_all = ["contract", "input"])]
+        all: bool,
         /// Environment ID. Verdict uses $OSS_VERDICT_ENV or the operating system and
         /// architecture.
         #[arg(long, value_name = "ID")]
@@ -807,6 +810,15 @@ async fn run(mut command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Freeze { at } => {
+            let baseline = if at.all {
+                Some(crate::baseline::Baseline::check(
+                    &at.dir,
+                    &at.tenant,
+                    &at.place()?,
+                )?)
+            } else {
+                None
+            };
             let projects = at.projects()?;
             let api = at.connect(&projects[0]).await?;
             let mut frozen = Ok(());
@@ -825,6 +837,9 @@ async fn run(mut command: Command) -> Result<i32> {
             }
             close(&api).await;
             frozen?;
+            if let Some(baseline) = baseline {
+                baseline.remember(&projects)?;
+            }
             Ok(0)
         }
         Command::Run {
@@ -880,6 +895,8 @@ async fn run(mut command: Command) -> Result<i32> {
                 let tree = artifact::commit_tree(&at.dir, rev)?;
                 let held = artifact::contracts_in_tree(&at.dir, &tree, rev)?;
                 contract::still_judged(&at.dir, rev, &held)?;
+            } else if at.all {
+                crate::baseline::Baseline::check(&at.dir, &at.tenant, &at.place()?)?;
             }
             let projects = at.projects()?;
             if fixes.is_some() && (multiple(&at, &projects) || at.place()?.keeps_nothing()) {
@@ -973,7 +990,12 @@ async fn run(mut command: Command) -> Result<i32> {
             let env = flow::env_or_default(env)?;
             let issued_by = issued_by.filter(|c| !c.trim().is_empty());
             let (projects, artifact) = match &commit {
-                None => (at.projects()?, None),
+                None => {
+                    if at.all {
+                        crate::baseline::Baseline::check(&at.dir, &at.tenant, &at.place()?)?;
+                    }
+                    (at.projects()?, None)
+                }
                 Some(rev) => {
                     // Resolved once, so the contracts and the files are the same commit's.
                     let tree = artifact::commit_tree(&at.dir, rev)?;
@@ -1108,6 +1130,7 @@ async fn run(mut command: Command) -> Result<i32> {
         Command::Status {
             dir,
             contract,
+            all,
             records,
             env,
             hashes,
@@ -1117,12 +1140,14 @@ async fn run(mut command: Command) -> Result<i32> {
             json,
         } => {
             let format = if json { StatusFormat::Json } else { format };
-            if public()
-                && input.is_none()
-                && contract.is_none()
-                && dir.is_dir()
-                && !contract::change_files(&dir)?.is_empty()
-            {
+            let project_scope =
+                (public() || all) && input.is_none() && contract.is_none() && dir.is_dir();
+            if project_scope {
+                let place =
+                    Place::choose(records.place.store.clone(), records.place.server.clone())?;
+                crate::baseline::Baseline::check(&dir, &records.tenant, &place)?;
+            }
+            if project_scope && !contract::change_files(&dir)?.is_empty() {
                 let at = At {
                     dir,
                     tenant: records.tenant,

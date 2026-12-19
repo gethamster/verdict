@@ -62,6 +62,8 @@ A contract with no mandatory obligations cannot be judged. Every verdict records
 
 ### Revisions
 
+Use `verdict run --no-reuse` to check every selected contract again. If these files already have a decision in that environment, the new decision is a revision. A service with authentication requires `verdict:redo` for this operation.
+
 A verdict can be wrong for a reason that has nothing to do with the files: a flaky test, a missing tool, a service that was down. Someone allowed to can then redo it: `verdict run --redo REASON` runs every check again on the same files in the same environment ([the command](cli.md#redoing-a-verdict), [the request](server.md#redoing-a-verdict)).
 
 - Each redo is stored as a new revision of the verdict: the first verdict is revision 1, the next 2, and so on. A later revision records the verdict it replaced and the reason given.

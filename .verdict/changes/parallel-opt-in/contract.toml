@@ -19,7 +19,7 @@
 # repository from their own path.
 project = "oss-verdict"
 thread = "parallel-opt-in"
-version = 3
+version = 4
 
 [[check]]
 id = "serial-by-default"
@@ -67,7 +67,7 @@ run = "./.verdict/changes/parallel-opt-in/documented.sh"
 expect = "PASS"
 timeout_secs = 3600
 files = [".verdict/changes/parallel-opt-in/documented.sh"]
-inputs = ["docs/cli.md", "skills/oss-verdict/SKILL.md", ".verdict/changes/parallel-opt-in/documented.sh"]
+inputs = ["docs/cli.md", "skills", ".verdict/changes/parallel-opt-in/documented.sh"]
 
 [[obligation]]
 id = "serial-by-default"
@@ -112,7 +112,7 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "documented"
-claim = "The change is documented: in docs/cli.md, a paragraph holds `parallel = true` and check, and the paragraph giving the default of `--jobs N` mentions parallel; in skills/oss-verdict/SKILL.md, which agents read before writing a contract, a line holds `parallel = true`."
+claim = "The change is documented: in docs/cli.md, a paragraph holds `parallel = true` and check, and the paragraph giving the default of `--jobs N` mentions parallel; in skills/verdict/SKILL.md, which agents read before writing a contract, a line holds `parallel = true`."
 falsifier = "One of those is missing (main mentions parallel nowhere)."
 check = "documented"
 kind = "outcome"

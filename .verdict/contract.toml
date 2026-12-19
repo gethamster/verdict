@@ -4,7 +4,7 @@
 # anything below, bump `version` and freeze again.
 project = "oss-verdict"
 thread = "main"
-version = 3
+version = 4
 # The checks may run at the same time: each runs in containers of its own.
 parallel = true
 
@@ -55,6 +55,12 @@ id = "engine-cache-budget"
 run = "scripts/engine-cache-budget.sh"
 expect = "GB budget"
 timeout_secs = 3600
+
+[[check]]
+id = "contracts"
+run = "dagger call contracts"
+expect = "contracts: ok"
+timeout_secs = 1800
 
 [[obligation]]
 id = "formatted"
@@ -110,3 +116,9 @@ check = "engine-cache-budget"
 kind = "efficiency"
 mandatory = false
 limitations = "measures the whole engine cache, so it holds only on an engine used for these checks alone, such as a CI runner's or one pruned before a cold run. An engine that caches other work can fail it with no fault in these files, so it does not block a verdict"
+
+[[obligation]]
+id = "contracts"
+claim = "Every repository contract validates and freezes with its listed files in a disposable store without running any contract commands."
+falsifier = "A malformed contract or a missing pinned file passes, a contract is skipped, or a check command runs during verification."
+check = "contracts"

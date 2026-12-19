@@ -15,7 +15,7 @@ States are never averaged, and optional obligations never block. These rules are
 
 ## The loop
 
-The coordinator drafts the contract and asks for approval. The coding agent implements the change. If you are the coding agent, keep the approved checks fixed and report gaps to the coordinator. Only the coordinator or maintainer should freeze a new version.
+The coordinator drafts the contract and asks for approval. A different agent implements the change. If you are the coding agent, keep the approved checks fixed and report gaps to the coordinator. Only the coordinator or maintainer should freeze a new version.
 
 Run `verdict validate` before approval. After approval, use `verdict freeze`. After the work, use `verdict run --brief` and `verdict show`. The public command includes the project and change contracts by default. Use `--contract FILE` to select only that file. For raw JSON, use `status --contract FILE --json` or `show --contract FILE --json` for each contract. Verify that the test command runs real tests. A blank Node.js test script needs a replacement command.
 
@@ -53,7 +53,7 @@ A saved pass with a change's `headSha` requires both run commits to match it. A 
 
 **A verdict stands for its files in its environment.** Running again on unchanged files reprints it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`.
 
-**You cannot redo a verdict.** `verdict run --redo REASON` judges the same files again and records a new revision that replaces the verdict, but it is for the people who operate the store or the gate: on a service it needs the operation `verdict:redo`, which an agent's token does not have (exit 3, nothing recorded). If a reject looks like the machine's fault, not the work's (a flaky test, a missing tool, a service that was down), stop and tell a person: which check failed, what it printed and why you think the files are not the cause. Do not edit files just to get a new verdict, and do not ask for `verdict:redo`.
+**If you implement the change, do not redo a verdict.** Send the failed check, output and suspected cause to the reviewer. The reviewer can use `verdict run --redo REASON` for one contract or `verdict run --no-reuse` for all selected checks. On identical files, either command records a revision and needs `verdict:redo` on an authenticated service. Keep that permission with the reviewer.
 
 **In your own loop, use `verdict run --brief`** (or `OSS_VERDICT_BRIEF=1`): stderr then has the progress and, for each check that failed or could not run, its last 50 lines, and nothing a passing check printed. `verdict show` prints a failed check's last lines again: they are kept with its evidence, with or without `--brief`. So never let a check print a secret.
 
@@ -99,7 +99,7 @@ limitations = "covers the server's logs, not the CLI's"   # optional
 - `expect` fails a command that exits 0 without doing its work. It is plain text, so `test result: ok` still matches a run with zero tests; to require real tests, expect text only they print, such as a test's name, or keep the has-tests check `init` writes.
 - A check's commands may come from PATH directories inside the judged files (the git work tree holding the project, else the project), such as an activated `.venv`; the verdict lists those directories as a limitation. Relative PATH entries are dropped, and the verdict lists them too.
 - When a check runs a script, list the script in the check's `files` (paths from the project directory, such as `files = ["scripts/check.sh"]`). Listed files are frozen with the contract by their SHA-256: `run` exits 3 before any check when one has changed or is missing. Never edit a listed file after the freeze; if it is wrong, say so, and change it only with a new `version`, approved and frozen.
-- A check may declare `inputs`: the files, or folders with everything under them, that its result depends on, as paths from the project directory (`inputs = ["crates/server", "Cargo.lock"]`). While those files are unchanged, `run` does not run the check again: it records the check's earlier pass again for the new files, and the verdict names the checks that were not run. Inputs are your promise, not something verdict observes, so list everything the check reads (sources, lock files, scripts, configuration), and leave `inputs` out when you are not sure: a check without them runs every time. Never narrow a check's inputs to skip it. `run --no-reuse` disables reuse of individual checks for a new judgment. It still returns an existing verdict for the same files, contract and environment.
+- A check may declare `inputs`: the files, or folders with everything under them, that its result depends on, as paths from the project directory (`inputs = ["crates/server", "Cargo.lock"]`). While those files are unchanged, `run` does not run the check again: it records the check's earlier pass again for the new files, and the verdict names the checks that were not run. Inputs are your promise, not something verdict observes, so list everything the check reads (sources, lock files, scripts, configuration), and leave `inputs` out when you are not sure: a check without them runs every time. Never narrow a check's inputs to skip it. `run --no-reuse` also repeats checks on identical files and keeps the prior decision.
 - Run tools and scripts as commands (`mytool`, `./check.sh`), not through `sh` (`sh check.sh`). Every shell reports a missing command as 127, which means "could not run"; dash reports a missing script given to `sh` as 2, which counts as a fail.
 - Commit lock files, and git-ignore build output. If a check creates, changes or deletes a judged file (tracked, or untracked and not ignored), the run stops with exit 3 and nothing is recorded.
 - In a tree with no git index (an unpacked `git archive` with a new `git init`), git calls the commit's own files ignored where its ignore rules match them, so they are not judged. Pass `--tracked-list FILE` to `run` and to `show`, with FILE the output of `git -c core.quotePath=false ls-tree -r --name-only HEAD` made where the commit is: the listed files are judged as tracked files are, and the tree has the digest of a checkout of that commit.
@@ -145,7 +145,7 @@ A frozen contract never changes. To change any obligation or check, bump `versio
 
 ## A contract for one change
 
-Where the project keeps a contract per change (it has a `.verdict/changes/` folder, or the person you work for asks for one), write your task's contract there instead of editing the standing one:
+If you coordinate a change that needs its own requirements, write a change contract. If you implement the change, ask a different agent or person to do steps 1 to 3.
 
 1. Make `.verdict/changes/<name>/contract.toml`, with `<name>` a short name for the task. It is an ordinary contract: the same `project`, a `thread` of its own (use `<name>`), `version = 1`, and the task's checks and obligations.
 2. Put the scripts its checks need beside it. Checks run in the project directory, so name a script by its path from there, and list it in `files`:
@@ -157,8 +157,8 @@ Where the project keeps a contract per change (it has a `.verdict/changes/` fold
    files = [".verdict/changes/redact-logs/check.sh"]
    ```
 
-3. Get it approved, then `verdict freeze --all` before changing code. If your token may not freeze, ask a person to: until then `run --all` exits 3.
-4. Do the work, then `verdict run --all`. It judges the files against the standing contract and every change contract, prints one line per contract (`local/my-project/redact-logs v1 accept`) and exits 0 only when every one accepts. The verdicts are on stderr; `verdict show --all` prints the lines again.
+3. Get approval. Freeze the approved version with `verdict freeze --all` before implementation. Give the implementer the path and version. Keep the frozen record outside the implementer’s control.
+4. The implementer does the work. The reviewer runs `verdict run --all`. It judges the files against the standing contract and every change contract, prints one line per contract (`local/my-project/redact-logs v1 accept`) and exits 0 only when every one accepts. The verdicts are on stderr; `verdict show --all` prints the lines again.
 
 **Never edit or delete a merged change contract,** or a script it lists: not yours from an earlier task, and not anyone else's. Those contracts are what later work is judged by, and a gate that runs `verdict run --all --base <the target branch>` refuses work that drops one or changes one without a higher frozen version. If an old contract is wrong, or your task must change what it demands, stop and say so; a person decides, and a changed contract gets a new `version` that they freeze.
 

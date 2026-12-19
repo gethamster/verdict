@@ -23,7 +23,7 @@
 # what they time, so they may run at once.
 project = "oss-verdict"
 thread = "pr-31"
-version = 11
+version = 12
 parallel = true
 
 [[check]]

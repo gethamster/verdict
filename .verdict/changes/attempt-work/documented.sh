@@ -10,11 +10,11 @@
 #  - docs/cli.md: some line holds "--by model", "--since-days" and "(none)";
 #  - docs/cli.md: some line holds "--json" and "boomerangs";
 #  - docs/server.md: some line holds "/v1/metrics/attempts";
-#  - skills/oss-verdict/SKILL.md: some line holds "--kind" and "rate --by".
+#  - skills/verdict/SKILL.md: some line holds "--kind" and "rate --by".
 # What the text says beyond that is for review.
 set -eu
 cd "$(dirname "$0")/../../.."
-python3 -I - docs/cli.md docs/server.md skills/oss-verdict/SKILL.md <<'PY'
+python3 -I - docs/cli.md docs/server.md skills/verdict/SKILL.md <<'PY'
 import re, sys
 cli, server, skill = (open(p).read().splitlines() for p in sys.argv[1:4])
 def all_of(*pats):
@@ -26,7 +26,7 @@ checks = [
     ("by", cli, all_of("--by model", "--since-days", r"\(none\)"), "docs/cli.md: no line describes rate --by"),
     ("json", cli, all_of("--json", "boomerangs"), "docs/cli.md: no line gives the JSON of rate --by"),
     ("server", server, all_of("/v1/metrics/attempts"), "docs/server.md: no line describes the endpoint"),
-    ("skill", skill, all_of("--kind", "rate --by"), "skills/oss-verdict/SKILL.md: no line describes the flags and rate --by"),
+    ("skill", skill, all_of("--kind", "rate --by"), "skills/verdict/SKILL.md: no line describes the flags and rate --by"),
 ]
 bad = []
 for label, lines, pred, why in checks:

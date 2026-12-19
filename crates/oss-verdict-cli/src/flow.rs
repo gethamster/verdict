@@ -339,8 +339,8 @@ pub struct Options {
     pub work: AttemptWork,
     /// Redo the verdict these files already have in `env`, for this reason
     /// (from `--redo`, see [`redo_reason`]): run every check again and
-    /// record the result as the next revision. `None` judges files that
-    /// have no verdict yet, and reruns nothing for files that have one.
+    /// record the result as the next revision. With no explicit reason,
+    /// disabling reuse also refreshes an existing decision.
     pub redo: Option<String>,
     /// Reuse the recorded pass of a check whose declared inputs are
     /// unchanged instead of running it. Off with `--no-reuse`, and for a
@@ -582,11 +582,11 @@ fn unpinned(p: &Project, files: &[Unpinned]) -> Option<Error> {
     };
     Some(Error::Usage(format!(
         "{} froze the files its checks list, and {}. No check ran and nothing was recorded. \
-         Restore {file}, or to judge with {it} as now, bump `version` in {} and run `oss-verdict \
-         freeze` for the new contract.",
+         Restore {file}, or to judge with {it} as now, bump `version` in {} and run `{} freeze` for the new contract.",
         p.label(),
         list.join("; "),
-        p.file
+        p.file,
+        crate::command::name()
     )))
 }
 
@@ -718,10 +718,11 @@ async fn judge(
     artifact: Artifact,
 ) -> Result<Report> {
     let judged = get_verdict(api, p, artifact.digest(), &opts.env).await?;
-    let needs_fresh_evidence = frozen_checks(&contract)?
-        .0
-        .iter()
-        .any(|c| c.measurement || c.unavailable_exit.is_some());
+    let needs_fresh_evidence = !opts.reuse
+        || frozen_checks(&contract)?
+            .0
+            .iter()
+            .any(|c| c.measurement || c.unavailable_exit.is_some());
     if opts.redo.is_none() && judged.is_some() && needs_fresh_evidence {
         preflight(api, p, "refresh evidence", &REDO_NEEDS, Some(&opts.env)).await?;
     }
@@ -732,7 +733,12 @@ async fn judge(
                 what: "reading the verdict",
                 detail: "the verdict has no id".into(),
             })?,
-            reason: "refresh evidence".into(),
+            reason: if opts.reuse {
+                "refresh evidence"
+            } else {
+                "--no-reuse"
+            }
+            .into(),
         }),
         (None, _) => None,
         (Some(reason), Some(record)) => Some(Redo {
@@ -1457,6 +1463,25 @@ pub async fn run_all(
     let artifact = files(first, opts).await?;
     if opts.echo && !artifact.ignored().is_empty() {
         eprintln!("verdict: ignored paths are readable by checks but excluded from the artifact digest: {}", artifact.ignored().join(", "));
+    }
+    // A later contract can need a revision even if the first has no verdict.
+    // Refuse the whole request before checks run. Keep the per-verdict
+    // preflight too, in case a concurrent writer issues a decision.
+    if !opts.reuse
+        && api
+            .whoami()
+            .await?
+            .is_some_and(|me| !me.allowed_operations.iter().any(|op| op == "verdict:redo"))
+    {
+        for p in projects {
+            if get_verdict(api, p, artifact.digest(), &opts.env)
+                .await?
+                .is_some()
+            {
+                preflight(api, p, "refresh evidence", &REDO_NEEDS, Some(&opts.env)).await?;
+                break;
+            }
+        }
     }
     let mut codes = Vec::with_capacity(projects.len());
     let mut stopped = false;

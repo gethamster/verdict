@@ -18,7 +18,7 @@
 # once.
 project = "oss-verdict"
 thread = "change-contracts"
-version = 4
+version = 5
 parallel = true
 
 [[check]]
@@ -71,8 +71,8 @@ origin = "maintainer_request"
 
 [[obligation]]
 id = "base"
-claim = "`run --all --base REV` still judges every contract REV holds: with a change contract deleted, or edited without a higher version, it exits 3 before any check runs (naming the deleted one); with a new change contract added and frozen, or an existing one bumped to a higher frozen version, it accepts; a REV that does not exist exits 3. Without --base a deleted contract is not noticed."
-falsifier = "A dropped or weakened contract is accepted with --base, an added or properly bumped one is refused, or a check runs before the refusal."
+claim = "`run --all --base REV` still judges every contract REV holds: with a change contract deleted, or edited without a higher version, it exits 3 before any check runs (naming the deleted one); with a new change contract added and frozen, or an existing one bumped to a higher frozen version, it accepts; a REV that does not exist exits 3. After a full SQLite freeze, deleting a change folder also stops `run --all` without --base before any check starts."
+falsifier = "A previously frozen contract disappears from --all, a dropped or weakened contract is accepted with --base, an added or properly bumped one is refused, or a check runs before the refusal."
 check = "base"
 kind = "outcome"
 origin = "maintainer_request"

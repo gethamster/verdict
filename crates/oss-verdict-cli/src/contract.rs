@@ -973,9 +973,9 @@ pub fn distinct(all: &[Project]) -> Result<()> {
 pub fn still_judged(dir: &Path, rev: &str, base: &[(String, String)]) -> Result<()> {
     let refuse = |path: &str, why: String| {
         Error::Usage(format!(
-            "{path} {why}. With --base, every contract {rev} holds is still judged: restore it \
-             as it is in {rev}, or bump its `version` and freeze the new contract (`oss-verdict \
-             freeze --all`). No check ran and nothing was recorded."
+            "{path} {why}. Restore the contract from {rev}. For an approved change, increase \
+             `version` and run `{} freeze --all`. No check ran and nothing was recorded.",
+            crate::command::name()
         ))
     };
     let previous = standing_in(base.iter().map(|(p, _)| p.as_str()))?;

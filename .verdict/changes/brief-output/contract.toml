@@ -13,7 +13,7 @@
 # once.
 project = "oss-verdict"
 thread = "brief-output"
-version = 4
+version = 5
 parallel = true
 
 [[check]]
@@ -38,7 +38,7 @@ run = "./.verdict/changes/brief-output/documented.sh"
 expect = "PASS"
 timeout_secs = 600
 files = [".verdict/changes/brief-output/documented.sh"]
-inputs = ["docs/cli.md", "docs/coding-agents.md", "skills/oss-verdict/SKILL.md", "docs/server.md", ".verdict/changes/brief-output/documented.sh"]
+inputs = ["docs/cli.md", "docs/coding-agents.md", "skills", "docs/server.md", ".verdict/changes/brief-output/documented.sh"]
 
 [[obligation]]
 id = "brief"

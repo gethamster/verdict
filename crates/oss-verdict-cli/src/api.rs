@@ -439,7 +439,7 @@ impl Reply {
         serde_json::from_slice(&self.bytes).map_err(|_| Error::Protocol {
             what,
             detail: format!(
-                "HTTP {} with a body that is not JSON; is this an oss-verdict service?",
+                "HTTP {}. The response is not JSON. Check the Verdict server address.",
                 self.status
             ),
         })
@@ -482,10 +482,11 @@ impl Reply {
             },
             None => Error::Protocol {
                 what,
-                detail: format!(
-                    "HTTP {} without an oss-verdict error body; is this an oss-verdict service?",
-                    self.status
-                ),
+                detail: if crate::command::public() {
+                    format!("HTTP {}. Check the Verdict server address.", self.status)
+                } else {
+                    format!("HTTP {} without an oss-verdict error body; is this an oss-verdict service?", self.status)
+                },
             },
         }
     }
