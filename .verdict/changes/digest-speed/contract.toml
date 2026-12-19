@@ -19,7 +19,7 @@
 # what they time, so they may run at once.
 project = "oss-verdict"
 thread = "digest-speed"
-version = 3
+version = 4
 parallel = true
 
 [[check]]
@@ -122,8 +122,8 @@ limitations = "Wall-clock times on a shared machine; the limits leave room for n
 
 [[obligation]]
 id = "standing-v3"
-claim = "The repository's own .verdict/contract.toml has version 3 and parallel = true, and is otherwise its version 2 (standing-v2.toml beside the scenario, the file as it was at b9f2d9c) field for field (same project, thread, checks and obligations)."
-falsifier = "It is not version 3, lacks parallel = true, or anything else differs from version 2."
+claim = "The repository's own .verdict/contract.toml has version 4 and parallel = true, adds the contracts check and obligation, and otherwise matches version 2 (standing-v2.toml beside the scenario, the file as it was at b9f2d9c) field for field (same project, thread, checks and obligations)."
+falsifier = "The version, parallel setting or contracts gate differs, or any earlier check or obligation changes."
 check = "standing-v3"
 kind = "outcome"
 origin = "maintainer_request"
