@@ -19,7 +19,7 @@
 # what they time, so they may run at once.
 project = "oss-verdict"
 thread = "digest-speed"
-version = 4
+version = 5
 parallel = true
 
 [[check]]

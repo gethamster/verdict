@@ -24,7 +24,10 @@
 . "$(dirname "$0")/../../lib/lib.sh"
 old_build e7536bc
 OK="$W/ok"
-U="$W/u"; { check a "test -e $OK"; check b true; } | contract "$U" u; commit "$U"
+U="$W/u"; { check a "test -e $OK"; check b true; } | contract "$U" u
+# Both builds must read the same tree. The earlier CLI only knows .oss-verdict.
+mv "$U/.verdict" "$U/.oss-verdict"
+commit "$U"
 # json NAME KEY: KEY's value anywhere in NAME's stdout (JSON), or None.
 json() { field "$W/$1.out" "$2"; }
 

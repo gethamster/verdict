@@ -16,7 +16,7 @@
 # so they may run at once.
 project = "oss-verdict"
 thread = "redo"
-version = 3
+version = 4
 parallel = true
 
 [[check]]

@@ -11,7 +11,7 @@
 # once.
 project = "oss-verdict"
 thread = "scope-contract"
-version = 3
+version = 4
 parallel = true
 
 [[check]]
