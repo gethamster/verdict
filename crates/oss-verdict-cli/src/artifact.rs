@@ -852,7 +852,7 @@ fn top_and_commit_of(out: Output) -> Result<TopAndCommit> {
 
 /// A git work tree: `GIT_DIR` is set, or `dir` or an ancestor has a `.git`
 /// that is a repository (see [`crate::tools::repository_top`]).
-fn in_work_tree(dir: &Path) -> bool {
+pub(crate) fn in_work_tree(dir: &Path) -> bool {
     std::env::var_os("GIT_DIR").is_some()
         || crate::tools::repository_top(&dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
             .is_some()
@@ -936,11 +936,11 @@ fn git_in(tools: &Tools, dir: &Path, args: &[&str]) -> Result<Command> {
 }
 
 /// Run [`git`] to the end.
-fn run_git(dir: &Path, args: &[&str]) -> Result<Output> {
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<Output> {
     run(git(dir, args)?, None).map_err(|e| spawn_error(dir, args, e))
 }
 
-fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
     finish(run_git(dir, args)?, args).map(|s| s.trim().to_owned())
 }
 
@@ -1038,7 +1038,7 @@ fn spawn_error(dir: &Path, args: &[&str], e: std::io::Error) -> Error {
 }
 
 /// The raw stdout of a finished git, or its failure as an error.
-fn finish(out: Output, args: &[&str]) -> Result<String> {
+pub(crate) fn finish(out: Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         return Err(Error::Local(format!(
             "git {} failed: {}",

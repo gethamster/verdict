@@ -120,8 +120,8 @@ check = "has-tests"
         None => "",
     };
     format!(
-        r#"# What "done" means for this project. Freeze it before the work with
-# `oss-verdict freeze`; to change it later, bump `version` and freeze again.
+        r#"# Run `verdict freeze` before work starts.
+# If the contract changes, increase `version` and freeze it again.
 project = "{project}"
 thread = "main"
 version = 1

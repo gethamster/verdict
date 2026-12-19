@@ -477,3 +477,65 @@ async fn a_check_whose_inputs_name_no_file_always_runs_and_the_verdict_names_the
     flow::run(&api, &p, &here()).await.unwrap();
     assert_eq!(ran(), "");
 }
+
+#[tokio::test]
+async fn no_reuse_requires_redo_only_when_revising_and_before_any_check() {
+    use sha2::{Digest, Sha256};
+    let mock = |caller: &str| format!("ovt_{}", hex::encode(Sha256::digest(caller.as_bytes())));
+    let test_id = |caller: &str, redo: bool| {
+        let mut ops = flow::RUN_NEEDS.to_vec();
+        ops.push("contract:freeze");
+        if redo {
+            ops.push("verdict:redo");
+        }
+        serde_json::json!({
+            "caller_id": caller, "tenant_id": "local",
+            "token_sha256": hex::encode(Sha256::digest(mock(caller))),
+            "allowed_operations": ops
+        })
+    };
+    let grants = serde_json::json!([test_id("writer", false), test_id("reviewer", true)]);
+    let server = serve(oss_verdict_server::app_with_credentials(
+        std::sync::Arc::new(oss_verdict_store::MemStore::new()),
+        None,
+        None,
+        oss_verdict_server::auth::Credentials::parse(&grants.to_string()).unwrap(),
+    ))
+    .await;
+    let t = Three::new("new-evidence");
+    let other = ".verdict/changes/other/contract.toml";
+    let text = std::fs::read_to_string(t.dir.join(FILE)).unwrap();
+    let mut check = text
+        .lines()
+        .filter(|line| !line.starts_with("thread"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check.insert_str(0, "thread = \"another\"\n");
+    write(&t.dir, other, &check);
+    let call = |who: &str, args: &[&str]| {
+        let mut cmd = bin();
+        cmd.args(args)
+            .arg("--server")
+            .arg(&server)
+            .current_dir(&*t.dir)
+            .env("OSS_VERDICT_TOKEN", mock(who));
+        ran(cmd)
+    };
+    let r = call("writer", &["freeze", "--all"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = call("writer", &["run", "--no-reuse", "--contract", other]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(t.ran(), "alpha beta rest");
+    let args = ["run", "--no-reuse", "--all"];
+    let refused = call("writer", &args).await;
+    assert_eq!(refused.code, 3, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("verdict:redo"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(t.ran(), "alpha beta rest");
+    let r = call("reviewer", &args).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(t.ran(), "alpha alpha alpha beta beta beta rest rest rest");
+}

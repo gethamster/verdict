@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod artifact;
+mod baseline;
 pub mod cache;
 pub mod check;
 pub mod command;
