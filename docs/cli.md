@@ -161,6 +161,15 @@ The files a check lists in `files` are frozen too, so a script a check calls can
 - `--all` makes the default project selection explicit. With `--contract FILE` only the selected file applies. For a single-contract option such as `--fixes`, `--redo` or `show --checks`, select a file if the project has multiple contracts.
 - Every folder in `.verdict/changes/` must hold a `contract.toml`: one without is refused, so a contract cannot be set aside by renaming it. Files directly in `.verdict/changes/` are ignored.
 
+### Missing contracts
+
+Project `freeze`, `run`, `show` and `status` check for missing contracts. A missing path stops the command with exit code 3. Restore the file before you continue.
+
+- Git supplies the names in `HEAD`. When possible, Verdict also checks the common ancestor with the local copy of the default branch or main or master. It does not fetch. A shallow clone or detached checkout can lack that history.
+- A successful full SQLite freeze also saves change paths beside the database in `<database>.projects/`. The list belongs to the checkout, tenant and branch, or the detached commit. Keep this directory with the database. A new checkout or store can lack this history.
+- With no previous list or Git history, Verdict checks the contracts it finds. A standing contract alone is valid. An explicit `--contract FILE` limits the result to the selection. A historical `show --commit` uses the contracts from that commit.
+- For a merge, use `run --all --base REV`. The specified revision supplies the required contracts for that run. Only a trusted reviewer should approve and freeze a higher version.
+
 ## Compare behavior
 
 ```sh
@@ -369,7 +378,7 @@ inputs = ["crates/server", "Cargo.toml", "Cargo.lock"]
 - **Reuse is on the record.** For each obligation of a check that was not run, the run records new evidence for the new files. Its observation is the reused one again (the result, `inputs_digest`, and the `duration_ms` of when the check ran), with `reused_from`: the id of the evidence of the run that ran the check, however many runs have reused it since. The verdict has a limitation that names each check that was not run, and the Markdown output says `not run: reuses #N` beside the evidence. So a verdict is still for every file of the tree and weighs only its own run's evidence, one piece per obligation; it was only cheaper to issue.
 - **What is never reused:** a fail; a pass from before a newer fail of the same check (only the newest evidence counts); evidence from another environment or another `version` of the contract; and evidence someone else recorded. With a service that authenticates, a run reuses only a pass recorded with its own credential.
 - A check whose inputs together name no file is never reused: it runs on every run, and `show --checks` says `run` for it.
-- `run --no-reuse` disables reuse of individual checks when judging new work. If these exact files already have a verdict for this contract and environment, the command returns that verdict without running checks. An authorized `run --redo REASON` records a new judgment for the same files.
+- `run --no-reuse` runs all selected checks again, even on identical files. It can issue a first decision. If a decision exists, it records a new revision with the reason `--no-reuse` and preserves the earlier evidence. A shared service requires `verdict:redo` for a revision. Use `--redo REASON` to give a specific reason for a single contract.
 - When every check's pass is reused, no check runs, and `run` still records a verdict for the new files and exits with its code.
 - Without `-q`, `run` says on stderr, before the checks start, how many checks are not run and which evidence they reuse.
 - **Inputs are the author's promise, declared in the contract, not something verdict observes.** Nothing checks that a check reads only its inputs. A check that also reads a file outside them keeps its pass when that file changes, so declare everything the result depends on: the sources, the lock files, the scripts and the configuration the check uses. When unsure, leave `inputs` out: a check without them runs on every run. The limitation on the verdict says that the inputs were declared and not observed, so a reader knows which results were taken on trust.
@@ -442,7 +451,7 @@ Reading every file is most of what judging a big repository costs. So `run` and 
 
 ## Environments
 
-A verdict is for one contract, one set of files and one environment. Once files have a verdict in this environment, `run` shows it and runs nothing, even after a flaky failure. To be judged again, change the files or bump `version`; or, when the machine and not the files caused the verdict, someone allowed to can [redo it](#redoing-a-verdict). In another environment the same files are judged again and get their own verdict.
+A verdict covers one contract, one set of files and one environment. An ordinary run usually returns the existing verdict. Measurements and checks with an unavailable exit code require fresh evidence. Use `--no-reuse` for a fresh run or [redo a verdict](#redoing-a-verdict) to supply a reason. A different environment has its own verdict.
 
 The environment is `--env`, else `$OSS_VERDICT_ENV`, else the OS and architecture (such as `macos-aarch64`).
 
@@ -473,7 +482,7 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 - The labels are recorded on the attempt the run records, without the whitespace around them (` x ` and `x` are one label) and otherwise as given: the model as the attempt's `model_version`, the harness as its `toolset_version`. A run given neither records an attempt without them, and prints what it always did.
 - What is left of a label must not be blank, be longer than 200 bytes or hold a control character (a tab or a newline inside it, say). One that does stops the run with exit 3 and one line, before any check runs and with nothing recorded.
 - In Markdown, `show` prints them in an Attempt row under the Verdict row, such as ``| Attempt | model `large-2`, harness `my-agent/1.4` |``, with only the label that was recorded when there is one, and no row when there is none. The row also holds the [kind, cost and duration](#kind-cost-and-duration) when the run recorded them. `run` does not print the row. `--format json` prints the verdict record, which does not hold the labels: they are on the attempt, whose id is the second word of the verdict's `runner_id` and the `attempt_id` of its evidence, and a service returns it from `GET /v1/attempts/{tenant}/{id}`.
-- A verdict keeps the labels of the run that made it. When the files already have a verdict in the environment, `run` reprints it and records nothing, so a model or harness given to that run is not recorded, and the run says so on stderr: the labels shown are the first run's. Only a [redo](#redoing-a-verdict) records a new attempt for the same files, with the labels given to it, or none.
+- A verdict keeps the labels of the run that made it. When `run` reuses an existing verdict in the environment, it reprints it and records nothing, so a model or harness given to that run is not recorded, and the run says so on stderr: the labels shown are the first run's. Only a [redo](#redoing-a-verdict) records a new attempt for the same files, with the labels given to it, or none.
 - A run that [reuses](#inputs-and-reuse) a check's pass still records its own attempt, with its own labels: they say what did the work on the files this run judges, not what ran the reused check.
 - Checks do not see the labels: `OSS_VERDICT_MODEL` and `OSS_VERDICT_HARNESS` are taken out of their environment like every other `OSS_VERDICT_*` variable ([below](#where-records-are-kept)).
 - With `run --all`, every contract's attempt gets the labels. `verdict rate --by model` and `--by harness` count attempts by them ([counting attempts by label](#counting-attempts-by-label)).

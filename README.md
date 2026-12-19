@@ -126,7 +126,7 @@ Run `verdict init` once if the contract is missing. Check the test command it se
 
 ### Does every check run again?
 
-Verdict evaluates all project contracts. It reads the files once for the run. For the same files, frozen contract, and environment, it returns the recorded decision. After a change, it can reuse a passing check when all its declared [inputs](docs/cli.md#inputs-and-reuse) stay the same. A new contract can add work to every future run. Keep shared checks in one place.
+Verdict normally returns the recorded decision for the same files, frozen contract and environment. After a change, it can reuse a passing check if all its declared [inputs](docs/cli.md#inputs-and-reuse) stay the same. Use `verdict run --no-reuse` to repeat every selected check. If a decision exists, Verdict records a new revision and keeps the previous one. On a shared service this requires `verdict:redo`.
 
 ### How do teams keep contracts in sync?
 
@@ -145,7 +145,9 @@ No. A coordinator can check a task against a [scope document](docs/cli.md#a-cont
 
 ### Who writes the contract? What goes into Git?
 
-The coordinator drafts the requirements. You approve them. The coding agent implements the change. Commit the contract, `.verdict/.gitignore`, and any check scripts. List those scripts in the check’s `files` so Verdict freezes their contents. Keep the local database out of Git. A trusted runner must control the approved checks and evidence for an [independent merge decision](docs/ci-and-gates.md#how-a-gates-verdicts-are-made).
+The coordinator writes the contract. You approve it. A different agent implements the change. Commit the contract, `.verdict/.gitignore`, and any check scripts. List those scripts in the check’s `files` so Verdict freezes their contents. Keep the local database out of Git. A trusted runner must control the approved checks and evidence for an [independent merge decision](docs/ci-and-gates.md#how-a-gates-verdicts-are-made).
+
+See [Contributing](CONTRIBUTING.md) for a complete example in this repository. It shows who freezes the contract, how to reproduce a failure and how to check the fix.
 
 ## With Claude Code and other agents
 

@@ -25,6 +25,9 @@ CARGO_INPUTS = [
     "rust-toolchain.toml",
     "crates/",
     "contract/",
+    ".verdict/",
+    "CONTRIBUTING.md",
+    ".github/pull_request_template.md",
     "fixtures/",
     "skills/",
     "README.md",
@@ -310,6 +313,7 @@ rm /tmp/{archive}
         ctr = await self._rust(source, cargo=True, variables=variables)
         # cargo-nextest runs every test cargo test runs except the doc tests,
         # which cargo test --doc then runs; nextest counts ignored tests as skipped.
+        ctr = ctr.with_exec(["sh", ".verdict/changes/project-safety/contributing.sh"])
         ran = ctr.with_exec(_synced(["cargo", "nextest", "run", *NEXTEST_ARGS]))
         doc = ran.with_exec(_synced(["cargo", "test", "--locked", "--workspace", "--doc"]))
         passed, skipped = _nextest_totals(await ran.combined_output())
@@ -414,6 +418,17 @@ rm /tmp/{archive}
         return (await ctr.with_exec(["scripts/verify-contract.sh"]).stdout()).strip()
 
     @function
+    async def contracts(self, source: Source) -> str:
+        """Freeze the standing and change contracts in an isolated store without running checks."""
+        ctr = await self._rust(source, cargo=True)
+        command = [
+            "cargo", "run", "--quiet", "--locked", "-p", "verdict", "--",
+            "freeze", "--all", "--store", "sqlite:///tmp/contracts.db",
+        ]
+        result = await ctr.with_exec(_synced(command)).stdout()
+        return f"contracts: ok, {len(result.splitlines())} contracts frozen"
+
+    @function
     async def windows(self, source: Source) -> str:
         """Lint every target for Windows (x86_64-pc-windows-gnu, mingw-w64) with clippy.
 
@@ -438,12 +453,13 @@ rm /tmp/{archive}
             "fmt": self.fmt,
             "contract": self.contract,
             "test": self.test,
+            "contracts": self.contracts,
             "test-postgres": self.test_postgres,
             "test-clickhouse": self.test_clickhouse,
             "clippy": self.clippy,
             "windows": self.windows,
         }
-        cargo = ["test", "test-postgres", "test-clickhouse", "clippy", "windows"]
+        cargo = ["test", "contracts", "test-postgres", "test-clickhouse", "clippy", "windows"]
 
         async def in_turn() -> list:
             results = []

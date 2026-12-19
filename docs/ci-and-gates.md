@@ -26,7 +26,7 @@ A check that declares [`inputs`](cli.md#inputs-and-reuse) is not run again while
 - Reuse is recorded on the verdict. A limitation names each check that was not run, and each reused piece of evidence has `reused_from`, the id of the evidence of the run that ran the check. `verdict show --format json` prints the limitations.
 - A gate's run reuses only what the gate recorded: a pass in the gate's environment, for the same contract version, recorded with the gate's own credential. A pass that a pull request job, an agent or any other caller recorded is never reused, and neither is a fail.
 - Inputs are declared by the contract's author and not observed. A check that reads a file outside its inputs keeps its pass when that file changes. Review a contract's `inputs` when it is approved and frozen, as you review its checks.
-- For a verdict that weighs every check afresh, pass `--no-reuse` to the gate's `run`: every check then runs, whatever is recorded. A common split is to let pull request runs reuse, and pass `--no-reuse` where the verdict guards a release or the protected branch.
+- Use `--no-reuse` to run all selected checks. A first decision needs normal write permission. A new revision on identical files requires `verdict:redo`. Reserve that operation for a trusted reviewer or a job the reviewer starts.
 
 ### Name the environment for the image
 
@@ -42,7 +42,7 @@ When a gate's reject came from the machine (a flaky test, a tool the image lacke
 
 - Redoing needs the operation `verdict:redo`. It belongs to the people or the service operating the gate: a maintainer's credential, or a job only they can start. Bind it to the gate's environment like any writing credential.
 - Never give `verdict:redo` to the agents or jobs whose work is judged. A caller that can redo its own reject can run a flaky check until it passes, and the gate would read that accept.
-- The gate runner's everyday credential does not need it: that job never passes `--redo`. Keep the operation on a credential that only a person's decision uses.
+- Keep `verdict:redo` off the everyday runner. A repeated `--no-reuse` request can require the same permission as `--redo`.
 - A gate that passes `--issued-by ci-gate` reads only revisions `ci-gate` issued. A redo made with another caller's token is a verdict that caller issued, so the gate reports none (exit 2) until the redo is made as the trusted caller, for example by a manually started job that holds a `ci-gate` credential with `verdict:redo`.
 - Every revision stays on the record with who issued it and why it was redone, so a reject that was redone into an accept can be reviewed later.
 
@@ -82,7 +82,7 @@ verdict run --all --base origin/main --env ci-gate           # exit 0 only when 
 - A gate runs `verdict run --all --base <the target branch>`. `--all` judges the standing contract and every change contract, each with its own verdict, and exits 0 only when every one accepts ([the lines and the exit codes](cli.md#change-contracts)).
 - `--base` makes the target branch's contracts count. Every contract file that revision holds must be in the checkout byte for byte, or with a higher `version`, and a higher version must be frozen like any contract. Work that deletes a contract, or edits one without a higher version, is refused with exit 3 before any check runs. Contracts the work adds are judged as usual.
 - The clone must hold the base revision: fetch the target branch first (with `actions/checkout`, `fetch-depth: 0` or a fetch of that branch). A revision git cannot resolve is exit 3.
-- **Freezing is the approval.** `run` never freezes on a store that keeps records, so a new contract, or a new version of one, is refused with exit 3 until someone freezes it. Keep `contract:freeze` off the agent's token: the agent can then write a change contract for its task, or bump one, but only a person with a token that may freeze can make it count, having read it. With `files`, the scripts its checks call are frozen with it, so they cannot be edited afterwards either.
+- **Separate contract author and implementer.** The author supplies the checks. A trusted reviewer approves the version before implementation. Keep `contract:freeze` off the implementer’s credential. A version increase alone does not prove approval. On a persistent store, `run` requires a frozen version and checks the exact bytes of scripts listed in `files`.
 - **That guarantee needs the shared service.** On a local store (the default SQLite file, or any `--store`) there are no credentials: anyone who can run `verdict freeze` can freeze, the agent included. There, `--all` and `--base` still catch a deleted contract or an unfrozen edit, but freezing is not a person's approval. Only an [`verdict-server`](server.md) with credentials can withhold `contract:freeze`.
 - The job that names the base must be one the change cannot edit, like the rest of the gate ([above](#how-a-gates-verdicts-are-made)): work that could change `--base` could point it at its own commit.
 - Where a commit is promoted, `verdict show --all --commit "$COMMIT" --env ci-gate --issued-by ci-gate REPO` reads the verdicts of every contract in that commit and exits 0 only when the trusted caller accepted each one ([a merge gate on any git server](#a-merge-gate-on-any-git-server)).
@@ -209,14 +209,15 @@ dagger call test-postgres   # or one check on its own
 |---|---|
 | `fmt` | `cargo fmt --check` |
 | `clippy` | `cargo clippy --all-targets -- -D warnings` |
-| `test` | the workspace tests, with `cargo nextest run --workspace`, then the doc tests with `cargo test --doc` |
+| `test` | the contribution guide and PR template check, then the workspace tests, with `cargo nextest run --workspace`, then the doc tests with `cargo test --doc` |
 | `test-postgres` | the Postgres-backed tests (the ignored ones, with `cargo nextest run --run-ignored only`) against Postgres 17 |
 | `test-clickhouse` | the round trip through the OTel Collector into ClickHouse, with `REQUIRE_CLICKHOUSE=1`. A skipped or ignored test fails it, and so does a run with no tests |
 | `contract` | `scripts/verify-contract.sh` |
+| `contracts` | Freeze all repository contracts and their listed files in a temporary SQLite database. This does not run the commands or authorize the changes. |
 | `windows` | `cargo clippy` of every target for `x86_64-pc-windows-gnu`, with mingw-w64. It links nothing, so a link error shows up only in `dagger call build --platform windows/amd64`. The tests are not run: there is no Windows to run them on |
 
 - **From any CI:** give the job a container runtime, install the Dagger CLI and run `dagger call check`. Its exit code is the result.
-- The checks get only the files they read: the Cargo manifests, `rust-toolchain.toml`, `crates/`, `contract/`, `fixtures/`, `skills/`, the documents the tests check (`README.md`, `docs/coding-agents.md`, `docs/verdict-predicate-v1.md`), `scripts/verify-contract.sh` and the Collector's config. An edit to any other file, such as the rest of the docs, is answered from Dagger's cache. A test that reads a file outside that list fails until the list in `.dagger/` names it.
+- The checks get only the files they read: the Cargo manifests, `rust-toolchain.toml`, `crates/`, `contract/`, `.verdict/`, `CONTRIBUTING.md`, `.github/pull_request_template.md`, `fixtures/`, `skills/`, the documents the tests check (`README.md`, `docs/coding-agents.md`, `docs/verdict-predicate-v1.md`), `scripts/verify-contract.sh` and the Collector's config. An edit to any other file, such as the rest of the docs, is answered from Dagger's cache. A test that reads a file outside that list fails until the list in `.dagger/` names it.
 - The cargo checks run one after another in one cache volume, which holds cargo's home, its target directory and a copy of the checkout. They build without debug info or incremental data, and the Linux ones link with the `lld` that ships with the toolchain. A run after an edit rebuilds only what the edit changed.
 - A cold `dagger call check` leaves about 9.3 GB in Dagger's cache, images included. `scripts/engine-cache-budget.sh` checks it against a 15 GB budget.
 - To cap the cache, put `{"gc": {"maxUsedSpace": "15GB"}}` in `engine.json` in Dagger's config folder (`~/.config/dagger/` on Linux, `~/Library/Application Support/dagger/` on macOS) before the CLI creates its engine container.
