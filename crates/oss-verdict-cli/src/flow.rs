@@ -78,7 +78,10 @@ use crate::{
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use oss_verdict_schema::obligation::Obligation;
-use oss_verdict_schema::verdict::{Decision, ObligationState};
+use oss_verdict_schema::verdict::{
+    compose, obligation_state, Decision, EvidenceView, ObligationOutcome, ObligationState,
+    EVALUATOR_VERSION,
+};
 use oss_verdict_server::runs::{RecordRunRequest, RunAttempt, RunChange, RunEvidence};
 use oss_verdict_store::{
     AttemptWork, Redo, StoredContract, StoredEvidence, StoredRun, StoredVerdict,
@@ -1199,6 +1202,7 @@ impl Reused {
             && e.collection_status == "complete"
             && e.artifact_match
             && o["result"] == "pass"
+            && o["exit_code"].as_i64() == Some(0)
             && o[INPUTS_DIGEST] == digest;
         if !stands {
             return None;
@@ -1839,6 +1843,9 @@ async fn report(
     let verdict: StoredVerdict = parse(&record, what)?;
     let decision: Decision = parse(&Value::from(verdict.verdict.decision.as_str()), what)?;
     if verdict.verdict.contract_id != contract.id
+        || verdict.verdict.tenant_id != contract.contract.key.tenant
+        || u32::try_from(verdict.verdict.contract_version).ok()
+            != Some(contract.contract.key.version)
         || verdict.verdict.artifact_digest != artifact.digest()
         || verdict.verdict.environment_id != env
     {
@@ -1865,41 +1872,130 @@ async fn report(
         });
     };
 
-    let mut judged = Vec::with_capacity(verdict.verdict.obligations.len());
+    // Start from the frozen set. Equal counts alone miss a duplicated row
+    // that replaces another requirement. Preserve the server's display order.
+    if !obligations.iter().any(|o| o.mandatory) {
+        return Err(bad("the contract has no mandatory obligation".into()));
+    }
+    let mut pending = BTreeMap::new();
+    for o in obligations {
+        if pending.insert(o.id.clone(), o).is_some() {
+            return Err(bad("the contract repeats an obligation ID".into()));
+        }
+    }
+    let mut judged = Vec::with_capacity(pending.len());
     let mut cited = BTreeSet::new();
     for row in &verdict.verdict.obligations {
-        let obligation = obligations
-            .iter()
-            .find(|o| o.id == row.obligation_id)
-            .cloned()
-            .ok_or_else(|| {
+        let obligation = pending.remove(&row.obligation_id).ok_or_else(|| {
+            if judged
+                .iter()
+                .any(|r: &Judged| r.obligation.id == row.obligation_id)
+            {
+                bad(format!(
+                    "duplicate result for obligation `{}`",
+                    row.obligation_id
+                ))
+            } else {
                 bad(format!(
                     "obligation `{}` is not in the frozen contract",
                     row.obligation_id
                 ))
-            })?;
-        cited.extend(row.evidence_ids.iter().copied());
+            }
+        })?;
+        for &id in &row.evidence_ids {
+            if !cited.insert(id) {
+                return Err(bad(format!("evidence #{id} is cited more than once")));
+            }
+        }
         judged.push(Judged {
             obligation,
             state: parse(&Value::from(row.state.as_str()), what)?,
             evidence_ids: row.evidence_ids.clone(),
         });
     }
-    let mut weighed: Vec<(StoredEvidence, Value)> = Vec::new();
+    if let Some(id) = pending.keys().next() {
+        return Err(bad(format!("the result for obligation `{id}` is missing")));
+    }
+    // Other attempts can have the same artifact. Check only the observations
+    // cited by this decision. A later attempt must not change its meaning.
+    let mut weighed = BTreeMap::new();
     for raw in listed {
         let e: StoredEvidence = parse(&raw, "listing evidence")?;
-        if cited.contains(&e.id) {
-            weighed.push((e, raw));
+        let id = e.id;
+        if cited.contains(&id) && weighed.insert(id, (e, raw)).is_some() {
+            return Err(bad(format!("evidence #{id} occurs more than once")));
         }
     }
-    if let Some(missing) = cited
-        .iter()
-        .find(|id| !weighed.iter().any(|(e, _)| e.id == **id))
-    {
-        return Err(bad(format!("evidence #{missing} it cites cannot be found")));
+    // An API judgment may weigh several attempts. CLI runs identify their
+    // own attempt and create fresh evidence rows even when reusing a pass.
+    let attempt = verdict
+        .verdict
+        .runner_id
+        .split_once(' ')
+        .and_then(|(runner, id)| (runner == RUNNER && id.starts_with("att-")).then_some(id));
+    let mut outcomes = Vec::with_capacity(judged.len());
+    for row in &judged {
+        let want = &row.obligation.evidence_requirement.producer;
+        let mut views = Vec::with_capacity(row.evidence_ids.len());
+        for id in &row.evidence_ids {
+            let (stored, _) = weighed
+                .get(id)
+                .ok_or_else(|| bad(format!("evidence #{id} it cites cannot be found")))?;
+            let e = &stored.evidence;
+            if e.contract_id != contract.id
+                || attempt.is_some_and(|id| id != e.attempt_id)
+                || e.tenant_id != contract.contract.key.tenant
+                || e.obligation_id != row.obligation.id
+                || e.artifact_digest != artifact.digest()
+                || e.environment_id.as_deref() != Some(env)
+                || !e.artifact_match
+                || (e.procedure_id.as_ref() != Some(want)
+                    && e.producer_identity.as_ref() != Some(want))
+            {
+                return Err(bad(format!(
+                    "evidence #{id} does not match obligation `{}` for these files",
+                    row.obligation.id
+                )));
+            }
+            let obs = &e.observation;
+            // CLI passes always record zero. Other collectors need not
+            // represent their result as a process exit.
+            if attempt.is_some() && obs["result"] == "pass" && obs["exit_code"].as_i64() != Some(0)
+            {
+                return Err(bad(format!(
+                    "evidence #{id} records a pass for obligation '{}' without a zero exit code",
+                    row.obligation.id
+                )));
+            }
+            views.push(EvidenceView {
+                fresh: true,
+                result: parse(&obs["result"], what)?,
+                complete: e.collection_status == "complete",
+                confidence: obs.get("confidence").and_then(Value::as_f64),
+            });
+        }
+        if obligation_state(&row.obligation, &views) != row.state {
+            return Err(bad(format!(
+                "the result for obligation `{}` disagrees with its evidence",
+                row.obligation.id
+            )));
+        }
+        outcomes.push(ObligationOutcome {
+            mandatory: row.obligation.mandatory,
+            state: row.state,
+        });
     }
-    weighed.sort_by_key(|(e, _)| e.id);
-    let (evidence, evidence_records) = weighed.into_iter().unzip();
+    if verdict.verdict.evaluator_version != EVALUATOR_VERSION {
+        return Err(bad("the evaluator version is not supported".into()));
+    }
+    if !matches!(decision, Decision::Blocked | Decision::NeedsClarification)
+        && compose(&outcomes) != decision
+    {
+        return Err(bad(
+            "the decision disagrees with the obligation results".into()
+        ));
+    }
+    let (evidence, evidence_records) = weighed.into_values().unzip();
     Ok(Report {
         record,
         contract_record,

@@ -100,6 +100,10 @@ struct Row {
     result: Option<Decision>,
     value: Option<String>,
     claim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    falsifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limitations: Option<String>,
     source: Option<Origin>,
     evidence_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +188,84 @@ struct FollowUp {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Behavior {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proposals: Vec<Proposal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit_reached: Option<bool>,
+    subjects: [String; 2],
+    compared: u64,
+    changed: u64,
+    unchanged: u64,
+    differences: Vec<BehaviorChange>,
+    unresolved: Vec<Unresolved>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Proposal {
+    example_index: usize,
+    question: String,
+}
+#[derive(Serialize, Deserialize)]
+struct BehaviorChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variation: Option<String>,
+    input: Value,
+    before: serde_json::Map<String, Value>,
+    after: serde_json::Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Unresolved {
+    input: Value,
+    reason: String,
+}
+
+impl Behavior {
+    fn valid(&self, change: &Value, run: Option<&Run>) -> bool {
+        let [base, head] = &self.subjects;
+        let revision =
+            |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut inputs = std::collections::BTreeSet::new();
+        base != head
+            && revision(base)
+            && revision(head)
+            && run.is_some_and(|r| {
+                !r.out_of_date
+                    && r.commit.as_ref() == Some(head)
+                    && r.current_commit.as_ref() == Some(head)
+            })
+            && change
+                .get("headSha")
+                .is_some_and(|v| v.as_str() == Some(head.as_str()))
+            && change
+                .get("baseSha")
+                .is_some_and(|v| v.as_str() == Some(base.as_str()))
+            && self.changed.checked_add(self.unchanged) == Some(self.compared)
+            && self.changed == self.differences.len() as u64
+            && (self.compared > 0 || !self.unresolved.is_empty())
+            && self
+                .differences
+                .iter()
+                .all(|d| d.before != d.after && inputs.insert(d.input.to_string()))
+            && self
+                .unresolved
+                .iter()
+                .all(|u| inputs.insert(u.input.to_string()))
+            && self
+                .proposals
+                .iter()
+                .all(|p| p.example_index < self.differences.len())
+            && self.unresolved.iter().all(|u| {
+                matches!(
+                    u.reason.as_str(),
+                    "only_before" | "only_after" | "missing_or_inconsistent_output"
+                )
+            })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Status {
     scope: String,
     verdict: Verdict,
@@ -195,6 +277,8 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_result: Option<String>,
     obligations: Vec<Row>,
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    behavior: Vec<Behavior>,
     screenshots: Vec<Screenshot>,
     run: Option<Run>,
     mode: Option<Mode>,
@@ -276,6 +360,31 @@ impl Status {
                 }
             }
         }
+        // A comparison is informational. Do not carry it to a different pair
+        // or let an old report set the decision on the current files.
+        if !matches!(
+            s.verdict,
+            Verdict::OutOfDate
+                | Verdict::NoContract
+                | Verdict::Error
+                | Verdict::Unavailable
+                | Verdict::NotRun
+                | Verdict::Running
+        ) && s
+            .contract
+            .as_ref()
+            .is_none_or(|c| c.historical != Some(true))
+        {
+            // A damaged optional comparison cannot invalidate the decision
+            // or hide another comparison for which we have both revisions.
+            s.behavior = status["behavior"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| serde_json::from_value::<Behavior>(value.clone()).ok())
+                .filter(|b| b.valid(change, s.run.as_ref()))
+                .collect();
+        }
         s.title = change["title"]
             .as_str()
             .or(content["title"].as_str())
@@ -297,9 +406,17 @@ impl Status {
         let Some(run) = &self.run else { return false };
         let head_changed = matches!((&run.commit, &run.current_commit),
             (Some(checked), Some(head)) if checked != head);
+        // Older senders omit the mandatory flag. Keep treating those rows
+        // as mandatory. An explicitly optional-only list cannot pass.
+        let mut ids = std::collections::BTreeSet::new();
         self.contract
             .as_ref()
             .is_none_or(|c| c.historical != Some(true))
+            && self.obligations.iter().any(|r| r.mandatory != Some(false))
+            && self
+                .obligations
+                .iter()
+                .all(|r| !r.id.trim().is_empty() && ids.insert(&r.id))
             && !run.out_of_date
             && !head_changed
             && self.next.is_none()
@@ -321,6 +438,7 @@ impl Status {
             contract: None,
             previous_result: None,
             obligations: vec![],
+            behavior: vec![],
             screenshots: vec![],
             run: None,
             mode: None,
@@ -525,6 +643,8 @@ impl Row {
             result: status.result(),
             value,
             claim: Some(o.claim.clone()),
+            falsifier: (!o.falsifier.is_empty()).then(|| o.falsifier.clone()),
+            limitations: (!o.limitations.is_empty()).then(|| o.limitations.clone()),
             source: Some(source),
             evidence_url: None,
             mandatory: Some(o.mandatory),

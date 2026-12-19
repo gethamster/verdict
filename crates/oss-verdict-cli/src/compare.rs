@@ -1,4 +1,6 @@
 //! Compare observed behavior. No verdict or authorization is implied.
+pub(crate) mod discovery;
+
 use crate::{check, Error, Result};
 use oss_verdict_schema::jcs::{canonicalize, parse_strict};
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,7 @@ struct Capture {
     cases: Vec<Case>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
     input: Value,
@@ -199,6 +201,8 @@ struct Unresolved {
 }
 #[derive(Serialize)]
 struct Difference {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variation: Option<String>,
     input: Value,
     before: Fields,
     after: Fields,
@@ -274,6 +278,7 @@ fn diff(a: &Cases, b: &Cases, subjects: [String; 2]) -> Result<Comparison> {
             .or_default()
             .push(differences.len());
         differences.push(Difference {
+            variation: None,
             input: input.clone(),
             before: subset(before),
             after: subset(after),

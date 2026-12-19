@@ -278,3 +278,68 @@ async fn ambiguous_inconsistent_and_stale_input_cannot_pass() {
     v["counts"]["passed"] = json!(99);
     read(v, 3).await;
 }
+
+#[tokio::test]
+async fn comparison_is_information_for_an_exact_revision_pair() {
+    let dir = temp("behavior-pair");
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let mut saved = exported();
+    saved["run"]["commit"] = json!(head);
+    saved["run"]["current_commit"] = json!(head);
+    let report = json!({"subjects":[base,head],"compared":3,"changed":1,"unchanged":2,
+      "limit_reached":true, "proposals":[{"example_index":0,"question":"Which result should this input produce?"}],
+      "differences":[{"variation":"Remove the revision","input":{"image":"unbound"},"before":{"label":"Passed"},"after":{"label":"Unbound"}}],
+      "unresolved":[{"input": "older image", "reason":"only_before"}]});
+    saved["behavior"] = json!([report]);
+    let mut change = json!({"headSha":head,"baseSha":base,"verdict":saved});
+    let write = |change: &Value| {
+        std::fs::write(
+            dir.join("review.json"),
+            json!({"structuredContent":change}).to_string(),
+        )
+        .unwrap()
+    };
+    write(&change);
+    let args = ["status", "--input", "review.json", "--json"];
+    let original = cli(&dir, &args, 1).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&original).unwrap()["behavior"],
+        json!([report])
+    );
+    let full = cli(
+        &dir,
+        &["status", "--input", "review.json", "--format", "full"],
+        1,
+    )
+    .await;
+    assert!(
+        full.contains("1 changed") && full.contains("Unbound") && full.contains("No new result"),
+        "{full}"
+    );
+    assert!(
+        full.contains("Review the expected result for 1 input.")
+            && full.contains("Input limit reached.")
+    );
+    for field in ["baseSha", "headSha"] {
+        let mut missing = change.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        write(&missing);
+        assert!(parsed(&cli(&dir, &args, 1).await).get("behavior").is_none());
+    }
+    let mut duplicate = report.clone();
+    duplicate["unresolved"][0]["input"] = duplicate["differences"][0]["input"].clone();
+    change["verdict"]["behavior"] = json!([{"subjects":[]},duplicate,report]);
+    write(&change);
+    assert_eq!(
+        parsed(&cli(&dir, &args, 1).await)["behavior"],
+        json!([report])
+    );
+    change["baseSha"] = json!("d".repeat(40));
+    write(&change);
+    let stale = cli(&dir, &args, 1).await;
+    assert!(serde_json::from_str::<Value>(&stale)
+        .unwrap()
+        .get("behavior")
+        .is_none());
+}

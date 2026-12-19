@@ -322,8 +322,9 @@ enum Command {
     ///
     /// Use TOML files or Markdown documents for OLD and NEW. NEW must have a higher
     /// version number. It must keep or increase each requirement. The report
-    /// identifies additions and any decrease in protection. This command reads only
-    /// the two files.
+    /// identifies additions and any decrease in protection. By default it reads
+    /// only the two contracts. With --roots it also checks listed files and
+    /// flags changes to the stated limits. It never runs a check.
     #[command(after_help = EXTENDS_EXIT_CODES)]
     Extends {
         /// The contract as it was
@@ -332,6 +333,9 @@ enum Command {
         /// The contract as it is now
         #[arg(value_name = "NEW")]
         new: PathBuf,
+        /// Compare the listed files in both project directories
+        #[arg(long, num_args=2, value_names=["OLD_PROJECT", "NEW_PROJECT"])]
+        roots: Vec<PathBuf>,
         /// How to print the result
         #[arg(long, value_enum, default_value_t = ExtendsFormat::Text)]
         format: ExtendsFormat,
@@ -423,6 +427,34 @@ enum Command {
         json: bool,
         #[command(flatten)]
         records: Records,
+    },
+    /// Find behavior changes by trying generated JSON inputs
+    ///
+    /// Only use trusted local programs with safe test data. Each program reads one
+    /// JSON value from standard input and prints a JSON object. Verdict repeats
+    /// each case twice per version. Programs run with your permissions.
+    #[command(after_help = "Exit codes: 0 complete, 2 unstable or missing results, 3 error.")]
+    Discover {
+        before: PathBuf,
+        after: PathBuf,
+        /// Use one ordinary JSON input as the starting point
+        #[arg(long, value_name = "FILE")]
+        seed: Option<PathBuf>,
+        /// Compare exit codes and UTF-8 output, including expected program errors
+        #[arg(long)]
+        capture_exit: bool,
+        /// Label the two builds with their full commit IDs for review
+        #[arg(long, num_args=2, value_names=["BASE", "HEAD"])]
+        revisions: Vec<String>,
+        /// Share inputs and results with the local review runner
+        #[arg(long, requires = "revisions")]
+        attach: bool,
+        /// Print changed results, unresolved inputs and questions for review as JSON
+        #[arg(long)]
+        json: bool,
+        /// Forward the same arguments to both programs
+        #[arg(last = true, value_name = "ARG")]
+        args: Vec<std::ffi::OsString>,
     },
     /// Compare results for the same inputs
     ///
@@ -1182,14 +1214,19 @@ async fn run(mut command: Command) -> Result<i32> {
         Command::Extends {
             old,
             new,
+            roots,
             format,
             json,
         } => {
             let format = if json { ExtendsFormat::Json } else { format };
-            let found = extends::compare(&ContractFile::read(&old)?, &ContractFile::read(&new)?)
-                .map_err(|e| {
-                    Error::Usage(format!("{} and {}: {e}", old.display(), new.display()))
-                })?;
+            let was = ContractFile::read(&old)?;
+            let is = ContractFile::read(&new)?;
+            let found = match roots.as_slice() {
+                [] => extends::compare(&was, &is),
+                [a, b] => extends::compare_roots(&was, &is, a, b),
+                _ => return Err(Error::Usage("Supply both project directories.".into())),
+            }
+            .map_err(|e| Error::Usage(format!("{} and {}: {e}", old.display(), new.display())))?;
             let text = match format {
                 ExtendsFormat::Text => found.text(),
                 ExtendsFormat::Json => {
@@ -1362,6 +1399,41 @@ async fn run(mut command: Command) -> Result<i32> {
             };
             emit(text.as_bytes(), "the Boomerang Rate")?;
             Ok(0)
+        }
+        Command::Discover {
+            before,
+            after,
+            seed,
+            capture_exit,
+            revisions,
+            attach,
+            json,
+            args,
+        } => {
+            let destination = attach
+                .then(crate::compare::discovery::destination)
+                .transpose()?;
+            let report = crate::compare::discovery::run(
+                [&before, &after],
+                seed.as_deref(),
+                &args,
+                capture_exit,
+                revisions,
+            )
+            .await?;
+            if let Some(file) = destination {
+                report.attach(file)?;
+            }
+            let text = if json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&report).expect("a discovery report serializes")
+                )
+            } else {
+                report.text()
+            };
+            emit(text.as_bytes(), "the discovery report")?;
+            Ok(if report.complete() { 0 } else { EXIT_UNDECIDED })
         }
         Command::Compare {
             before,
