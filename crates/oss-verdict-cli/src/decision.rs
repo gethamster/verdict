@@ -486,6 +486,7 @@ pub(crate) fn prepare(
     dir: &Path,
     artifact: &crate::artifact::Artifact,
     checks: &[&Check],
+    pins: &[(String, crate::contract::FrozenFile)],
     obligations: &[oss_verdict_schema::obligation::Obligation],
 ) -> Result<BTreeMap<String, Checked>> {
     let mut verified = BTreeMap::new();
@@ -516,6 +517,10 @@ pub(crate) fn prepare(
         {
             return Err(bad());
         }
+        let pin = pins
+            .iter()
+            .find(|(check, file)| check == &c.id && file.path == source)
+            .ok_or_else(bad)?;
         let started = std::time::Instant::now();
         if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry((source, model)) {
             let hash = |name: &str| -> Result<String> {
@@ -531,30 +536,8 @@ pub(crate) fn prepare(
             };
             let decision_hash = hash(source)?;
             let model_hash = hash(model)?;
-            // A historical report can refer to a different work tree. Use
-            // committed bytes only when they match the judged manifest.
-            let live = Proof::load(&dir.join(source), &dir.join(model));
-            let proof = match live {
-                Ok(p) if p.decision_digest == decision_hash && p.model_digest == model_hash => p,
-                other => {
-                    let Some(commit) = artifact.commit() else {
-                        return Err(other.err().unwrap_or_else(bad));
-                    };
-                    let blob = |path: &str| {
-                        crate::artifact::file_in_tree(dir, commit, commit, Path::new(path))
-                    };
-                    let (decision, decision_digest) =
-                        Decision::checked(decode(Path::new(source), blob(source)?.as_bytes())?)?;
-                    let (model, model_digest) =
-                        Model::checked(decode(Path::new(model), blob(model)?.as_bytes())?)?;
-                    Proof {
-                        decision,
-                        decision_digest,
-                        model,
-                        model_digest,
-                    }
-                }
-            };
+            let root = artifact.judged_dir(dir);
+            let proof = Proof::load(&root.join(source), &root.join(model))?;
             if proof.decision_digest != decision_hash || proof.model_digest != model_hash {
                 return Err(invalid(
                     "The decision or model changed during verification.",
@@ -563,6 +546,9 @@ pub(crate) fn prepare(
             slot.insert(proof);
         }
         let proof = &tables[&(source, model)];
+        if proof.decision_digest.strip_prefix("sha256:") != Some(pin.1.sha256.as_str()) {
+            return Err(invalid("The decision differs from the frozen check."));
+        }
         let r = proof
             .decision
             .rules

@@ -122,7 +122,7 @@ pub enum Source {
 
 /// The files under evaluation. Built only in this module, so the digest and
 /// what it was computed from always agree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Artifact {
     digest: String,
     entries: Vec<Entry>,
@@ -131,6 +131,28 @@ pub struct Artifact {
     binding: Binding,
     /// The commit checked out (or exported), if any: informational.
     commit: Option<String>,
+    // Historical checks read the same checkout as the manifest. Raw Git
+    // blobs can differ after line-ending conversion or an LFS checkout.
+    export: Option<std::sync::Arc<Export>>,
+}
+
+#[derive(Debug)]
+struct Export {
+    _kept: Kept,
+    _directory: tempfile::TempDir,
+    files: PathBuf,
+}
+
+impl Eq for Artifact {}
+
+impl PartialEq for Artifact {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+            && self.entries == other.entries
+            && self.seen == other.seen
+            && self.binding == other.binding
+            && self.commit == other.commit
+    }
 }
 
 /// One file, symlink or empty folder.
@@ -272,6 +294,10 @@ impl Artifact {
     /// them; not part of the identity.
     pub fn commit(&self) -> Option<&str> {
         self.commit.as_deref()
+    }
+
+    pub(crate) fn judged_dir<'a>(&'a self, worktree: &'a Path) -> &'a Path {
+        self.export.as_ref().map_or(worktree, |x| x.files.as_path())
     }
 
     /// Ignored paths (folders collapsed), which the checks can see but the
@@ -606,7 +632,7 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
     }
     // The walk comes first: it names a path that is not UTF-8, which the
     // listing below can't print.
-    let artifact = Walk::new(&files, None, None, None)?
+    let mut artifact = Walk::new(&files, None, None, None)?
         .artifact(commit)
         .map_err(|e| match e {
             Error::Usage(m) => Error::Usage(format!("in commit {rev}, {m}")),
@@ -625,6 +651,11 @@ pub fn at_commit(dir: &Path, tree: &str, rev: &str) -> Result<Artifact> {
              files. Find its verdict on a file system that keeps them apart."
         )));
     }
+    artifact.export = Some(std::sync::Arc::new(Export {
+        _kept,
+        _directory: tmp,
+        files,
+    }));
     Ok(artifact)
 }
 
@@ -1521,6 +1552,7 @@ impl<'t> Walk<'t> {
             seen: self.seen,
             binding,
             commit,
+            export: None,
         })
     }
 }
@@ -1980,6 +2012,7 @@ impl Rewalk<'_> {
 }
 
 /// A private folder in use, removed by [`stop_all`] until dropped.
+#[derive(Debug)]
 struct Kept(PathBuf);
 
 impl Kept {

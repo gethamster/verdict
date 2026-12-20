@@ -815,7 +815,13 @@ async fn judge(
     let (checks, parallel) = frozen_checks(&contract)?;
     let obligations: Vec<Obligation> = parse(&contract.obligations, "reading the contract")?;
     let named = named_checks(&checks, &obligations)?;
-    let proofs = crate::decision::prepare(&p.dir, &artifact, &named, &obligations)?;
+    let proofs = crate::decision::prepare(
+        &p.dir,
+        &artifact,
+        &named,
+        &crate::contract::frozen_files(&contract)?,
+        &obligations,
+    )?;
     // What each check with inputs depends on in these files, and the checks
     // whose recorded pass for the same stands in for running them.
     let inputs = inputs_of(p, &artifact, &named)?;
@@ -1924,8 +1930,14 @@ async fn report(
     let proofs = if obligations.iter().any(|o| o.kind.as_str() == "model") {
         let (checks, _) = frozen_checks(&contract)?;
         let named = named_checks(&checks, &obligations)?;
-        crate::decision::prepare(dir, &artifact, &named, &obligations)
-            .map_err(|_| bad("the model or decision does not match the judged files".into()))?
+        crate::decision::prepare(
+            dir,
+            &artifact,
+            &named,
+            &crate::contract::frozen_files(&contract)?,
+            &obligations,
+        )
+        .map_err(|_| bad("the model or decision does not match the judged files".into()))?
     } else {
         BTreeMap::new()
     };

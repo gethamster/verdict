@@ -71,6 +71,8 @@ check="smoke"
         .unwrap()
         .contains("First reviewer"));
     fs::write(&file, proposal).unwrap();
+    fs::write(d.join(".gitattributes"), "model.json text eol=crlf\n").unwrap();
+    fs::write(d.join("model.json"), format!("{table}\r\n")).unwrap();
     git_repo(d);
     let opt = ["--contract", ".verdict/contract.toml"];
     invoke(d, &["freeze", opt[0], opt[1]], 0).await;
