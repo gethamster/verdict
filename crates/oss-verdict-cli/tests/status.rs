@@ -371,6 +371,10 @@ async fn a_model_badge_needs_current_cited_evidence() {
     for (key, value) in [
         ("/headSha", json!("different")),
         ("/checks/0/modelProofEvidenceId", json!(1)),
+        (
+            "/checks/0/evidence/0/observation/model_proof/decision/revision",
+            json!("stale"),
+        ),
         ("/checks/0/obligationState", json!("supported")),
         (
             "/checks/0/evidence/0/observation/model_proof/rule",

@@ -158,6 +158,16 @@ impl Rule {
     // The least input satisfying the forward guard supplies a witness for
     // violations of an output prerequisite, including a missing field.
     fn conflicts(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b), Some(x), Some(y)) = (
+            &self.if_output,
+            &other.if_output,
+            &self.requires,
+            &other.requires,
+        ) {
+            // The narrower output must be reachable. Every input producing
+            // it has to satisfy both prerequisites.
+            return (a.matches(b) || b.matches(a)) && x.union(y).is_none();
+        }
         match (
             &self.when,
             &self.expect,
@@ -218,17 +228,35 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<(T, String)> {
     {
         return Err(invalid("Use a regular JSON file no larger than 1 MiB."));
     }
-    let data = serde_json::from_slice(&bytes)
+    decode(path, &bytes)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<(T, String)> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("Use a JSON file no larger than 1 MiB."));
+    }
+    // serde also accepts positional arrays for structs. Check the wire
+    // shape, then decode the original bytes so duplicate keys still fail.
+    let shape: Value = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
+    if !shape["rules"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(Value::is_object))
+    {
+        return Err(invalid("Supply an object with an array of named rules."));
+    }
+    let data = serde_json::from_slice(bytes)
         .map_err(|e| invalid(format!("Cannot read {}. {e}", path.display())))?;
     Ok((
         data,
-        format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
     ))
 }
 
 impl Decision {
     fn load(path: &Path) -> Result<(Self, String)> {
-        let (decision, hash) = read::<Self>(path)?;
+        Self::checked(read::<Self>(path)?)
+    }
+    fn checked((decision, hash): (Self, String)) -> Result<(Self, String)> {
         if decision.standing != "accepted"
             || !identifier(&decision.id)
             || !identifier(&decision.revision)
@@ -267,7 +295,9 @@ impl Decision {
 
 impl Model {
     fn load(path: &Path) -> Result<(Self, String)> {
-        let (m, hash) = read::<Self>(path)?;
+        Self::checked(read::<Self>(path)?)
+    }
+    fn checked((m, hash): (Self, String)) -> Result<(Self, String)> {
         if m.rules.len() > MAX_RULES {
             return Err(invalid("Use at most 128 model rows."));
         }
@@ -437,7 +467,10 @@ impl Checked {
                 duration_ms,
                 exit_code: Some(1),
                 note: Some("The model violates the requirement.".into()),
-                output_tail: Some(self.evidence["counterexample"].to_string()),
+                // Keep the complete witness once. Small witnesses also fit
+                // in older clients' bounded failure output.
+                output_tail: Some(self.evidence["counterexample"].to_string())
+                    .filter(|s| s.len() <= 1024),
                 measurement: None,
             },
             _ => Outcome::Unavailable {
@@ -498,7 +531,30 @@ pub(crate) fn prepare(
             };
             let decision_hash = hash(source)?;
             let model_hash = hash(model)?;
-            let proof = Proof::load(&dir.join(source), &dir.join(model))?;
+            // A historical report can refer to a different work tree. Use
+            // committed bytes only when they match the judged manifest.
+            let live = Proof::load(&dir.join(source), &dir.join(model));
+            let proof = match live {
+                Ok(p) if p.decision_digest == decision_hash && p.model_digest == model_hash => p,
+                other => {
+                    let Some(commit) = artifact.commit() else {
+                        return Err(other.err().unwrap_or_else(bad));
+                    };
+                    let blob = |path: &str| {
+                        crate::artifact::file_in_tree(dir, commit, commit, Path::new(path))
+                    };
+                    let (decision, decision_digest) =
+                        Decision::checked(decode(Path::new(source), blob(source)?.as_bytes())?)?;
+                    let (model, model_digest) =
+                        Model::checked(decode(Path::new(model), blob(model)?.as_bytes())?)?;
+                    Proof {
+                        decision,
+                        decision_digest,
+                        model,
+                        model_digest,
+                    }
+                }
+            };
             if proof.decision_digest != decision_hash || proof.model_digest != model_hash {
                 return Err(invalid(
                     "The decision or model changed during verification.",

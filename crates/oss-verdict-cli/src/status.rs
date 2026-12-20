@@ -737,6 +737,14 @@ impl Row {
         {
             return;
         }
+        let pin = &e["observation"]["model_proof"]["decision"];
+        if self.source.as_ref().is_some_and(|s| {
+            s.kind != "decision"
+                || s.id.as_deref() != pin["id"].as_str()
+                || s.revision.as_deref() != pin["revision"].as_str()
+        }) {
+            return;
+        }
         if let Some(rule) = check["name"].as_str() {
             self.attach_model(rule, id, &e["observation"]);
         }

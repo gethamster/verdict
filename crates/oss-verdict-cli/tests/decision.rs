@@ -89,6 +89,10 @@ check="smoke"
     assert_eq!(proof["counterexample"]["actual"], json!({"account":"team"}));
     table["rules"][0]["when"]["allow"] = json!(true);
     save(&table);
+    // The checkout can change after a rejection. Rebuild the historical
+    // proof from the commit, never from the current decision table.
+    invoke(d, &["show", opt[0], opt[1], "--commit", "HEAD"], 1).await;
+    save(&table);
     invoke(d, &run, 0).await;
     let result: Value = serde_json::from_str(&invoke(d, &status, 0).await).unwrap();
     let row = result["obligations"]
@@ -111,4 +115,74 @@ check="smoke"
     fs::write(d.join("decision.json"), decision.to_string() + "\n").unwrap();
     save(&table);
     invoke(d, &run, 3).await;
+}
+
+#[tokio::test]
+async fn conditions_and_rows_must_be_named_and_jointly_satisfiable() {
+    let root = temp("decision-schema");
+    let dir = root.join("checkout");
+    fs::create_dir(&dir).unwrap();
+    let rule = json!({"id":"a","claim":"Choose only when allowed.","if_output":{"choice":"a"},"requires":{"allowed":true}});
+    let mut decision = json!({"id":"select","revision":"v1","standing":"accepted","rules":[rule]});
+    let write = |value: &Value| fs::write(dir.join("decision.json"), value.to_string()).unwrap();
+    write(&decision);
+    for model in [
+        json!([[],{"choice":"a"}]),
+        json!({"rules":[[{"allowed":true},{"choice":"a"}]],"otherwise":{}}),
+    ] {
+        fs::write(dir.join("table.json"), model.to_string()).unwrap();
+        invoke(&dir, &["prove", "decision.json", "table.json"], 3).await;
+    }
+    decision["rules"].as_array_mut().unwrap().push(Value::Null);
+    for output in [json!({"choice":"a"}), json!({"choice":"a","extra":true})] {
+        decision["rules"][1] = json!({"id":"b","claim":"Select a when denied.","if_output":output, "requires":{"allowed":false}});
+        write(&decision);
+        invoke(&dir, &["derive", "decision.json"], 3).await;
+    }
+}
+
+#[tokio::test]
+async fn a_large_counterexample_is_not_duplicated_in_the_output_tail() {
+    let root = temp("large-proof");
+    let dir = root.join("app");
+    fs::create_dir(&dir).unwrap();
+    let rules:Vec<_>=(0..18).map(|i|json!({"id":format!("case-{i}"),"claim":"Allow the request.","when":{"case":i},"expect":{"ok":true}})).collect();
+    let out: serde_json::Map<String, Value> = (0..32)
+        .map(|i| (format!("key{i}"), json!("x".repeat(1024))))
+        .collect();
+    fs::write(
+        dir.join("decision.json"),
+        json!({"id":"requests","revision":"v1","standing":"accepted","rules":rules}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("table.json"),
+        json!({"rules":[],"otherwise":out}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("base.toml"), checks_text(&[("smoke", "true")])).unwrap();
+    let proposal = invoke(
+        &dir,
+        &[
+            "derive",
+            "decision.json",
+            "--model",
+            "table.json",
+            "--contract",
+            "base.toml",
+            "--format",
+            "toml",
+        ],
+        0,
+    )
+    .await;
+    fs::write(dir.join("next.toml"), proposal).unwrap();
+    git_repo(&dir);
+    invoke(&dir, &["freeze", "--contract", "next.toml"], 0).await;
+    invoke(&dir, &["run", "--contract", "next.toml", "--json"], 1).await;
+    let results: Value = serde_json::from_str(
+        &invoke(&dir, &["status", "--contract", "next.toml", "--json"], 1).await,
+    )
+    .unwrap();
+    assert_eq!(results["counts"]["failed"], 18);
 }

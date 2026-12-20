@@ -761,7 +761,16 @@ async fn judge(
         }
     };
     if let (Some(record), None) = (judged, &redo) {
-        let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
+        let mut r = report(
+            api,
+            &p.dir,
+            record,
+            contract,
+            contract_raw,
+            artifact,
+            &opts.env,
+        )
+        .await?;
         r.notes.push(format!(
             "these files were already judged in {}; nothing was rerun",
             opts.env
@@ -1020,6 +1029,14 @@ async fn judge(
             .collect(),
         redo: redo.clone(),
     };
+    if !proofs.is_empty()
+        && serde_json::to_vec(&request)
+            .map_err(|e| Error::Local(e.to_string()))?
+            .len()
+            > (1 << 20)
+    {
+        return Err(Error::Usage("The evidence exceeds 1 MiB. Split the model checks into smaller contracts before retrying.".into()));
+    }
     let what = "recording the run";
     let recorded = match api.post("/v1/runs", &request, what).await? {
         crate::api::Written::Done(reply) if reply["replayed"] != true => {
@@ -1049,7 +1066,16 @@ async fn judge(
             },
         });
     };
-    let mut r = report(api, record, contract, contract_raw, artifact, &opts.env).await?;
+    let mut r = report(
+        api,
+        &p.dir,
+        record,
+        contract,
+        contract_raw,
+        artifact,
+        &opts.env,
+    )
+    .await?;
     // Without the reply that lists what was stored, the verdict itself says
     // whose it is: this run's names this run's attempt.
     let recorded_earlier = matches!(recorded, Recorded::Earlier);
@@ -1770,7 +1796,7 @@ pub(crate) async fn show_frozen(
     let Some(record) = get_verdict(api, p, artifact.digest(), env).await? else {
         return Ok(None);
     };
-    let mut r = report(api, record, contract, contract_raw, artifact, env).await?;
+    let mut r = report(api, &p.dir, record, contract, contract_raw, artifact, env).await?;
     r.settled = true;
     r.labels = labels(api, p, &r).await?;
     if !p.matches(&r.contract)? {
@@ -1852,6 +1878,7 @@ async fn get_verdict(api: &Api, p: &Project, digest: &str, env: &str) -> Result<
 /// Check the records against each other and build the report.
 async fn report(
     api: &Api,
+    dir: &Path,
     record: Value,
     contract: StoredContract,
     contract_record: Value,
@@ -1890,6 +1917,17 @@ async fn report(
             what: "listing evidence",
             detail: "the evidence list is not a list".into(),
         });
+    };
+
+    // Recompute generated proofs over the judged bytes, independently of
+    // the stored result. A changed witness or digest invalidates the record.
+    let proofs = if obligations.iter().any(|o| o.kind.as_str() == "model") {
+        let (checks, _) = frozen_checks(&contract)?;
+        let named = named_checks(&checks, &obligations)?;
+        crate::decision::prepare(dir, &artifact, &named, &obligations)
+            .map_err(|_| bad("the model or decision does not match the judged files".into()))?
+    } else {
+        BTreeMap::new()
     };
 
     // Start from the frozen set. Equal counts alone miss a duplicated row
@@ -1978,6 +2016,20 @@ async fn report(
                 )));
             }
             let obs = &e.observation;
+            if let Some(proof) = proofs.get(want) {
+                let expected = proof.outcome().observation(1);
+                if obs["model_proof"] != proof.evidence
+                    || obs["result"] != expected["result"]
+                    || obs["exit_code"] != expected["exit_code"]
+                    || obs["reason_code"] != expected["reason_code"]
+                {
+                    return Err(bad(format!(
+                        "evidence #{id} disagrees with the decision table"
+                    )));
+                }
+            } else if obs.get("model_proof").is_some() {
+                return Err(bad(format!("evidence #{id} has no matching model check")));
+            }
             // CLI passes always record zero. Other collectors need not
             // represent their result as a process exit.
             if attempt.is_some() && obs["result"] == "pass" && obs["exit_code"].as_i64() != Some(0)
