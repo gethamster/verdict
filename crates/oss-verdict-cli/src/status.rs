@@ -434,8 +434,18 @@ impl Status {
 
     fn has_current_pass(&self) -> bool {
         let Some(run) = &self.run else { return false };
-        let head_changed = matches!((&run.commit, &run.current_commit),
-            (Some(checked), Some(head)) if checked != head);
+        // A local run can cover an uncommitted tree. In that case its digest
+        // identifies the files. A digest cannot excuse two conflicting commits.
+        let identified = match (&run.commit, &run.current_commit) {
+            (Some(checked), Some(head)) => !checked.trim().is_empty() && checked == head,
+            _ => run
+                .artifact_digest
+                .as_deref()
+                .and_then(|digest| digest.strip_prefix("sha256:"))
+                .is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+        };
         // Older senders omit the mandatory flag. Keep treating those rows
         // as mandatory. An explicitly optional-only list cannot pass.
         let mut ids = std::collections::BTreeSet::new();
@@ -448,7 +458,7 @@ impl Status {
                 .iter()
                 .all(|r| !r.id.trim().is_empty() && ids.insert(&r.id))
             && !run.out_of_date
-            && !head_changed
+            && identified
             && self.next.is_none()
             && self.counts.passed > 0
             && self

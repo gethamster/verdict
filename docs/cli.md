@@ -684,7 +684,7 @@ Local status uses the frozen claim, the obligation's `decision_ref` or origin, a
 
 `status --format json` prints the grouped status object. Use `show --format json` for the stored verdict record. `status --input FILE` (or `--input -` for stdin) displays a saved status object or one change from an MCP tool result's `structuredContent`. It reads no project or store and follows no links. The detailed view includes any supplied screenshots, merge information and settings. The proposed actions describe requests from the service. The CLI cannot run those commands.
 
-For a saved change with `headSha`, a pass requires both `run.commit` and `run.current_commit` to match that head. A mismatch or missing commit makes the pass invalid. A standalone status can identify local files by digest alone.
+For a saved change with `headSha`, a pass requires both `run.commit` and `run.current_commit` to match that head. A mismatch or missing commit makes the pass invalid. A standalone pass must identify the checked files. Supply matching, nonblank `run.commit` and `run.current_commit` values. For local work without a commit, use `run.artifact_digest` with `sha256:` and 64 hexadecimal digits. A digest cannot override a mismatch between commits.
 
 The local contract's `author` is a declaration. Local JSON records it as `contract.declared_author` and leaves `contract.written_by` null. A name in a saved file cannot prove who wrote, approved or evaluated a contract.
 
