@@ -1,6 +1,6 @@
 project = "oss-verdict"
 thread = "review-integrity"
-version = 2
+version = 3
 
 [[check]]
 id = "coverage"

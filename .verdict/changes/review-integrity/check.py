@@ -67,7 +67,7 @@ def cli(command, *options, code=0, invalid=None, details=()):
     return p.stdout
 
 
-def damaged_copy(name, sql):
+def damaged_copy(name, sql, expected_ids=None):
     shutil.copyfile(seed, store)
     with closing(sqlite3.connect(store)) as db:
         # Simulate damaged storage on this disposable copy only.
@@ -81,17 +81,24 @@ def damaged_copy(name, sql):
         for _, definition in triggers:
             db.execute(definition)
         assert db.total_changes > 0, name
+        if expected_ids is not None:
+            rows = db.execute("SELECT obligation_id FROM verdict_obligations ORDER BY obligation_id")
+            ids = [row[0] for row in rows]
+            assert ids == expected_ids, (name, ids)
 
 
-def damage(name, sql, *details):
+def damage(name, sql, *details, expected_ids=None):
     for command in ("show", "status", "run"):
-        damaged_copy(name, sql)
+        damaged_copy(name, sql, expected_ids)
         cli(command, "--json", invalid=name, details=details)
 
 
 def coverage():
+    original_ids = sorted(row["obligation_id"] for row in first["obligations"])
+    assert original_ids == ["advice", "content", "present"], original_ids
     missing = r"missing|omitt|absent|not found|no (?:row|result)"
     repeated = r"duplicat|repeat|twice|more than once|multiple"
+    unknown = r"unknown|foreign|unrecognized|not in (?:the )?(?:frozen )?contract"
     drop = "DELETE FROM verdict_obligations WHERE obligation_id='content';"
     damage("missing mandatory", drop, missing, "content")
     damage("missing optional", drop.replace("content", "advice"), missing, "advice")
@@ -102,12 +109,12 @@ def coverage():
         SELECT verdict_id,tenant_id,obligation_id,state,evidence_ids,reason
         FROM verdict_obligations WHERE obligation_id='content'
     """, repeated, "content")
-    damage("same count, different IDs", """
+    damage("same count, duplicate 'present' and missing 'content'", """
         UPDATE verdict_obligations SET obligation_id='present' WHERE obligation_id='content'
-    """)
-    damage("foreign", """
+    """, repeated, r"\bpresent\b", expected_ids=["advice", "present", "present"])
+    damage("same count, distinct IDs with unknown 'other' replacing 'content'", """
         UPDATE verdict_obligations SET obligation_id='other' WHERE obligation_id='content'
-    """)
+    """, unknown, r"\bother\b", expected_ids=["advice", "other", "present"])
     # The stored lists still agree with one another, but the freeze did not change.
     damage("same omission in contract and result", drop + """
         UPDATE eval_contracts SET obligations=json_remove(obligations,'$[1]')
