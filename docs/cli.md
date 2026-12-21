@@ -9,6 +9,9 @@
 | `verdict run` | Runs the frozen checks on the current files and prints the verdict. With `--contract` more than once, judges the files against each file's contract, with one verdict each ([several contract files](#several-contract-files)). With `--all`, judges the files against the standing contract and every [change contract](#change-contracts), and with `--base REV` also requires every contract REV holds to still be judged. With `--redo REASON`, judges files that already have a verdict again ([redoing a verdict](#redoing-a-verdict)). A check that declares `inputs` is not run while they are unchanged since it passed; `--no-reuse` runs every check ([inputs and reuse](#inputs-and-reuse)). With `--tracked-list FILE`, a work tree that has no git index is judged as a checkout of its commit is ([trees without a git index](#trees-without-a-git-index)). With `--model NAME` and `--harness NAME`, records what did the work ([model and harness](#model-and-harness)), and with `--kind`, `--cost-usd` and `--duration-secs`, what the work was and took ([kind, cost and duration](#kind-cost-and-duration)). |
 | `verdict show` | Prints the verdict for the current files again (with `--all`, [one line per contract](#change-contracts)), or with `--commit REV` for a commit's files, without touching your work tree: REV is checked out into a private temporary folder ([merge gates](ci-and-gates.md#a-merge-gate-on-any-git-server)). With `--commit`, the contract is read from the commit too, and `--contract` names a path inside it, relative to DIR. With `--issued-by CALLER`, only a verdict CALLER issued counts (below). With `--checks`, prints what `run` would do with each check now ([inputs and reuse](#inputs-and-reuse)). With `-q`, prints nothing and only exits with its code. With `--tracked-list FILE`, reads the files as a `run` with that list did ([trees without a git index](#trees-without-a-git-index)). |
 | `verdict status` | [Groups one contract’s obligations by result](#status). Use `--format full` for sources and evidence or `--format json` for the status object. |
+| `verdict derive DECISION` | [Propose requirements](#decision-tables) and compare them with the existing contract. |
+| `verdict prove DECISION MODEL` | Check all the rules of a decision table or select one with `--rule ID`. |
+| `verdict discover BEFORE AFTER` | [Generate inputs](#discover-changes) and compare two local programs. |
 | `verdict compare BEFORE AFTER` | [Compare observed behavior](#compare-behavior) or run a trusted probe on each version. |
 | `verdict extends OLD NEW` | Says whether the contract in NEW only adds to or tightens the one in OLD ([comparing two versions](#comparing-two-versions-of-a-contract)). Reads the two files only, and runs no check. |
 | `verdict outcome VERDICT boomerang\|clean` | Records what happened to accepted work afterwards ([outcomes](how-it-works.md#outcomes-and-the-boomerang-rate)). VERDICT is the number in the Verdict row of `run` or `show` (`1` for `#1`). Use the same `--store` or `--server` as the run. |
@@ -21,7 +24,7 @@
 
 ## Output for programs
 
-Use `--json` with `run`, `show`, `status`, `compare`, `extends`, `rate` and `traces`. A report writes one JSON object to standard output. Progress and diagnostics go to standard error. If the command cannot produce a report, standard output can be empty. Check the exit code.
+Use `--json` with `run`, `show`, `status`, `compare`, `discover`, `extends`, `rate` and `traces`. A report writes one JSON object to standard output. Progress and diagnostics go to standard error. If the command cannot produce a report, standard output can be empty. Check the exit code.
 
 Use `--json` for one machine-readable object. With multiple contracts, read `decision` and the `contracts` array. Omit `--checks` and `--quiet` from `show --json`. The existing `--format json` option is still available for commands with `--format`. Use only one output option.
 
@@ -171,6 +174,122 @@ Project `freeze`, `run`, `show` and `status` check for missing contracts. A miss
 - With no previous list or Git history, Verdict checks the contracts it finds. A standing contract alone is valid. An explicit `--contract FILE` limits the result to the selection. A historical `show --commit` uses the contracts from that commit.
 - For a merge, use `run --all --base REV`. The specified revision supplies the required contracts for that run. Only a trusted reviewer should approve and freeze a higher version.
 
+## Decision tables
+
+Suppose tests confirm two allowed requests. They can still miss a request that
+selects a team account with permission denied. A decision table lets you check
+the rule for all inputs to the table. Keep separate tests for the application.
+
+The contract author first confirms the accepted decision and records its exact
+revision. Convert each unambiguous rule to a condition and an expected result,
+or to a prerequisite for selecting an output. Review the direction of the rule.
+"If allowed" and "only if allowed" impose different requirements.
+
+Save this example as `decision-v1.json`.
+
+```json
+{
+  "id": "account-selection",
+  "revision": "r1",
+  "standing": "accepted",
+  "rules": [
+    {"id": "empty", "claim": "Use the team account on an empty connection if permitted.",
+     "when": {"connection": "", "teamAllowed": true}, "expect": {"account": "team"}},
+    {"id": "permission", "claim": "Only use the team account with permission.",
+     "if_output": {"account": "team"}, "requires": {"teamAllowed": true}}
+  ]
+}
+```
+
+Save the application's decision table as `table.json`. The first matching row
+selects the complete output. A default is required.
+
+```json
+{
+  "rules": [
+    {"when": {"connection": ""}, "then": {"account": "team"}}
+  ],
+  "otherwise": {"account": "none"}
+}
+```
+
+```sh
+verdict derive decision-v1.json --contract .verdict/contract.toml
+verdict prove decision-v1.json table.json --json
+```
+
+The first rule passes. The second fails for `{"connection":""}`. Permission is
+absent. Add `"teamAllowed":true` to the table row's condition and repeat the
+check. Changing the requirement would conceal the error.
+
+To draft a new version from a TOML contract, use a separate output destination.
+
+```sh
+verdict derive decision-v1.json --model table.json --contract .verdict/contract.toml --format toml > proposal.toml
+verdict extends .verdict/contract.toml proposal.toml
+```
+
+`derive` reads a structured decision. The author must verify the authority and
+meaning of its text. The local declaration of acceptance supplies no credentials.
+`--json` lists possible existing checks. Inspect what each check actually tests.
+The TOML draft retains the previous checks, increases the version and leaves the
+new author's identity open. Conflicting rules and duplicate IDs stop generation.
+If an existing check covers a rule, resolve that match before adding checks.
+Review the draft, identify its author and obtain approval before adopting it.
+Nothing runs, freezes or changes the old contract during derivation.
+
+Track both inputs under the project root. Use a new decision filename for each
+approved revision. Freezing pins the decision bytes. The table may change with
+the application. The runner checks the tracked bytes in process and records a
+separate result for each rule. Use `verdict status --format full` to inspect the
+counterexample or `verdict status --json` for the evidence. A supported rule
+says nothing about code that bypasses the table or computes its inputs incorrectly.
+
+### What the verifier checks
+
+Conditions match subsets of fields by exact value. Missing, null, false, zero
+and empty strings differ. A forward rule requires the exact output object.
+A prerequisite applies to every output matching the given fields. Each file
+supports up to 128 rules and 1 MiB. Each object of fields supports up to 32
+unique keys with strings, booleans, null or safe integers. Nested conditions,
+arithmetic, loops and arbitrary programs are outside this model.
+
+For each table row the verifier combines the rule's input conditions with
+the row's conditions and evaluates the table in order. It also checks the
+rule's conditions alone for the default. Removing other fields from a failing
+input cannot enable an earlier equality test. The same row still matches,
+its output is constant, and a missing or wrong prerequisite stays unsatisfied.
+Thus these representatives suffice for all inputs under these assumptions.
+The case count records evaluations, including possible repeats.
+
+`prove` exits 0 if every selected rule holds, 1 for a counterexample, 2 if a
+required output is unreachable and no rule failed, and 3 for invalid input.
+An unreachable output needs evidence. It cannot establish a guarantee.
+`--json` includes the decision revision, digests, method, assumptions and limits.
+The model check does not authenticate the decision or certify the application.
+
+## Discover changes
+
+Use two trusted, repeatable programs that read one JSON value from standard input. No contract or collection script is required. The programs run with your permissions. Use safe examples and a disposable environment. The programs can change files and access the network.
+
+```sh
+verdict discover ./before ./after
+verdict discover ./before ./after --seed example.json --json
+verdict discover ./before ./after --capture-exit --seed example.json -- status --input -
+```
+
+Without a seed, Verdict tries 12 common JSON values. With one example, Verdict tries up to 48 distinct inputs including the original. It changes one value at a time. It can remove a field, empty a string, change a number or repeat an item. For example, if the original input is `{"connection":"personal"}`, one generated input is `{"connection":""}`. The earlier program might select no account. The new program might select the team account. Ask which result is required before adding a check.
+
+Each program runs twice for each input. A run must succeed and print a nonempty JSON object. Missing or inconsistent results are unresolved. Use exact integers in the [comparison range](#compare-behavior). With `--capture-exit`, Verdict compares exit codes and UTF-8 standard output, including nonzero exits. It discards standard error. Arguments after `--` go to both programs.
+
+The seed limit is 16 KiB. Each run has 5 seconds and 64 KiB of output. The whole comparison has 90 seconds. If `limit_reached` is true, use a smaller example to try more variations of the fields that matter.
+
+With `--json`, each entry in `proposals` refers to a stable difference by its zero-based `example_index`. It includes the input, the changed fields on both sides, absent fields and a question. An absent field differs from a field with a null value. Check the existing requirements first. A difference can uncover a defect or suggest a new requirement. Discovery never edits a contract or approves an outcome.
+
+Exit 0 means all sampled inputs have repeatable results. They can differ. Exit 2 means some results are unresolved. Exit 3 means an error. The sample cannot prove that two programs behave alike on all inputs.
+
+For a review runner, `--revisions BASE HEAD --attach` writes the comparison to the empty regular file named by `VERDICT_REVIEW_OUTPUT`. Use a single writer. The report can contain inputs and outputs. Share only public data. The limit is 64 KiB. The caller must supply the full commit IDs and verify which builds they identify.
+
 ## Compare behavior
 
 ```sh
@@ -227,6 +346,16 @@ The text report shows up to five different pairs of before and after values. Eac
 
 Exit 0 means the comparison is complete. Exit 2 means at least one input is unresolved. Exit 3 indicates an error. A difference alone cannot establish a defect. Use an approved requirement to determine the correct behavior. If the requirement is missing, get a decision before you add a test to a new contract version.
 
+### Read comparisons in a saved review
+
+When a saved change supplies `verdict.behavior`, `verdict status --input review.json` summarizes each comparison. Add `--format full` for individual inputs and results. With `--json`, the status contains the structured comparisons. Each comparison lists the base and reviewed revisions in `subjects`, the counts, the differences and any unresolved inputs. The reader omits a comparison for other revisions. An absent comparison gives no information about changes in behavior. Comparisons do not change the decision.
+
+### Recheck a stored decision
+
+When the CLI reads a full record, it checks the stored definition against the project contract. It requires one result for each obligation, including optional ones. It checks the cited evidence against the obligation, producer, revision and environment. It checks the decision against the results. An inconsistent record gives an error. A failed optional obligation can still be part of a valid acceptance.
+
+A standalone saved status has no independent list of expected obligations. The reader checks internal consistency. A pass with duplicate obligation IDs or only explicitly optional rows is invalid. Older results can omit the mandatory flag. Use `verdict show` with the trusted contract and the files under review for a release decision.
+
 ## Release requirements
 
 A general requirement can check that the program returns the value in the selected catalog. A release requirement can check that the catalog contains the approved revision for one release. Use the existing fields on that obligation.
@@ -277,7 +406,15 @@ In `rate --json`, read [`so_far`](server.md#rate-since-acceptance) for the curre
 
 ## Comparing two versions of a contract
 
-`verdict extends OLD NEW` says whether the contract in NEW only adds to or tightens the contract in OLD. A tightened contract can then be let through by a script, and a loosened one sent to a person. OLD and NEW are each a TOML contract file or [a Markdown document](#a-contract-inside-a-markdown-document) that holds one (a name ending in `.md`). The command reads the two files and nothing else: it needs no store, no service and no project directory, and it runs no check.
+`verdict extends OLD NEW` says whether the contract in NEW only adds to or tightens the contract in OLD. A tightened contract can then be let through by a script, and a loosened one sent to a person. OLD and NEW are each a TOML contract file or [a Markdown document](#a-contract-inside-a-markdown-document) that holds one (a name ending in `.md`). By default the command reads only the two contracts. No comparison runs a check or needs a store.
+
+For a review, supply both project directories. Give the earlier directory first. Use the same two revisions as the contract files.
+
+~~~sh
+verdict extends old.toml new.toml --roots ./before ./after --json
+~~~
+
+Verdict reads every file listed by each contract. It uses the same path and content checks as a freeze. If a retained file has different contents, the report identifies the check and the file. A change to an obligation’s stated limits also needs review. Both give exit 1, even if the claim stays the same. A missing or unreadable file gives exit 3. Use trusted snapshots. The command cannot identify undeclared dependencies, establish that the directories came from particular commits or decide if two different tests cover the same cases.
 
 ```text
 $ verdict extends v1.toml v2.toml
@@ -310,7 +447,7 @@ NEW extends OLD when all of this holds:
 | `parallel` | may change | It says whether the checks may run at once, not what passes. |
 | `author`, `decision_refs` | may change | They are labels. |
 
-- **Listed files are compared by path only.** Their bytes are hashed when a contract is frozen, from the project directory, which this command does not read. A new version is frozen with the files as they are then.
+- **Without `--roots`, listed files are compared by path only.** A matching name gives no information about the contents. The rules in the table describe this default comparison.
 - Nothing else at the top of a contract file changes what passing means: fail-fast and the environment are given to `run`, not written in the contract.
 - **Output:** when NEW extends OLD, stdout has one line: `PROJECT/THREAD vN extends vM: adds …`, with how many obligations and checks were added and their ids, then `; tightened: …` naming what became stricter, if anything did. When it does not, stdout has one line per reason, in OLD's order, each naming the obligation or check by its `id` and what changed or is missing. `--format json` prints the same facts as one object: `extends`, `same`, `project`, `thread`, `old_version`, `new_version`, `added_obligations`, `added_checks`, `tightened` and `reasons`, the last two as lists of `{"on", "id", "what"}` with `on` one of `obligation`, `check` or `contract`.
 - **Exit codes:** 0 when NEW extends OLD, 1 when it does not, 3 for an error: a file that cannot be read or is not a valid contract, or two contracts for different projects or threads. An error is one message on stderr that names the file, with nothing on stdout.
@@ -530,6 +667,8 @@ When an agent does the work and its spans reach a service that [reads traces](ho
 
 ## Status
 
+Use `status --format full` to read a requirement’s failure condition and declared limits, including for a pass. In JSON these are `falsifier` and `limitations` on the obligation when supplied. A bound or assumption still applies after a successful run. Saved reports may omit this information.
+
 `verdict status [DIR]` reads one contract and the verdict for the current files and environment. It runs no checks. Use the same `--contract FILE`, `--env`, `--tenant`, `--store` or `--server`, and `--tracked-list` as the run.
 
 ```sh
@@ -545,7 +684,7 @@ Local status uses the frozen claim, the obligation's `decision_ref` or origin, a
 
 `status --format json` prints the grouped status object. Use `show --format json` for the stored verdict record. `status --input FILE` (or `--input -` for stdin) displays a saved status object or one change from an MCP tool result's `structuredContent`. It reads no project or store and follows no links. The detailed view includes any supplied screenshots, merge information and settings. The proposed actions describe requests from the service. The CLI cannot run those commands.
 
-For a saved change with `headSha`, a pass requires both `run.commit` and `run.current_commit` to match that head. A mismatch or missing commit makes the pass invalid. A standalone status can identify local files by digest alone.
+For a saved change with `headSha`, a pass requires both `run.commit` and `run.current_commit` to match that head. A mismatch or missing commit makes the pass invalid. A standalone pass must identify the checked files. Supply matching, nonblank `run.commit` and `run.current_commit` values. For local work without a commit, use `run.artifact_digest` with `sha256:` and 64 hexadecimal digits. A digest cannot override a mismatch between commits.
 
 The local contract's `author` is a declaration. Local JSON records it as `contract.declared_author` and leaves `contract.written_by` null. A name in a saved file cannot prove who wrote, approved or evaluated a contract.
 

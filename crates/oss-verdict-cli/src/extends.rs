@@ -25,8 +25,8 @@
 //!   `decision_refs` are labels, and `parallel` says how the checks are run,
 //!   not what passes.
 //!
-//! The files a check lists are compared by path only: their bytes are
-//! hashed when a contract is frozen, from a project folder this has not got.
+//! By default files are compared by path. With explicit project roots,
+//! use the same containment and file digest rules as a freeze.
 
 use crate::contract::{Check, ContractFile, ObligationSpec};
 use serde::Serialize;
@@ -152,6 +152,73 @@ pub fn compare(old: &ContractFile, new: &ContractFile) -> Result<Comparison, Str
         tightened,
         reasons,
     })
+}
+
+/// Review the definitions in two project snapshots. Read every listed file,
+/// including additions. A changed definition needs human review even if the
+/// contract text is identical. This operation does not execute checks.
+pub(crate) fn compare_roots(
+    old: &ContractFile,
+    new: &ContractFile,
+    previous: &std::path::Path,
+    current: &std::path::Path,
+) -> Result<Comparison, String> {
+    fn files(
+        contract: &ContractFile,
+        root: &std::path::Path,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        if !root.is_dir() {
+            return Err(format!("{} is not a project directory", root.display()));
+        }
+        let mut files = std::collections::BTreeMap::new();
+        for check in &contract.checks {
+            for file in &check.files {
+                if !files.contains_key(file) {
+                    let digest = crate::contract::hash_listed(root, file).map_err(|why| {
+                        format!(
+                            "{}: check '{}' lists '{}', which {why}",
+                            root.display(),
+                            check.id,
+                            file
+                        )
+                    })?;
+                    files.insert(file.clone(), digest);
+                }
+            }
+        }
+        Ok(files)
+    }
+    let mut report = compare(old, new)?;
+    let before = files(old, previous)?;
+    let after = files(new, current)?;
+    for check in &old.checks {
+        let Some(candidate) = new.checks.iter().find(|c| c.id == check.id) else {
+            continue;
+        };
+        for file in &check.files {
+            if candidate.files.contains(file) && before[file] != after[file] {
+                report.reasons.push(Reason::check(
+                    &check.id,
+                    format!("the contents of '{file}' changed. Review the check."),
+                ));
+            }
+        }
+    }
+    for obligation in &old.obligations {
+        if new
+            .obligations
+            .iter()
+            .any(|n| n.id == obligation.id && n.limitations != obligation.limitations)
+        {
+            report.reasons.push(Reason::obligation(
+                &obligation.id,
+                "the stated limits changed. Review the coverage.",
+            ));
+        }
+    }
+    report.extends = report.reasons.is_empty();
+    report.same &= report.extends;
+    Ok(report)
 }
 
 /// One obligation both contracts have.
@@ -529,6 +596,31 @@ mandatory = false
             )]),
             [] as [&str; 0]
         );
+    }
+
+    #[test]
+    fn a_changed_limit_needs_review_even_with_identical_check_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.sh"), "true").unwrap();
+        let old = parse(OLD);
+        let mut new = changed(&[]);
+        new.obligations[0].limitations = "Only the first eight outcomes.".into();
+        assert!(compare(&old, &new).unwrap().extends);
+        let report = compare_roots(&old, &new, root.path(), root.path()).unwrap();
+        assert!(!report.extends);
+        assert_eq!(report.reasons[0].id.as_deref(), Some("pass"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comparing_files_uses_the_same_project_boundary_as_freezing() {
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.path().join("a.sh")).unwrap();
+        let old = parse(OLD);
+        assert!(compare_roots(&old, &old, tree.path(), tree.path())
+            .unwrap_err()
+            .contains("leaves the project folder"));
     }
 
     #[test]

@@ -1,0 +1,73 @@
+project = "oss-verdict"
+thread = "decision-derivation"
+version = 1
+
+[[check]]
+id = "derive"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/decision-derivation/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" derive'
+expect = "PASS derive"
+files = [".verdict/changes/decision-derivation/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "invalid"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/decision-derivation/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" invalid'
+expect = "PASS invalid"
+files = [".verdict/changes/decision-derivation/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "prove"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/decision-derivation/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" prove'
+expect = "PASS prove"
+files = [".verdict/changes/decision-derivation/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "values"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/decision-derivation/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" values'
+expect = "PASS values"
+files = [".verdict/changes/decision-derivation/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "next"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/decision-derivation/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" next'
+expect = "PASS next"
+files = [".verdict/changes/decision-derivation/check.py"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "derive"
+claim = "Each accepted rule produces one proposed obligation with its original terms, a falsifier and the decision revision. Existing links remain candidates for review."
+falsifier = "A rule is lost, altered or unpinned, an existing matching link is absent or declared proven, or the command edits the contract or runs its checks."
+check = "derive"
+limitations = "Exercises structured rules and one candidate contract. Approval and the interpretation of prose are outside this check."
+
+[[obligation]]
+id = "invalid"
+claim = "Derivation and model verification refuse unaccepted, unversioned, empty, malformed or contradictory decisions. Verification refuses malformed models."
+falsifier = "Either command accepts incompatible overlapping requirements or an invalid decision, or prove reports success or a counterexample for an invalid model."
+check = "invalid"
+limitations = "Covers representative invalid inputs and checks the accepted standing supplied by the caller. It cannot authenticate an approver."
+
+[[obligation]]
+id = "prove"
+claim = "Check the stated requirements against the ordered model. A mismatch yields a concrete input and exact expected and actual objects that reproduce the failure."
+falsifier = "An earlier override involving additional fields escapes detection, a shadowed rule causes a false alarm, the counterexample cannot be replayed, or the result extends beyond the model."
+check = "prove"
+limitations = "The test exercises a finite set of decision tables. A verified table establishes no claim about a separately implemented program."
+
+[[obligation]]
+id = "values"
+claim = "Honor JSON scalar types, require fields referenced in conditions, and compare the complete output object."
+falsifier = "The command conflates a missing field, null, an empty string, a number, a string or a boolean, or ignores unexpected output fields."
+check = "values"
+limitations = "Uses representative JSON scalars, including safe integers. Composite conditions and numeric ranges are outside this check."
+
+[[obligation]]
+id = "next"
+claim = "Propose the next contract version with the existing checks and requirements intact, add obligations checked against the supplied model, and refuse conflicting IDs."
+falsifier = "The proposed TOML fails to extend the current contract, changes an existing check, drops an obligation, omits the model from a new check, overwrites a conflicting ID or mutates the source."
+check = "next"
+limitations = "Inspects the generated contract and its command definitions. It does not approve or execute the proposal."

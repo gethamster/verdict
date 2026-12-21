@@ -351,3 +351,66 @@ async fn json_shortcut_writes_one_object_and_keeps_drafts_distinct() {
         assert!(invoke(&dir, args, 3).await.is_empty());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discovery_shares_only_observations_and_never_overwrites_a_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp("discovery-review");
+    for name in ["before", "after"] {
+        let path = d.join(name);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+read -r input
+echo ran >> calls
+if env | grep -q '^VERDICT_REVIEW_OUTPUT='; then echo leaked; exit 7; fi
+echo 'private diagnostic' >&2
+if [ "$input" = '{}' ] && [ "$(basename "$0")" = after ]; then echo refused; exit 3; fi
+echo ok
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let slot = d.join("review.json");
+    let start = || {
+        let mut c = bin();
+        c.current_dir(&*d)
+            .env("VERDICT_REVIEW_OUTPUT", &slot)
+            .args([
+                "discover",
+                "before",
+                "after",
+                "--capture-exit",
+                "--attach",
+                "--json",
+                "--revisions",
+                &"1".repeat(40),
+                &"2".repeat(40),
+            ]);
+        c
+    };
+    assert_eq!(ran(start()).await.code, 3);
+    assert!(!d.join("calls").exists());
+    fs::write(&slot, "").unwrap();
+    let res = ran(start()).await;
+    assert_eq!(res.code, 0, "{}", res.stderr);
+    let report: Value = serde_json::from_str(&res.stdout).unwrap();
+    assert_eq!(
+        report["proposals"][0]["after"],
+        json!({"stdout":"refused\n","exit_code":3})
+    );
+    assert!(!res.stdout.contains("private diagnostic"));
+    let bytes = fs::read(&slot).unwrap();
+    let attached: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(attached["differences"], report["differences"]);
+    assert_eq!(attached["changed"], 1);
+    assert!(attached.get("proposals").is_none());
+    assert_eq!(ran(start()).await.code, 3);
+    assert_eq!(fs::read(&slot).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(d.join("calls")).unwrap().lines().count(),
+        48
+    );
+}

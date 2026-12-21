@@ -1,0 +1,17 @@
+project = "oss-verdict"
+thread = "status-binding"
+version = 1
+
+[[check]]
+id = "binding"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/status-binding/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict"'
+expect = "PASS binding"
+files = [".verdict/changes/status-binding/check.py"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "binding"
+claim = "A saved pass identifies the checked files by a matching pair of nonblank commits or a local SHA-256 artifact digest. Conflicting commits invalidate a pass. A source change with a head requires both commits to match it."
+falsifier = "Status accepts an unbound or conflicting pass, or rejects a valid saved pass with an optional failure."
+check = "binding"
+limitations = "Saved input establishes internal consistency only. It cannot prove which files were actually checked."

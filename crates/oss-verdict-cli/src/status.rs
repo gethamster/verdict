@@ -100,6 +100,14 @@ struct Row {
     result: Option<Decision>,
     value: Option<String>,
     claim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    falsifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limitations: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    model_proof: Option<Value>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    model_proof_evidence_id: Option<i64>,
     source: Option<Origin>,
     evidence_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +192,84 @@ struct FollowUp {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Behavior {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proposals: Vec<Proposal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit_reached: Option<bool>,
+    subjects: [String; 2],
+    compared: u64,
+    changed: u64,
+    unchanged: u64,
+    differences: Vec<BehaviorChange>,
+    unresolved: Vec<Unresolved>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Proposal {
+    example_index: usize,
+    question: String,
+}
+#[derive(Serialize, Deserialize)]
+struct BehaviorChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variation: Option<String>,
+    input: Value,
+    before: serde_json::Map<String, Value>,
+    after: serde_json::Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Unresolved {
+    input: Value,
+    reason: String,
+}
+
+impl Behavior {
+    fn valid(&self, change: &Value, run: Option<&Run>) -> bool {
+        let [base, head] = &self.subjects;
+        let revision =
+            |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut inputs = std::collections::BTreeSet::new();
+        base != head
+            && revision(base)
+            && revision(head)
+            && run.is_some_and(|r| {
+                !r.out_of_date
+                    && r.commit.as_ref() == Some(head)
+                    && r.current_commit.as_ref() == Some(head)
+            })
+            && change
+                .get("headSha")
+                .is_some_and(|v| v.as_str() == Some(head.as_str()))
+            && change
+                .get("baseSha")
+                .is_some_and(|v| v.as_str() == Some(base.as_str()))
+            && self.changed.checked_add(self.unchanged) == Some(self.compared)
+            && self.changed == self.differences.len() as u64
+            && (self.compared > 0 || !self.unresolved.is_empty())
+            && self
+                .differences
+                .iter()
+                .all(|d| d.before != d.after && inputs.insert(d.input.to_string()))
+            && self
+                .unresolved
+                .iter()
+                .all(|u| inputs.insert(u.input.to_string()))
+            && self
+                .proposals
+                .iter()
+                .all(|p| p.example_index < self.differences.len())
+            && self.unresolved.iter().all(|u| {
+                matches!(
+                    u.reason.as_str(),
+                    "only_before" | "only_after" | "missing_or_inconsistent_output"
+                )
+            })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Status {
     scope: String,
     verdict: Verdict,
@@ -195,6 +281,8 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_result: Option<String>,
     obligations: Vec<Row>,
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    behavior: Vec<Behavior>,
     screenshots: Vec<Screenshot>,
     run: Option<Run>,
     mode: Option<Mode>,
@@ -276,6 +364,57 @@ impl Status {
                 }
             }
         }
+        // A comparison is informational. Do not carry it to a different pair
+        // or let an old report set the decision on the current files.
+        if !matches!(
+            s.verdict,
+            Verdict::OutOfDate
+                | Verdict::NoContract
+                | Verdict::Error
+                | Verdict::Unavailable
+                | Verdict::NotRun
+                | Verdict::Running
+        ) && s
+            .contract
+            .as_ref()
+            .is_none_or(|c| c.historical != Some(true))
+        {
+            // A damaged optional comparison cannot invalidate the decision
+            // or hide another comparison for which we have both revisions.
+            s.behavior = status["behavior"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| serde_json::from_value::<Behavior>(value.clone()).ok())
+                .filter(|b| b.valid(change, s.run.as_ref()))
+                .collect();
+        }
+        // An imported summary cannot establish model evidence on its own.
+        let current = change["latestChangeId"].is_null()
+            && matches!(
+                s.verdict,
+                Verdict::Passed | Verdict::Failed | Verdict::MergedWithFailures
+            )
+            && s.contract
+                .as_ref()
+                .is_none_or(|c| c.historical != Some(true))
+            && s.run.as_ref().is_some_and(|r| {
+                !r.out_of_date
+                    && r.commit.is_some()
+                    && r.commit == r.current_commit
+                    && r.commit.as_deref() == change["headSha"].as_str()
+            });
+        for row in &mut s.obligations {
+            if matches!(
+                row.value.as_deref(),
+                Some("Model verified" | "Counterexample")
+            ) {
+                row.value = None;
+            }
+            if current {
+                row.import_model(change);
+            }
+        }
         s.title = change["title"]
             .as_str()
             .or(content["title"].as_str())
@@ -295,13 +434,31 @@ impl Status {
 
     fn has_current_pass(&self) -> bool {
         let Some(run) = &self.run else { return false };
-        let head_changed = matches!((&run.commit, &run.current_commit),
-            (Some(checked), Some(head)) if checked != head);
+        // A local run can cover an uncommitted tree. In that case its digest
+        // identifies the files. A digest cannot excuse two conflicting commits.
+        let identified = match (&run.commit, &run.current_commit) {
+            (Some(checked), Some(head)) => !checked.trim().is_empty() && checked == head,
+            _ => run
+                .artifact_digest
+                .as_deref()
+                .and_then(|digest| digest.strip_prefix("sha256:"))
+                .is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+        };
+        // Older senders omit the mandatory flag. Keep treating those rows
+        // as mandatory. An explicitly optional-only list cannot pass.
+        let mut ids = std::collections::BTreeSet::new();
         self.contract
             .as_ref()
             .is_none_or(|c| c.historical != Some(true))
+            && self.obligations.iter().any(|r| r.mandatory != Some(false))
+            && self
+                .obligations
+                .iter()
+                .all(|r| !r.id.trim().is_empty() && ids.insert(&r.id))
             && !run.out_of_date
-            && !head_changed
+            && identified
             && self.next.is_none()
             && self.counts.passed > 0
             && self
@@ -321,6 +478,7 @@ impl Status {
             contract: None,
             previous_result: None,
             obligations: vec![],
+            behavior: vec![],
             screenshots: vec![],
             run: None,
             mode: None,
@@ -525,12 +683,135 @@ impl Row {
             result: status.result(),
             value,
             claim: Some(o.claim.clone()),
+            falsifier: (!o.falsifier.is_empty()).then(|| o.falsifier.clone()),
+            limitations: (!o.limitations.is_empty()).then(|| o.limitations.clone()),
+            model_proof: None,
+            model_proof_evidence_id: None,
             source: Some(source),
             evidence_url: None,
             mandatory: Some(o.mandatory),
             applicability: (o.applicability != "always").then(|| o.applicability.clone()),
             scope: (!o.scope.is_empty()).then(|| o.scope.clone()),
         }
+    }
+
+    fn import_model(&mut self, change: &Value) {
+        let Some(check) = change["checks"].as_array().and_then(|checks| {
+            checks.iter().find(|c| {
+                c["requirementId"] == self.id && c["explanation"].as_str() == self.claim.as_deref()
+            })
+        }) else {
+            return;
+        };
+        let Some(id) = check["modelProofEvidenceId"].as_i64().filter(|id| *id > 0) else {
+            return;
+        };
+        let consistent = match self.status {
+            State::Passed => {
+                check["state"] == "passed"
+                    && check["obligationState"] == "supported"
+                    && matches!(check["decision"].as_str(), Some("accept" | "reject"))
+            }
+            State::Failed | State::Fixing => {
+                check["state"] == "failed"
+                    && check["obligationState"] == "contradicted"
+                    && check["decision"] == "reject"
+            }
+            _ => false,
+        };
+        if !consistent
+            || !check["evidenceIds"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&Value::from(id)))
+            || !check["previousHead"].is_null()
+            || !check["verdictStatus"].is_null()
+            || check["mandatory"] != true
+            || check["reportOnly"] != true
+            || !check["checkedAt"].is_string()
+            || !check["verdictId"].is_number()
+            || !check["contractHash"].is_string()
+        {
+            return;
+        }
+        let Some(items) = check["evidence"].as_array() else {
+            return;
+        };
+        let mut cited = items
+            .iter()
+            .filter(|e| !e["observation"]["model_proof"].is_null());
+        let Some(e) = cited.next() else { return };
+        if cited.next().is_some()
+            || e["id"] != id
+            || e["collection_status"] != "complete"
+            || !(e["artifact_match"] == true || e["artifact_match"] == 1)
+        {
+            return;
+        }
+        let pin = &e["observation"]["model_proof"]["decision"];
+        if self.source.as_ref().is_some_and(|s| {
+            s.kind != "decision"
+                || s.id.as_deref() != pin["id"].as_str()
+                || s.revision.as_deref() != pin["revision"].as_str()
+        }) {
+            return;
+        }
+        if let Some(rule) = check["name"].as_str() {
+            self.attach_model(rule, id, &e["observation"]);
+        }
+    }
+
+    fn attach_model(&mut self, rule: &str, id: i64, obs: &Value) {
+        let p = &obs["model_proof"];
+        let example = &p["counterexample"];
+        if p["scope"] != "model"
+            || p["method"] != "decision-table-v1"
+            || p["rule"] != rule
+            || !obs["reason_code"].is_null()
+            || self.mandatory != Some(true)
+            || p["cases"].as_u64().unwrap_or(0) == 0
+            || !p["model_digest"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || [
+                &p["decision"]["id"],
+                &p["decision"]["revision"],
+                &p["limits"],
+                &p["assumptions"],
+            ]
+            .iter()
+            .any(|v| {
+                !v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            })
+        {
+            return;
+        }
+        let label = match self.status {
+            State::Passed
+                if obs["result"] == "pass"
+                    && obs["exit_code"] == 0
+                    && p["result"] == "verified"
+                    && example.is_null() =>
+            {
+                "Model verified"
+            }
+            State::Failed | State::Fixing
+                if obs["result"] == "fail"
+                    && obs["exit_code"] == 1
+                    && p["result"] == "counterexample"
+                    && example["input"].is_object()
+                    && example["expected"].is_object()
+                    && example["actual"].is_object()
+                    && example["expected"] != example["actual"] =>
+            {
+                "Counterexample"
+            }
+            _ => return,
+        };
+        self.value = Some(label.into());
+        self.model_proof = Some(p.clone());
+        self.model_proof_evidence_id = Some(id);
     }
 
     fn judged(j: &Judged, report: &Report) -> Self {
@@ -573,6 +854,25 @@ impl Row {
         } else {
             values.join(", ")
         };
-        Self::local(&j.obligation, status, Some(value))
+        let mut row = Self::local(&j.obligation, status, Some(value));
+        if let [id] = j.evidence_ids.as_slice() {
+            if let Some(e) = report.evidence(*id) {
+                let evidence = &e.evidence;
+                let proof = &evidence.observation["model_proof"];
+                if evidence.artifact_match
+                    && evidence.collection_status == "complete"
+                    && j.obligation.kind.as_str() == "model"
+                    && proof["decision"]["id"]
+                        .as_str()
+                        .zip(proof["decision"]["revision"].as_str())
+                        .is_some_and(|(id, version)| {
+                            j.obligation.decision_ref.as_deref() == Some(&format!("{id}@{version}"))
+                        })
+                {
+                    row.attach_model(&j.obligation.id, *id, &evidence.observation);
+                }
+            }
+        }
+        row
     }
 }

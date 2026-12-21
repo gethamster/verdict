@@ -1,0 +1,31 @@
+project = "oss-verdict"
+thread = "recheck-definitions"
+version = 1
+
+[[check]]
+id = "compare"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/recheck-definitions/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" compare'
+expect = "PASS compare"
+files = [".verdict/changes/recheck-definitions/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "status"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/recheck-definitions/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" status'
+expect = "PASS status"
+files = [".verdict/changes/recheck-definitions/check.py"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "declared-files"
+claim = "With --roots, extends checks the previous check files against the two project trees without executing them. Identical files pass. Changed bytes need review even at the same version. Without roots, comparison remains structural."
+falsifier = "An equal-length edit fails to give exit 1, extends and same false, and a reason naming the check and file. An unreadable or missing file fails to give exit 3, matching files fail, a check runs, or default comparison requires a project."
+check = "compare"
+limitations = "The test covers declared files. It cannot establish what other files a check reads."
+
+[[obligation]]
+id = "bounded-pass"
+claim = "Local JSON status shows each passing obligation's frozen falsifier and limitations. Full text retains the limitations."
+falsifier = "Either field is missing, changed or assigned to another obligation sharing the check, or full text hides a limitation."
+check = "status"
+limitations = "The scenario reads a fresh SQLite result from one local project."

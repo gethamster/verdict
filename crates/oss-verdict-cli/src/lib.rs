@@ -14,6 +14,7 @@ pub mod check;
 pub mod command;
 pub mod compare;
 pub mod contract;
+mod decision;
 pub mod demo;
 pub mod extends;
 pub mod flow;

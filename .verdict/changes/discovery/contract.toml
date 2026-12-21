@@ -1,0 +1,56 @@
+project = "oss-verdict"
+thread = "discovery"
+version = 1
+
+[[check]]
+id = "seed"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/discovery/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" seed'
+expect = "PASS seed"
+files = [".verdict/changes/discovery/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "default"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/discovery/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" default'
+expect = "PASS default"
+files = [".verdict/changes/discovery/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "stability"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/discovery/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" stability'
+expect = "PASS stability"
+files = [".verdict/changes/discovery/check.py"]
+timeout_secs = 1200
+
+[[check]]
+id = "errors"
+run = 'cargo build -q --locked -p verdict --bin verdict && python3 -I .verdict/changes/discovery/check.py "${CARGO_TARGET_DIR:-target}/debug/verdict" errors'
+expect = "PASS errors"
+files = [".verdict/changes/discovery/check.py"]
+timeout_secs = 1200
+
+[[obligation]]
+id = "seed"
+claim = "Given one ordinary JSON example, discover tries boundaries including missing keys, nulls, empty strings and empty arrays inside nested objects. It forwards the supplied arguments to both programs and finds a difference only exposed by omitting a key."
+falsifier = "The unchanged example hides the omission, either program misses a boundary or argument, or the report lacks a review question with the actual input and both results. Discovery edits the existing contract or adds one without approval."
+check = "seed"
+
+[[obligation]]
+id = "default"
+claim = "Two trusted executables suffice to discover an empty-object difference without a seed, case list, probe or project contract. A complete comparison exits 0 with a review proposal."
+falsifier = "The command needs extra setup, exits nonzero for the difference, emits invalid JSON, omits either result, approves the proposal or creates a contract."
+check = "default"
+limitations = "These checks run temporary local Python programs on a POSIX host. Generated examples sample behavior and cannot prove equivalence."
+
+[[obligation]]
+id = "stability"
+claim = "An inconsistent result is unresolved and exits 2. Only stable differences can prompt a proposed obligation."
+falsifier = "An unstable input is missing from unresolved results, the command reports a complete comparison for it, or identical or unstable results appear as differences or proposals."
+check = "stability"
+
+[[obligation]]
+id = "errors"
+claim = "Invalid seed JSON and a failed executable both stop discovery with exit 3."
+falsifier = "Either error is mistaken for a difference, a complete comparison or an unresolved input."
+check = "errors"

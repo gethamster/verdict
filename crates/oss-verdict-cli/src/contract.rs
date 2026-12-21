@@ -276,7 +276,7 @@ fn segment_ok(what: &str, v: &str) -> std::result::Result<(), String> {
 
 /// Why a check may not list `path` in `files` or `inputs`, if it may not:
 /// only a path that stays in the project folder, whatever is on disk.
-fn listed_path_problem(path: &str) -> Option<&'static str> {
+pub(crate) fn listed_path_problem(path: &str) -> Option<&'static str> {
     use std::path::Component;
     let p = Path::new(path);
     if path.is_empty() {
@@ -667,7 +667,28 @@ impl Project {
                 .map(|(_, f)| f.sha256.clone())
                 .unwrap_or_default())
         })?;
-        Ok(stored.contract.digest == self.digest_of(&input)?)
+        if stored.contract.digest != self.digest_of(&input)? {
+            return Ok(false);
+        }
+        // The digest labels the expected contract. Compare the actual stored
+        // definition too, before a run can use its checks or reuse a decision.
+        let key = &stored.contract.key;
+        if key.tenant != input.tenant
+            || key.project != input.project
+            || key.thread != input.thread
+            || key.version != input.version
+            || stored.contract.checks != input.checks
+            || stored.contract.decision_refs != input.decision_refs
+            || stored.contract.content_hashes != serde_json::json!(input.content_hashes)
+            || crate::api::parse::<Vec<Obligation>>(&stored.obligations, "reading the contract")?
+                != input.obligations
+        {
+            return Err(Error::Protocol {
+                what: "reading the contract",
+                detail: "the stored definition differs from the frozen contract".into(),
+            });
+        }
+        Ok(true)
     }
 
     /// The files `stored` froze that the project folder no longer holds as
@@ -773,7 +794,7 @@ fn read_frozen(stored: &StoredContract) -> Result<Frozen> {
 /// The SHA-256, in hex, of the file a check lists as `path`, or why it has
 /// none: it must be a regular file in the project folder `dir`, also after
 /// every symbolic link on the way is followed.
-fn hash_listed(dir: &Path, path: &str) -> std::result::Result<String, String> {
+pub(crate) fn hash_listed(dir: &Path, path: &str) -> std::result::Result<String, String> {
     use std::io::ErrorKind::NotFound;
     if let Some(problem) = listed_path_problem(path) {
         return Err(problem.into());
@@ -787,6 +808,10 @@ fn hash_listed(dir: &Path, path: &str) -> std::result::Result<String, String> {
     })?;
     if !real.starts_with(&root) {
         return Err("leaves the project folder through a symbolic link".into());
+    }
+    // Refuse a pipe or device before opening it. Opening a pipe can block.
+    if !real.is_file() {
+        return Err("is not a regular file".into());
     }
     let mut file = std::fs::File::open(&real).map_err(|e| format!("cannot be read ({e})"))?;
     let meta = file
@@ -1178,7 +1203,7 @@ mod tests {
                 decision_refs: Vec::new(),
                 content_hashes: serde_json::json!({}),
             },
-            obligations: serde_json::json!([]),
+            obligations: serde_json::json!(p.contract.obligations()),
             frozen_at: Default::default(),
         };
 
@@ -1459,7 +1484,7 @@ mod tests {
                 decision_refs: Vec::new(),
                 content_hashes: serde_json::json!({}),
             },
-            obligations: serde_json::json!([]),
+            obligations: serde_json::json!(p.contract.obligations()),
             frozen_at: Default::default(),
         };
 

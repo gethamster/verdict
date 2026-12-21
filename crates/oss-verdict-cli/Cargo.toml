@@ -39,7 +39,7 @@ hex.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 clap_complete = "4.5"
-toml.workspace = true
+toml = { workspace = true, features = ["display"] }
 tempfile = "3"
 memchr = "2"
 unicode-normalization = "0.1"

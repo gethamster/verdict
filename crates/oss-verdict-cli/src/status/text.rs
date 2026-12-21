@@ -95,6 +95,46 @@ impl Status {
             };
             lines.push(note.into());
         }
+        for report in &self.behavior {
+            lines.push(format!(
+                "Behavior   {} changed   {} unchanged   {} unresolved",
+                report.changed,
+                report.unchanged,
+                report.unresolved.len()
+            ));
+            if report.limit_reached == Some(true) {
+                lines.push("Input limit reached. Some variations were not tested.".into());
+            }
+            if !report.proposals.is_empty() {
+                lines.push(format!(
+                    "Review the expected result for {} {}.",
+                    report.proposals.len(),
+                    if report.proposals.len() == 1 {
+                        "input"
+                    } else {
+                        "inputs"
+                    }
+                ));
+            }
+            if full {
+                for d in &report.differences {
+                    lines.push(format!(
+                        "  Input   {}\n  Before  {}\n  After   {}",
+                        d.input,
+                        serde_json::json!(d.before),
+                        serde_json::json!(d.after)
+                    ));
+                }
+                for u in &report.unresolved {
+                    let reason = match u.reason.as_str() {
+                        "only_after" => "No earlier result",
+                        "only_before" => "No new result",
+                        _ => "Missing or inconsistent results",
+                    };
+                    lines.push(format!("  Unresolved  {}  {reason}", u.input));
+                }
+            }
+        }
         if show_results {
             self.groups(&mut lines, full);
         }
@@ -302,6 +342,27 @@ impl Status {
 }
 
 impl Row {
+    fn model_details(&self, lines: &mut Vec<String>, full: bool) {
+        let Some(proof) = &self.model_proof else {
+            return;
+        };
+        if let Some(example) = proof.get("counterexample") {
+            lines.push(format!("    Input     {}", example["input"]));
+            lines.push(format!("    Expected  {}", example["expected"]));
+            lines.push(format!("    Actual    {}", example["actual"]));
+        }
+        if full {
+            lines.push(format!(
+                "    Assumes   {}",
+                proof["assumptions"].as_str().unwrap_or_default()
+            ));
+            lines.push(format!(
+                "    Model     {}",
+                proof["model_digest"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+
     fn write(&self, lines: &mut Vec<String>, full: bool, width: usize) {
         let optional = if self.mandatory == Some(false) {
             " (optional)"
@@ -313,9 +374,16 @@ impl Row {
                 Some(value) => format!("  {:width$}    {value}{optional}", self.name),
                 None => format!("  {}{optional}", self.name),
             });
+            self.model_details(lines, false);
             return;
         }
         lines.push(format!("  {}{optional}", self.name));
+        if let Some(falsifier) = &self.falsifier {
+            lines.push(format!("    Fails if  {falsifier}"));
+        }
+        if let Some(limits) = &self.limitations {
+            lines.push(format!("    Limits    {limits}"));
+        }
         if let Some(applies) = &self.applicability {
             lines.push(format!("    Applies to: {applies}"));
         }
@@ -325,6 +393,7 @@ impl Row {
         if let Some(v) = &self.value {
             lines.push(format!("    {v}"));
         }
+        self.model_details(lines, true);
         if let Some(origin) = &self.source {
             lines.push(format!("    {}", origin.description()));
         }
